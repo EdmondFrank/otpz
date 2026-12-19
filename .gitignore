@@ -1,0 +1,4 @@
+.aider-desk/
+.aider.input.history
+.zig-cache/
+zig-out/

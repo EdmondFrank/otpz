@@ -1,0 +1,15 @@
+.{
+    .name = .otpz,
+    .version = "0.1.0",
+    .fingerprint = 0x8e161911245984ab,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "README.md",
+        "DESIGN.md",
+    },
+}

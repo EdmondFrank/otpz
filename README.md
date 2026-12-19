@@ -1,0 +1,99 @@
+# otpz — Erlang/OTP application framework for Zig 0.17
+
+A std-only Zig port of the Erlang OTP application framework, modelled on
+Ergo Framework v3.3 (gen_server ↔ `gen.ProcessBehavior`, supervisor ↔
+`act.Supervisor`, application ↔ `gen.ApplicationSpec`, EDF ↔ `app/encoding/edf`).
+
+```
+src/
+  types.zig        Pid, Ref, ExitReason, Payload, Envelope
+  edf.zig          EDF v1 binary codec (reflection-based encode/decode/deinit)
+  runtime.zig      Node: process table, mailbox, calls/replies, links, monitors
+  gen_server.zig   gen_server behaviour (typed over State/Request/Msg/Reply)
+  supervisor.zig   one_for_one / one_for_all / rest_for_one / simple_one_for_one,
+                   restart types, restart intensity, which_children API
+  application.zig  application controller: ensure_all_started, deps, env,
+                   start types (permanent/transient/temporary), which_applications
+  dist.zig         TCP wire protocol: hello/cookie handshake, deliver frames,
+                   send/cast/call by registered name, remote pid routing
+  hotload.zig      two-version module registry: load / start / upgrade / purge
+  log.zig          level-filtered logger (stderr / capture sink)
+  metrics.zig      atomic counters + named counter/gauge registry
+build.zig          `zig build test`, `zig build run`
+examples/demo.zig  supervised app + crash recovery + hot upgrade + metrics
+```
+
+## Quick start
+
+```zig
+const Counter = struct {
+    pub const State = struct { n: i64 = 0 };
+    pub const Args = struct { start: i64 = 0 };
+    pub const Request = union(enum) { add: i64, get };
+    pub const Reply = i64;
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State { _ = alloc; return .{ .n = args.start }; }
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ ctx, from, ref };
+        switch (req) {
+            .add => |d| { state.n += d; return .{ .reply = state.n }; },
+            .get => return .{ .reply = state.n },
+        }
+    }
+};
+const CounterSrv = gen_server.Server(Counter);
+
+const node = try Node.init(alloc, init.io, "demo@127.0.0.1:49160", .{ .log_level = .info });
+defer node.deinit();
+const pid = try CounterSrv.start(node, .{ .start = 10 }, .{ .name = "counter" });
+const req: Counter.Request = .{ .add = 5 };
+const n = try CounterSrv.call(node, pid, req, 1000); // 15
+```
+
+## Distributed nodes
+
+Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
+name). `node.dist.connect("127.0.0.1:49151")` performs the cookie handshake and
+returns the remote node id. Afterwards:
+
+- `node.dist.callByName(remote_id, "counter", typed_req, ReplyT, timeout_ms, alloc)`
+- `node.dist.sendByName(remote_id, "counter", .cast, typed_msg)`
+- `runtime.send(remote_pid, typed_msg)` — remote pids obtained in replies work
+  because replies are routed back by `Pid.node`.
+
+Wire format: `[u32 LE len][u8 ftype][body]`; ftypes `hello`, `deliver`, `bye`.
+Every payload is EDF-encoded, so local and remote messaging share one path.
+Monitors/links are local-only in this version.
+
+## Hot code loading
+
+`hotload.module(Impl)` erases a typed module (State/Args/Request/Msg/Reply) into
+a `ModuleVTable` operating on EDF-encoded state bytes.
+
+```zig
+try hotload.load(node, hot_v1.name, 1, &hot_v1.vtable);
+const pid = try hotload.start(node, hot_v1.name, args, .{ .name = "svc" });
+try hotload.load(node, hot_v2.name, 2, &hot_v2.vtable); // new version current
+_ = try hotload.upgrade(node, hot_v2.name);             // migrates every old proc
+_ = hotload.purge(node, hot_v2.name);                   // drop unused old versions
+```
+
+`Impl.migrate(alloc, old_vsn, old_state_bytes) !State` converts state across
+versions; without it the state is re-decoded as the new `State` shape.
+
+## Testing
+
+```
+zig build test    # 14 tests: edf, gen_server, supervisor, application, dist, hotload
+zig build run     # examples/demo.zig
+```
+
+## Caveats / out of scope
+
+- Messages must be EDF-serializable. Pass typed values to `call`/`send`
+  (`anytype` parameters do not coerce enum literals — use `const r: Req = .get;`).
+- Monitors/links across nodes, remote process spawning, and remote stop are not
+  implemented; they report `NoProcess`/DOWN immediately.
+- A process is killed by an abnormal exit signal via a graceful stop (terminate
+  still runs); brutal kill without terminate is not modelled.
+- Hot code loading is in-process (two-version module registry, Erlang-style);
+  loading new native code from a shared library is left as an extension point.

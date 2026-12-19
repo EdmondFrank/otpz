@@ -1,0 +1,273 @@
+//! OTP `gen_server` behaviour for Zig, built on the runtime's process vtable.
+//!
+//! A server is described by a type `Impl` holding declarations:
+//!
+//!     const Counter = struct {
+//!         pub const State = struct { n: i64 = 0 };
+//!         pub const Request = union(enum) { add: i64, get };
+//!         pub const Msg = union(enum) { reset };
+//!         pub const Reply = i64;
+//!         pub const Args = void;
+//!         pub fn init(alloc: Allocator, args: Args) !State { ... }
+//!         pub fn handle_call(state: *State, ctx: *Context, from: Pid, ref: Ref, req: Request) !CallAction(Reply) { ... }
+//!         pub fn handle_cast(state: *State, ctx: *Context, msg: Msg) !CastAction { ... }
+//!         pub fn handle_info(state: *State, ctx: *Context, from: Pid, msg: Msg) !CastAction { ... }
+//!         pub fn terminate(state: *State, reason: ExitReason) void { ... }
+//!     };
+//!
+//! Messages are EDF-serialized on every hop. Decoded request/message values
+//! live in a per-message arena that is released when the callback returns, so
+//! retain data by duplicating it into `ctx.alloc()`.
+const std = @import("std");
+const types = @import("types.zig");
+const runtime = @import("runtime.zig");
+const edf = @import("edf.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Pid = types.Pid;
+pub const Ref = types.Ref;
+pub const ExitReason = types.ExitReason;
+pub const Envelope = types.Envelope;
+const Node = runtime.Node;
+const Proc = runtime.Proc;
+
+/// Outcome of `handle_call`.
+pub fn CallAction(comptime R: type) type {
+    return union(enum) {
+        /// Reply with a value and keep running.
+        reply: R,
+        /// Do not reply now; use `ctx.replyTo(from, ref, value)` later.
+        noreply,
+        /// Optionally reply, then stop with `reason`.
+        stop: struct { reply: ?R = null, reason: ExitReason = .normal },
+    };
+}
+
+/// Outcome of `handle_cast` / `handle_info` / `handle_exit` / `handle_down`.
+pub const CastAction = union(enum) {
+    ok,
+    stop: ExitReason,
+};
+
+/// Context passed to every callback (valid only for the duration of the call).
+pub const Context = struct {
+    proc: *Proc,
+    node: *Node,
+
+    pub fn selfPid(self: *Context) Pid {
+        return self.proc.pid;
+    }
+    pub fn alloc(self: *Context) Allocator {
+        return self.node.alloc;
+    }
+    pub fn io(self: *Context) std.Io {
+        return self.node.io;
+    }
+    pub fn name(self: *Context) ?[]const u8 {
+        return self.proc.name;
+    }
+    pub fn send(self: *Context, to: Pid, msg: anytype) bool {
+        _ = self;
+        return runtime.send(to, msg);
+    }
+    pub fn cast(self: *Context, to: Pid, msg: anytype) bool {
+        _ = self;
+        return runtime.cast(to, msg);
+    }
+    /// Synchronous call. The decoded reply is allocated with `ctx.alloc()`;
+    /// release owned data with `edf.deinit(ReplyT, ctx.alloc(), value)`.
+    pub fn call(self: *Context, to: Pid, req: anytype, comptime R: type, timeout_ms: u32) !R {
+        return runtime.call(to, req, R, timeout_ms, self.node.alloc);
+    }
+    pub fn replyTo(self: *Context, to: Pid, ref: Ref, value: anytype) bool {
+        return self.node.sendReply(to, ref, value);
+    }
+    pub fn whereis(self: *Context, target_name: []const u8) ?Pid {
+        return self.node.whereis(target_name);
+    }
+    pub fn link(self: *Context, other: Pid) void {
+        self.node.link(self.proc.pid, other);
+    }
+    pub fn unlink(self: *Context, other: Pid) void {
+        self.node.unlink(self.proc.pid, other);
+    }
+    pub fn monitor(self: *Context, target: Pid) Ref {
+        return self.node.monitor(self.proc.pid, target);
+    }
+    pub fn demonitor(self: *Context, ref: Ref) void {
+        self.node.demonitor(ref);
+    }
+    pub fn isAlive(self: *Context, pid: Pid) bool {
+        _ = self;
+        const n = runtime.lookupNode(pid.node) orelse return false;
+        return n.isAlive(pid);
+    }
+    /// Request the server to stop after the current callback returns.
+    pub fn stop(self: *Context, reason: ExitReason) void {
+        self.proc.stop_requested = true;
+        self.proc.stop_reason.deinit(self.node.alloc);
+        self.proc.stop_reason = reason.dupe(self.node.alloc) catch reason;
+    }
+    pub fn log(self: *Context, comptime fmt: []const u8, args: anytype) void {
+        self.node.log.info(fmt, args);
+    }
+    pub fn counter(self: *Context, metric_name: []const u8) void {
+        self.node.metrics.incr(metric_name, 1);
+    }
+};
+
+/// Instantiate a gen_server from its declaration type `Impl`.
+pub fn Server(comptime Impl: type) type {
+    return struct {
+        const Self = @This();
+        pub const State = Impl.State;
+        pub const Msg = if (@hasDecl(Impl, "Msg")) Impl.Msg else void;
+        pub const Request = if (@hasDecl(Impl, "Request")) Impl.Request else void;
+        pub const Reply = if (@hasDecl(Impl, "Reply")) Impl.Reply else void;
+        pub const Args = if (@hasDecl(Impl, "Args")) Impl.Args else void;
+
+        state: State = undefined,
+        args: Args = undefined,
+        ctx: Context = undefined,
+        alloc: Allocator,
+
+        const vtable = runtime.Behavior.VTable{
+            .init = initFn,
+            .handle = handleFn,
+            .handle_exit = handleExitFn,
+            .terminate = terminateFn,
+            .destroy = destroyFn,
+        };
+
+        /// Spawn a new server process.
+        pub fn spawn(node: *Node, args: Args, opts: runtime.SpawnOptions) !Pid {
+            const self = try node.alloc.create(Self);
+            self.* = .{ .alloc = node.alloc, .args = args };
+            const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &vtable };
+            return node.spawn(b, opts) catch |err| {
+                node.alloc.destroy(self);
+                return err;
+            };
+        }
+
+        /// Start a server (OTP `start/2`). Registers the name from `opts.name`.
+        pub fn start(node: *Node, args: Args, opts: runtime.SpawnOptions) !Pid {
+            return spawn(node, args, opts);
+        }
+
+        /// Like `start`, and links the calling process to the new server when
+        /// called from inside a process.
+        pub fn start_link(node: *Node, args: Args, opts: runtime.SpawnOptions) !Pid {
+            const pid = try spawn(node, args, opts);
+            const me = runtime.currentPid(node);
+            if (me.id != 0) node.link(me, pid);
+            return pid;
+        }
+
+        /// OTP `gen_server:call/3`.
+        pub fn call(node: *Node, to: Pid, req: Request, timeout_ms: u32) !Reply {
+            return runtime.call(to, req, Reply, timeout_ms, node.alloc);
+        }
+
+        /// OTP `gen_server:cast/2`.
+        pub fn cast(node: *Node, to: Pid, msg: Msg) bool {
+            _ = node;
+            return runtime.cast(to, msg);
+        }
+
+        /// Raw send -> `handle_info`.
+        pub fn sendMsg(node: *Node, to: Pid, msg: Msg) bool {
+            _ = node;
+            return runtime.send(to, msg);
+        }
+
+        // ---- vtable thunks ------------------------------------------------
+
+        fn initFn(ctx_ptr: *anyopaque, p: *Proc) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx = .{ .proc = p, .node = p.node };
+            self.state = try Impl.init(self.alloc, self.args);
+        }
+
+        fn destroyFn(ctx_ptr: *anyopaque, alloc: Allocator) void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            if (@hasDecl(Impl, "deinit")) Impl.deinit(&self.state, alloc);
+            alloc.destroy(self);
+        }
+
+        fn terminateFn(ctx_ptr: *anyopaque, p: *Proc, reason: ExitReason) void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            _ = p;
+            if (@hasDecl(Impl, "terminate")) Impl.terminate(&self.state, reason);
+        }
+
+        fn handleExitFn(ctx_ptr: *anyopaque, p: *Proc, from: Pid, reason: ExitReason) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx.proc = p;
+            self.ctx.node = p.node;
+            if (@hasDecl(Impl, "handle_exit")) {
+                const action = try Impl.handle_exit(&self.state, &self.ctx, from, reason);
+                applyCastAction(self, p, action);
+            }
+        }
+
+        fn applyCastAction(self: *Self, p: *Proc, action: CastAction) void {
+            switch (action) {
+                .ok => {},
+                .stop => |reason| {
+                    p.stop_reason.deinit(self.alloc);
+                    p.stop_reason = reason.dupe(self.alloc) catch reason;
+                    p.stop_requested = true;
+                },
+            }
+        }
+
+        fn handleFn(ctx_ptr: *anyopaque, p: *Proc, env: *Envelope) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx.proc = p;
+            self.ctx.node = p.node;
+            var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            switch (env.kind) {
+                .call => {
+                    const req = runtime.decodePayload(Request, arena, &env.payload) catch return;
+                    const action = try Impl.handle_call(&self.state, &self.ctx, env.from, env.ref, req);
+                    switch (action) {
+                        .reply => |r| _ = p.node.sendReply(env.from, env.ref, r),
+                        .noreply => {},
+                        .stop => |s| {
+                            if (s.reply) |r| _ = p.node.sendReply(env.from, env.ref, r);
+                            p.stop_reason.deinit(self.alloc);
+                            p.stop_reason = s.reason.dupe(self.alloc) catch s.reason;
+                            p.stop_requested = true;
+                        },
+                    }
+                },
+                .send, .cast => {
+                    const msg: Msg = runtime.decodePayload(Msg, arena, &env.payload) catch return;
+                    var action: CastAction = .ok;
+                    if (env.kind == .send and @hasDecl(Impl, "handle_info")) {
+                        action = try Impl.handle_info(&self.state, &self.ctx, env.from, msg);
+                    } else if (@hasDecl(Impl, "handle_cast")) {
+                        action = try Impl.handle_cast(&self.state, &self.ctx, msg);
+                    } else if (@hasDecl(Impl, "handle_info")) {
+                        action = try Impl.handle_info(&self.state, &self.ctx, env.from, msg);
+                    }
+                    applyCastAction(self, p, action);
+                },
+                .down => {
+                    if (@hasDecl(Impl, "handle_down")) {
+                        const action = try Impl.handle_down(&self.state, &self.ctx, env.from, env.ref, env.reason);
+                        applyCastAction(self, p, action);
+                    } else if (@hasDecl(Impl, "handle_exit")) {
+                        const action = try Impl.handle_exit(&self.state, &self.ctx, env.from, env.reason);
+                        applyCastAction(self, p, action);
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+}
