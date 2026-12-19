@@ -784,4 +784,1024 @@ test "hotload: two-version modules, upgrade migrates state, purge" {
     try std.testing.expectEqual(@as(u64, 2), mods[0].current_vsn);
     try std.testing.expectEqual(@as(u32, 2), mods[0].procs);
 }
+// ---------------------------------------------------------------------------
+// EDF codec tests (ergo net/edf coverage)
+// ---------------------------------------------------------------------------
+
+const edf = otp.edf;
+
+test "edf: primitive round-trips" {
+    const ta = std.testing.allocator;
+
+    {
+        const b = try edf.encode(ta, true);
+        defer ta.free(b);
+        try std.testing.expect(try edf.decode(bool, ta, b));
+    }
+    {
+        const b = try edf.encode(ta, @as(i64, -1234567890123));
+        defer ta.free(b);
+        try std.testing.expectEqual(@as(i64, -1234567890123), try edf.decode(i64, ta, b));
+    }
+    {
+        const b = try edf.encode(ta, @as(u32, 4_000_000_000));
+        defer ta.free(b);
+        try std.testing.expectEqual(@as(u32, 4_000_000_000), try edf.decode(u32, ta, b));
+    }
+    {
+        const b = try edf.encode(ta, @as(f64, -0.125));
+        defer ta.free(b);
+        try std.testing.expectEqual(@as(f64, -0.125), try edf.decode(f64, ta, b));
+    }
+    {
+        const v: void = {};
+        const b = try edf.encode(ta, v);
+        defer ta.free(b);
+        _ = try edf.decode(void, ta, b);
+    }
+    {
+        const p = Pid{ .node = 7, .id = 1234567890123 };
+        const b = try edf.encode(ta, p);
+        defer ta.free(b);
+        const got = try edf.decode(Pid, ta, b);
+        try std.testing.expect(p.eql(got));
+    }
+    {
+        const r: otp.Ref = 0xdead_beef_cafe;
+        const b = try edf.encode(ta, r);
+        defer ta.free(b);
+        try std.testing.expectEqual(r, try edf.decode(otp.Ref, ta, b));
+    }
+    {
+        const s: []const u8 = "héllo edf ☃";
+        const b = try edf.encode(ta, s);
+        defer ta.free(b);
+        const got = try edf.decode([]const u8, ta, b);
+        defer edf.deinit([]const u8, ta, got);
+        try std.testing.expectEqualStrings(s, got);
+    }
+}
+
+test "edf: nested structs, slices of strings, optionals and missing fields" {
+    const ta = std.testing.allocator;
+
+    const Inner = struct { name: []const u8, flags: [3]bool };
+    const Outer = struct {
+        id: u32,
+        inner: Inner,
+        tags: []const []const u8,
+        opt: ?i64,
+    };
+    const orig = Outer{
+        .id = 42,
+        .inner = .{ .name = "inner", .flags = .{ true, false, true } },
+        .tags = &.{ "a", "bc", "def" },
+        .opt = null,
+    };
+    const bytes = try edf.encode(ta, orig);
+    defer ta.free(bytes);
+    const got = try edf.decode(Outer, ta, bytes);
+    defer edf.deinit(Outer, ta, got);
+    try std.testing.expectEqual(@as(u32, 42), got.id);
+    try std.testing.expectEqualStrings("inner", got.inner.name);
+    try std.testing.expect(got.inner.flags[0] and !got.inner.flags[1] and got.inner.flags[2]);
+    try std.testing.expectEqual(@as(usize, 3), got.tags.len);
+    try std.testing.expectEqualStrings("bc", got.tags[1]);
+    try std.testing.expect(got.opt == null);
+
+    // Optional field missing from the encoded map decodes as null.
+    const Slim = struct { a: u32 };
+    const WithOpt = struct { a: u32, b: ?u32 };
+    const slim = try edf.encode(ta, Slim{ .a = 9 });
+    defer ta.free(slim);
+    const wopt = try edf.decode(WithOpt, ta, slim);
+    try std.testing.expectEqual(@as(u32, 9), wopt.a);
+    try std.testing.expect(wopt.b == null);
+
+    // Required field missing -> MissingField.
+    const Needs = struct { a: u32, c: u32 };
+    try std.testing.expectError(error.MissingField, edf.decode(Needs, ta, slim));
+
+    // Present optional round-trips through the list[1] encoding.
+    const with_some = try edf.encode(ta, WithOpt{ .a = 1, .b = 77 });
+    defer ta.free(with_some);
+    const some = try edf.decode(WithOpt, ta, with_some);
+    try std.testing.expectEqual(@as(u32, 77), some.b.?);
+}
+
+test "edf: dynamic parse, enum/union errors and malformed bytes" {
+    const ta = std.testing.allocator;
+
+    // Dynamic Value tree.
+    const W = struct { a: u32, name: []const u8 };
+    const bytes = try edf.encode(ta, W{ .a = 9, .name = "tree" });
+    defer ta.free(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const tree = try edf.parse(arena_state.allocator(), bytes);
+    const a_val = tree.get("a") orelse return error.TestUnexpectedResult;
+    switch (a_val) {
+        .uint => |u| try std.testing.expectEqual(@as(u64, 9), u),
+        else => return error.TestUnexpectedResult,
+    }
+    const name_val = tree.get("name") orelse return error.TestUnexpectedResult;
+    switch (name_val) {
+        .string => |s| try std.testing.expectEqualStrings("tree", s),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(tree.get("missing") == null);
+    try std.testing.expect(a_val.get("a") == null); // get on non-map
+
+    // Hand-crafted binary and atom tags parse into the dynamic tree.
+    var arena_state2 = std.heap.ArenaAllocator.init(ta);
+    defer arena_state2.deinit();
+    const bin_bytes = [_]u8{ 0x01, 0x07, 3, 0, 0, 0, 'a', 'b', 'c' };
+    const bin_tree = try edf.parse(arena_state2.allocator(), &bin_bytes);
+    switch (bin_tree) {
+        .binary => |b| try std.testing.expectEqualStrings("abc", b),
+        else => return error.TestUnexpectedResult,
+    }
+    const atom_bytes = [_]u8{ 0x01, 0x08, 2, 0, 'o', 'k' };
+    const atom_tree = try edf.parse(arena_state2.allocator(), &atom_bytes);
+    switch (atom_tree) {
+        .atom => |s| try std.testing.expectEqualStrings("ok", s),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Enum errors.
+    const E1 = enum { a, b };
+    const E2 = enum { a, c };
+    const eb = try edf.encode(ta, E1.b);
+    defer ta.free(eb);
+    try std.testing.expectError(error.InvalidEnum, edf.decode(E2, ta, eb));
+
+    // Union round-trip of a unit variant and unknown tag errors.
+    const U1 = union(enum) { x: i64, y };
+    const U2 = union(enum) { x: i64, z };
+    const ub = try edf.encode(ta, @as(U1, .y));
+    defer ta.free(ub);
+    const got_u = try edf.decode(U1, ta, ub);
+    try std.testing.expect(std.meta.activeTag(got_u) == .y);
+    try std.testing.expectError(error.InvalidUnion, edf.decode(U2, ta, ub));
+
+    // Malformed inputs.
+    const empty = [_]u8{};
+    try std.testing.expectError(error.UnexpectedEOF, edf.decode(i64, ta, &empty));
+    const bad_ver = [_]u8{ 0x02, 0x00 };
+    try std.testing.expectError(error.InvalidEDF, edf.decode(i64, ta, &bad_ver));
+    const bad_tag = [_]u8{ 0x01, 0xFF };
+    try std.testing.expectError(error.InvalidEDF, edf.decode(i64, ta, &bad_tag));
+    const ib = try edf.encode(ta, @as(i64, 1));
+    defer ta.free(ib);
+    try std.testing.expectError(error.UnexpectedEOF, edf.decode(i64, ta, ib[0..3]));
+
+    // Array length mismatch.
+    const arr_bytes = try edf.encode(ta, [_]i32{ 1, 2 });
+    defer ta.free(arr_bytes);
+    try std.testing.expectError(error.InvalidEDF, edf.decode([3]i32, ta, arr_bytes));
+}
+
+// ---------------------------------------------------------------------------
+// Metrics and logger tests
+// ---------------------------------------------------------------------------
+
+test "metrics: counters, gauges, listCounters and snapshot" {
+    const ta = std.testing.allocator;
+    var m = otp.metrics.Metrics.init(ta);
+    defer m.deinit();
+
+    try std.testing.expectEqual(@as(?u64, null), m.getCounter("hits"));
+    m.incr("hits", 1);
+    m.incr("hits", 4);
+    m.incr("misses", 2);
+    try std.testing.expectEqual(@as(?u64, 5), m.getCounter("hits"));
+    try std.testing.expectEqual(@as(?u64, 2), m.getCounter("misses"));
+
+    try std.testing.expectEqual(@as(?i64, null), m.getGauge("temp"));
+    m.setGauge("temp", 21);
+    m.setGauge("temp", -3);
+    try std.testing.expectEqual(@as(?i64, -3), m.getGauge("temp"));
+
+    const list = try m.listCounters(ta);
+    defer {
+        for (list) |e| ta.free(e.name);
+        ta.free(list);
+    }
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    var saw_hits = false;
+    var saw_misses = false;
+    for (list) |e| {
+        if (std.mem.eql(u8, e.name, "hits")) {
+            saw_hits = true;
+            try std.testing.expectEqual(@as(i64, 5), e.value);
+        }
+        if (std.mem.eql(u8, e.name, "misses")) {
+            saw_misses = true;
+            try std.testing.expectEqual(@as(i64, 2), e.value);
+        }
+    }
+    try std.testing.expect(saw_hits and saw_misses);
+
+    const snap = m.snapshot();
+    try std.testing.expectEqual(@as(u64, 0), snap.spawned);
+    try std.testing.expectEqual(@as(u64, 0), snap.exited);
+    try std.testing.expectEqual(@as(u64, 0), snap.messages_sent);
+    try std.testing.expectEqual(@as(u64, 0), snap.restarts);
+    try std.testing.expectEqual(@as(u64, 0), snap.drops);
+}
+
+test "log: level filtering, fields and capture sink" {
+    const ta = std.testing.allocator;
+    var logger = otp.log.Logger.init(ta, std.testing.io, .info, .capture);
+    defer logger.deinit();
+
+    logger.debug("hidden {d}", .{1});
+    logger.info("started {s}", .{"app"});
+    logger.logFields(.warn, &.{.{ .key = "pid", .value = "p1" }}, "slow {d}ms", .{42});
+    logger.err("boom", .{});
+
+    const out = logger.capture.items;
+    try std.testing.expect(std.mem.indexOf(u8, out, "hidden") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[info] started app\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[warn] slow 42ms pid=p1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[error] boom\n") != null);
+
+    // The none sink records nothing.
+    var quiet = otp.log.Logger.init(ta, std.testing.io, .debug, .none);
+    defer quiet.deinit();
+    quiet.err("not captured", .{});
+    try std.testing.expectEqual(@as(usize, 0), quiet.capture.items.len);
+}
+
+// ---------------------------------------------------------------------------
+// Additional runtime / gen_server tests
+// ---------------------------------------------------------------------------
+
+test "runtime: register and unregister names, drops on dead pid" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-names");
+    defer node.deinit();
+
+    const p1 = try CounterSrv.start(node, .{ .start = 1 }, .{});
+    const p2 = try CounterSrv.start(node, .{ .start = 2 }, .{});
+    try node.registerName(p1, "alpha");
+    try std.testing.expect(p1.eql(node.whereis("alpha").?));
+    try std.testing.expectError(error.NameTaken, node.registerName(p2, "alpha"));
+    try std.testing.expectError(error.NameTaken, node.registerName(p1, "beta"));
+
+    node.unregisterName("alpha");
+    try std.testing.expect(node.whereis("alpha") == null);
+    try node.registerName(p2, "alpha");
+    try std.testing.expect(p2.eql(node.whereis("alpha").?));
+
+    node.stop(p1, ExitReason.shutdown);
+    waitDead(node, p1);
+    try std.testing.expectError(error.NoProcess, node.registerName(p1, "ghost"));
+
+    // Spawning with a name already in use is rejected.
+    try std.testing.expectError(error.NameTaken, CounterSrv.start(node, .{}, .{ .name = "alpha" }));
+
+    // Async messages to a dead pid are dropped and counted.
+    const reset_msg: Counter.Msg = .reset;
+    try std.testing.expect(!CounterSrv.cast(node, p1, reset_msg));
+    try std.testing.expect(node.snapshot().drops >= 1);
+}
+
+test "runtime: demonitor suppresses DOWN and monitoring a dead pid reports noproc" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-demonitor");
+    defer node.deinit();
+    const WatcherSrv = gen_server.Server(Watcher);
+
+    const w = try WatcherSrv.start(node, {}, .{ .name = "w" });
+    const target = try CounterSrv.start(node, .{}, .{ .name = "t" });
+
+    const ref = node.monitor(w, target);
+    node.demonitor(ref);
+    node.stop(target, ExitReason.crash("gone"));
+    waitDead(node, target);
+    sleepMs(30);
+
+    const rep1 = try WatcherSrv.call(node, w, .report, 1000);
+    defer otp.edf.deinit(@TypeOf(rep1), ta, rep1);
+    try std.testing.expectEqual(@as(u32, 0), rep1.downs);
+
+    // Monitoring a dead pid delivers DOWN immediately with reason crash("noproc").
+    const ref2 = node.monitor(w, target);
+    try std.testing.expect(ref2 != ref);
+    var seen = false;
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        const rep = try WatcherSrv.call(node, w, .report, 1000);
+        defer otp.edf.deinit(@TypeOf(rep), ta, rep);
+        if (rep.downs == 1) {
+            try std.testing.expect(rep.from.eql(target));
+            try std.testing.expectEqual(ExitReason.Kind.crash, rep.kind);
+            try std.testing.expectEqualStrings("noproc", rep.msg);
+            seen = true;
+            break;
+        }
+        sleepMs(1);
+    }
+    try std.testing.expect(seen);
+}
+
+test "runtime: link propagates crash, unlink detaches, normal exits are ignored" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-link-edge");
+    defer node.deinit();
+
+    // An abnormal exit kills a linked process that does not trap exits.
+    {
+        const a = try CounterSrv.start(node, .{}, .{});
+        const b = try CounterSrv.start(node, .{}, .{});
+        node.link(a, b);
+        node.stop(b, ExitReason.crash("boom"));
+        waitDead(node, b);
+        waitDead(node, a);
+        try std.testing.expect(!node.isAlive(a));
+    }
+
+    // unlink detaches the peer before the crash.
+    {
+        const a = try CounterSrv.start(node, .{}, .{});
+        const b = try CounterSrv.start(node, .{}, .{});
+        node.link(a, b);
+        node.unlink(a, b);
+        node.stop(b, ExitReason.crash("boom"));
+        waitDead(node, b);
+        sleepMs(20);
+        try std.testing.expect(node.isAlive(a));
+        node.stop(a, ExitReason.shutdown);
+        waitDead(node, a);
+    }
+
+    // A normal/shutdown exit of a linked process does not kill the peer.
+    {
+        const a = try CounterSrv.start(node, .{}, .{});
+        const b = try CounterSrv.start(node, .{}, .{});
+        node.link(a, b);
+        node.stop(b, ExitReason.shutdown);
+        waitDead(node, b);
+        sleepMs(20);
+        try std.testing.expect(node.isAlive(a));
+        node.stop(a, ExitReason.shutdown);
+        waitDead(node, a);
+    }
+}
+
+const Deferred = struct {
+    pub const State = struct { from: Pid = Pid.zero, ref: otp.Ref = 0, value: i64 = 0 };
+    pub const Request = union(enum) { begin: i64 };
+    pub const Msg = union(enum) { finish };
+    pub const Reply = i64;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        switch (req) {
+            .begin => |v| {
+                state.from = from;
+                state.ref = ref;
+                state.value = v;
+                const finish_msg: Msg = .finish;
+                _ = ctx.cast(ctx.selfPid(), finish_msg);
+                return .noreply;
+            },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        switch (msg) {
+            .finish => {
+                if (state.ref != 0) {
+                    _ = ctx.replyTo(state.from, state.ref, state.value + 1);
+                    state.ref = 0;
+                }
+            },
+        }
+        return .ok;
+    }
+};
+const DeferredSrv = gen_server.Server(Deferred);
+
+test "gen_server: deferred reply via ctx.replyTo" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-deferred");
+    defer node.deinit();
+
+    const pid = try DeferredSrv.start(node, {}, .{ .name = "deferred" });
+    const begin_req: Deferred.Request = .{ .begin = 41 };
+    try std.testing.expectEqual(@as(i64, 42), try DeferredSrv.call(node, pid, begin_req, 1000));
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+}
+
+const NoteShared = struct {
+    terminated: std.atomic.Value(bool) = .init(false),
+    term_kind: ExitReason.Kind = .normal,
+};
+
+const NoteSink = struct {
+    pub const State = struct { notes: u32 = 0, casts: u32 = 0, shared: *NoteShared };
+    pub const Args = *NoteShared;
+    pub const Request = union(enum) { stats };
+    pub const Msg = union(enum) { note: i64, cast };
+    pub const Reply = struct { notes: u32, casts: u32 };
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        return .{ .shared = args };
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        switch (req) {
+            .stats => return .{ .reply = .{ .notes = state.notes, .casts = state.casts } },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        switch (msg) {
+            .cast => state.casts += 1,
+            .note => {},
+        }
+        return .ok;
+    }
+
+    pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        _ = from;
+        switch (msg) {
+            .note => |v| {
+                _ = v;
+                state.notes += 1;
+            },
+            .cast => {},
+        }
+        return .ok;
+    }
+
+    pub fn terminate(state: *State, reason: ExitReason) void {
+        state.shared.term_kind = reason.kind;
+        state.shared.terminated.store(true, .release);
+    }
+};
+const NoteSinkSrv = gen_server.Server(NoteSink);
+
+test "gen_server: sendMsg -> handle_info, cast -> handle_cast, terminate on stop" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-info-terminate");
+    defer node.deinit();
+
+    var shared = NoteShared{};
+    const pid = try NoteSinkSrv.start(node, &shared, .{ .name = "notes" });
+
+    const cast_msg: NoteSink.Msg = .cast;
+    try std.testing.expect(NoteSinkSrv.cast(node, pid, cast_msg));
+    const info_msg: NoteSink.Msg = .{ .note = 5 };
+    try std.testing.expect(NoteSinkSrv.sendMsg(node, pid, info_msg));
+    try std.testing.expect(NoteSinkSrv.sendMsg(node, pid, info_msg));
+
+    const stats_req: NoteSink.Request = .stats;
+    const st = try NoteSinkSrv.call(node, pid, stats_req, 1000);
+    try std.testing.expectEqual(@as(u32, 2), st.notes);
+    try std.testing.expectEqual(@as(u32, 1), st.casts);
+
+    node.stop(pid, ExitReason.crash("bye"));
+    waitDead(node, pid);
+    try std.testing.expect(shared.terminated.load(.acquire));
+    try std.testing.expectEqual(ExitReason.Kind.crash, shared.term_kind);
+}
+
+test "gen_server: call fails with NoProcess when target crashes in handler" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-call-crash");
+    defer node.deinit();
+
+    const pid = try CounterSrv.start(node, .{ .start = 0 }, .{ .name = "doomed" });
+    const crash_req: Counter.Request = .crash;
+    try std.testing.expectError(error.NoProcess, CounterSrv.call(node, pid, crash_req, 1000));
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+}
+
+// ---------------------------------------------------------------------------
+// Additional supervisor tests
+// ---------------------------------------------------------------------------
+
+test "supervisor: nested supervisor child is restarted with its subtree" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-nested");
+    defer node.deinit();
+
+    const b1 = Counter.Args{ .start = 2 };
+    const b2 = Counter.Args{ .start = 3 };
+    var gc1 = supervisor.ChildSpec.worker(Counter, &b1);
+    gc1.id = "gc1";
+    var gc2 = supervisor.ChildSpec.worker(Counter, &b2);
+    gc2.id = "gc2";
+    const inner_children = [_]supervisor.ChildSpec{ gc1, gc2 };
+    var inner_spec = supervisor.Spec{ .strategy = .one_for_one, .children = &inner_children };
+
+    const a1 = Counter.Args{ .start = 1 };
+    var w = supervisor.ChildSpec.worker(Counter, &a1);
+    w.id = "top_worker";
+    var nested = supervisor.ChildSpec.supervisor(&inner_spec);
+    nested.id = "inner_sup";
+    const root_children = [_]supervisor.ChildSpec{ w, nested };
+    const root_spec = supervisor.Spec{ .strategy = .one_for_one, .children = &root_children };
+    const root = try supervisor.Sup.start(node, root_spec, .{ .name = "root" });
+
+    const counts = try supervisor.countChildren(root, 1000);
+    try std.testing.expectEqual(@as(u32, 2), counts.specs);
+    try std.testing.expectEqual(@as(u32, 2), counts.active);
+    try std.testing.expectEqual(@as(u32, 1), counts.supervisors);
+    try std.testing.expectEqual(@as(u32, 1), counts.workers);
+
+    const root_infos = try childInfos(root);
+    defer freeChildInfos(root_infos);
+    try std.testing.expectEqualStrings("top_worker", root_infos[0].id);
+    try std.testing.expectEqualStrings("inner_sup", root_infos[1].id);
+    const top_worker_pid = root_infos[0].pid.?;
+    const inner_pid = root_infos[1].pid.?;
+
+    const inner_infos = try childInfos(inner_pid);
+    defer freeChildInfos(inner_infos);
+    try std.testing.expectEqualStrings("gc1", inner_infos[0].id);
+    try std.testing.expectEqualStrings("gc2", inner_infos[1].id);
+    const gc1_pid = inner_infos[0].pid.?;
+
+    // Crash a grandchild -> only it restarts.
+    _ = CounterSrv.call(node, gc1_pid, .crash, 1000) catch {};
+    waitDead(node, gc1_pid);
+    const gc1_new = waitChildPid(node, inner_pid, "gc1", gc1_pid) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!gc1_new.eql(gc1_pid));
+    try std.testing.expectEqual(@as(i64, 1), try CounterSrv.call(node, top_worker_pid, .get, 1000));
+    try std.testing.expectEqual(@as(i64, 2), try CounterSrv.call(node, gc1_new, .get, 1000));
+
+    // Crash the inner supervisor -> root restarts it and its children fresh.
+    node.stop(inner_pid, ExitReason.crash("inner down"));
+    waitDead(node, inner_pid);
+    waitDead(node, gc1_new);
+    const inner_new = waitChildPid(node, root, "inner_sup", inner_pid) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!inner_new.eql(inner_pid));
+    try std.testing.expect(node.isAlive(top_worker_pid));
+    const inner_infos2 = try childInfos(inner_new);
+    defer freeChildInfos(inner_infos2);
+    const gc2_pid = findChild(inner_infos2, "gc2").?.pid.?;
+    try std.testing.expectEqual(@as(i64, 3), try CounterSrv.call(node, gc2_pid, .get, 1000));
+
+    node.stop(root, ExitReason.shutdown);
+    waitDead(node, root);
+    waitDead(node, inner_new);
+    waitDead(node, top_worker_pid);
+}
+
+test "supervisor: rejects invalid simple_one_for_one specs" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-invalid");
+    defer node.deinit();
+
+    const empty_children = [_]supervisor.ChildSpec{};
+    const spec_empty = supervisor.Spec{ .strategy = .simple_one_for_one, .children = &empty_children };
+    try std.testing.expectError(error.InvalidSpec, supervisor.Sup.start(node, spec_empty, .{}));
+
+    const a1 = Counter.Args{ .start = 0 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+    c1.id = "a";
+    var c2 = supervisor.ChildSpec.worker(Counter, &a1);
+    c2.id = "b";
+    const two = [_]supervisor.ChildSpec{ c1, c2 };
+    const spec_two = supervisor.Spec{ .strategy = .simple_one_for_one, .children = &two };
+    try std.testing.expectError(error.InvalidSpec, supervisor.Sup.start(node, spec_two, .{}));
+}
+
+test "supervisor: terminateChild stops a static child without restarting it" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-terminate");
+    defer node.deinit();
+
+    const a1 = Counter.Args{ .start = 4 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+    c1.id = "solo";
+    const children = [_]supervisor.ChildSpec{c1};
+    const spec = supervisor.Spec{ .strategy = .one_for_one, .children = &children };
+    const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup" });
+
+    const infos = try childInfos(sup);
+    defer freeChildInfos(infos);
+    const p = infos[0].pid.?;
+    try supervisor.terminateChild(sup, p, 1000);
+    waitDead(node, p);
+    sleepMs(30);
+
+    const infos2 = try childInfos(sup);
+    defer freeChildInfos(infos2);
+    try std.testing.expect(infos2[0].pid == null);
+    try std.testing.expect(!infos2[0].active);
+    const counts = try supervisor.countChildren(sup, 1000);
+    try std.testing.expectEqual(@as(u32, 0), counts.active);
+    try std.testing.expectError(error.NotFound, supervisor.terminateChild(sup, p, 1000));
+
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}
+
+// ---------------------------------------------------------------------------
+// Additional application tests
+// ---------------------------------------------------------------------------
+
+test "application: transient abnormal death shuts down node, normal stop does not" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-transient");
+    defer node.deinit();
+
+    const a1 = Counter.Args{ .start = 10 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+    c1.id = "w";
+    const children = [_]supervisor.ChildSpec{c1};
+    const app = application.App{
+        .name = "trans_app",
+        .description = "transient test",
+        .version = "1.2.3",
+        .start_type = .transient,
+        .spec = .{ .strategy = .one_for_one, .children = &children },
+    };
+    try application.start(node, app);
+    const top1 = application.info(node, "trans_app").?.top.?;
+
+    // Graceful shutdown of the top supervisor is not abnormal.
+    node.stop(top1, ExitReason.shutdown);
+    waitDead(node, top1);
+    var i: usize = 0;
+    while (application.isRunning(node, "trans_app") and i < 2000) : (i += 1) sleepMs(1);
+    try std.testing.expect(!application.isRunning(node, "trans_app"));
+    try std.testing.expect(!node.shutting_down.load(.acquire));
+    try std.testing.expectEqual(application.AppState.loaded, application.info(node, "trans_app").?.state);
+
+    // Abnormal death of a transient app requests node shutdown.
+    try application.start(node, app);
+    const top2 = application.info(node, "trans_app").?.top.?;
+    node.stop(top2, ExitReason.crash("top died"));
+    waitDead(node, top2);
+    i = 0;
+    while (!node.shutting_down.load(.acquire) and i < 2000) : (i += 1) sleepMs(1);
+    try std.testing.expect(node.shutting_down.load(.acquire));
+}
+
+test "application: temporary death isolated, idempotent start, env and introspection" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-temp");
+    defer node.deinit();
+
+    const a1 = Counter.Args{ .start = 5 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+    c1.id = "w";
+    const children = [_]supervisor.ChildSpec{c1};
+    const app = application.App{
+        .name = "temp_app",
+        .description = "temp test",
+        .version = "9.9.9",
+        .start_type = .temporary,
+        .env = &.{
+            .{ .key = "MODE", .value = "one" },
+            .{ .key = "ONLY_ENV", .value = "yes" },
+        },
+        .spec = .{ .strategy = .one_for_one, .children = &children },
+    };
+    try application.ensureAllStarted(node, &.{app});
+    const top1 = application.info(node, "temp_app").?.top.?;
+    // Starting an already-running application is a no-op.
+    try application.ensureAllStarted(node, &.{app});
+    try std.testing.expect(application.info(node, "temp_app").?.top.?.eql(top1));
+
+    const mode = application.getEnv(node, "MODE", ta).?;
+    defer ta.free(mode);
+    try std.testing.expectEqualStrings("one", mode);
+    try application.putEnv(node, "MODE", "two");
+    const mode2 = application.getEnv(node, "MODE", ta).?;
+    defer ta.free(mode2);
+    try std.testing.expectEqualStrings("two", mode2);
+    try std.testing.expect(application.getEnv(node, "MISSING", ta) == null);
+
+    const apps = try application.whichApplications(node, ta);
+    defer {
+        for (apps) |ai| {
+            ta.free(ai.name);
+            ta.free(ai.description);
+            ta.free(ai.version);
+        }
+        ta.free(apps);
+    }
+    try std.testing.expectEqual(@as(usize, 1), apps.len);
+    try std.testing.expectEqualStrings("temp_app", apps[0].name);
+    try std.testing.expectEqualStrings("temp test", apps[0].description);
+    try std.testing.expectEqualStrings("9.9.9", apps[0].version);
+    try std.testing.expectEqual(application.AppState.running, apps[0].state);
+
+    // Stopping an unknown app fails.
+    if (application.stop(node, "ghost", 500)) |_| return error.TestUnexpectedResult else |_| {}
+
+    // Temporary app death leaves the node running.
+    node.stop(top1, ExitReason.crash("temp top died"));
+    waitDead(node, top1);
+    var i: usize = 0;
+    while (application.isRunning(node, "temp_app") and i < 2000) : (i += 1) sleepMs(1);
+    sleepMs(10);
+    try std.testing.expect(!application.isRunning(node, "temp_app"));
+    try std.testing.expect(!node.shutting_down.load(.acquire));
+}
+
+test "application: transitive dependencies start in order" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-deps");
+    defer node.deinit();
+
+    const a1 = Counter.Args{ .start = 1 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+    c1.id = "core_w";
+    const core_children = [_]supervisor.ChildSpec{c1};
+
+    const a2 = Counter.Args{ .start = 2 };
+    var c2 = supervisor.ChildSpec.worker(Counter, &a2);
+    c2.id = "db_w";
+    const db_children = [_]supervisor.ChildSpec{c2};
+
+    const a3 = Counter.Args{ .start = 3 };
+    var c3 = supervisor.ChildSpec.worker(Counter, &a3);
+    c3.id = "api_w";
+    const api_children = [_]supervisor.ChildSpec{c3};
+
+    const core = application.App{
+        .name = "core",
+        .start_type = .temporary,
+        .spec = .{ .strategy = .one_for_one, .children = &core_children },
+    };
+    const db = application.App{
+        .name = "db",
+        .start_type = .temporary,
+        .deps = &.{"core"},
+        .spec = .{ .strategy = .one_for_one, .children = &db_children },
+    };
+    const api = application.App{
+        .name = "api",
+        .start_type = .temporary,
+        .deps = &.{"db"},
+        .spec = .{ .strategy = .one_for_one, .children = &api_children },
+    };
+
+    try std.testing.expectError(error.DependencyNotRunning, application.start(node, api));
+    try application.ensureAllStarted(node, &.{ core, db, api });
+    try std.testing.expect(application.isRunning(node, "core"));
+    try std.testing.expect(application.isRunning(node, "db"));
+    try std.testing.expect(application.isRunning(node, "api"));
+
+    try application.stop(node, "api", 3000);
+    try application.stop(node, "db", 3000);
+    try application.stop(node, "core", 3000);
+    try std.testing.expect(!application.isRunning(node, "core"));
+}
+
+// ---------------------------------------------------------------------------
+// Additional distribution tests (ports 49250-49252)
+// ---------------------------------------------------------------------------
+
+const RemoteProbe = struct {
+    pub const State = struct { pings: u32 = 0, notes: u32 = 0 };
+    pub const Stats = struct { pings: u32, notes: u32 };
+    pub const Request = union(enum) { ping: i64, stats, who };
+    pub const Msg = union(enum) { note: i64 };
+    pub const Reply = union(enum) { pong: i64, report: Stats, pid: Pid };
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = from;
+        _ = ref;
+        switch (req) {
+            .ping => |v| {
+                state.pings += 1;
+                return .{ .reply = .{ .pong = v * 2 } };
+            },
+            .stats => return .{ .reply = .{ .report = .{ .pings = state.pings, .notes = state.notes } } },
+            .who => return .{ .reply = .{ .pid = ctx.selfPid() } },
+        }
+    }
+
+    pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        _ = from;
+        switch (msg) {
+            .note => |v| {
+                _ = v;
+                state.notes += 1;
+            },
+        }
+        return .ok;
+    }
+};
+const RemoteProbeSrv = gen_server.Server(RemoteProbe);
+
+test "dist: send/cast by name, remote pid reply routing, stats" {
+    const ta = std.testing.allocator;
+    const io = std.testing.io;
+    const node_b = try Node.init(ta, io, "probe_b@127.0.0.1:49251", .{ .cookie = "s3cret", .listen = "127.0.0.1:49251", .log_sink = .none });
+    defer node_b.deinit();
+    const node_a = try Node.init(ta, io, "probe_a@127.0.0.1:49250", .{ .cookie = "s3cret", .listen = "127.0.0.1:49250", .log_sink = .none });
+    defer node_a.deinit();
+
+    _ = try RemoteProbeSrv.start(node_b, {}, .{ .name = "probe" });
+    const rid = try node_a.dist.connect("127.0.0.1:49251");
+
+    // callByName carrying a union request/reply.
+    const ping_req: RemoteProbe.Request = .{ .ping = 21 };
+    const pong_reply = try node_a.dist.callByName(rid, "probe", ping_req, RemoteProbe.Reply, 2000, ta);
+    defer otp.edf.deinit(RemoteProbe.Reply, ta, pong_reply);
+    switch (pong_reply) {
+        .pong => |v| try std.testing.expectEqual(@as(i64, 42), v),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // sendByName with .send kind is delivered to handle_info.
+    const note_msg: RemoteProbe.Msg = .{ .note = 7 };
+    try std.testing.expect(node_a.dist.sendByName(rid, "probe", .send, note_msg));
+
+    // A reply carrying the remote server's pid routes back.
+    const who_req: RemoteProbe.Request = .who;
+    const who_reply = try node_a.dist.callByName(rid, "probe", who_req, RemoteProbe.Reply, 2000, ta);
+    defer otp.edf.deinit(RemoteProbe.Reply, ta, who_reply);
+    const remote_pid: Pid = switch (who_reply) {
+        .pid => |p| p,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(runtime.nodeId(node_b.name), remote_pid.node);
+
+    // Call the remote pid directly.
+    const ping2: RemoteProbe.Request = .{ .ping = 5 };
+    const pong2 = try runtime.call(remote_pid, ping2, RemoteProbe.Reply, 2000, ta);
+    defer otp.edf.deinit(RemoteProbe.Reply, ta, pong2);
+    switch (pong2) {
+        .pong => |v| try std.testing.expectEqual(@as(i64, 10), v),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Send to the remote pid (handle_info path).
+    const note2: RemoteProbe.Msg = .{ .note = 9 };
+    try std.testing.expect(runtime.send(remote_pid, note2));
+
+    // Stats reflect 2 pings and 2 notes (order-independent: poll).
+    var pings: u32 = 0;
+    var notes: u32 = 0;
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        const stats_req: RemoteProbe.Request = .stats;
+        const stats_reply = try node_a.dist.callByName(rid, "probe", stats_req, RemoteProbe.Reply, 2000, ta);
+        defer otp.edf.deinit(RemoteProbe.Reply, ta, stats_reply);
+        switch (stats_reply) {
+            .report => |s| {
+                pings = s.pings;
+                notes = s.notes;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        if (pings == 2 and notes == 2) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 2), pings);
+    try std.testing.expectEqual(@as(u32, 2), notes);
+
+    // Replies arriving over the wire are counted as remote_received.
+    try std.testing.expect(node_a.snapshot().remote_received >= 3);
+
+    // Wrong cookie is rejected during the handshake.
+    const node_c = try Node.init(ta, io, "probe_c@127.0.0.1:49252", .{ .cookie = "wrong", .listen = "127.0.0.1:49252", .log_sink = .none });
+    defer node_c.deinit();
+    try std.testing.expectError(error.HandshakeFailed, node_c.dist.connect("127.0.0.1:49251"));
+
+    // Connecting to a closed port fails.
+    if (node_a.dist.connect("127.0.0.1:49299")) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+// ---------------------------------------------------------------------------
+// Additional hot code loading tests
+// ---------------------------------------------------------------------------
+
+const HotMsgV1 = struct {
+    pub const name = "hot_msg";
+    pub const State = struct { n: i64 = 0 };
+    pub const Args = struct { start: i64 = 0 };
+    pub const Request = union(enum) { get };
+    pub const Msg = union(enum) { bump: i64, info_bump: i64 };
+    pub const Reply = i64;
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        return .{ .n = args.start };
+    }
+
+    pub fn handle_call(state: *State, ctx: *hotload.Ctx, req: Request) !gen_server.CallAction(Reply) {
+        _ = ctx;
+        switch (req) {
+            .get => return .{ .reply = state.n },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *hotload.Ctx, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        switch (msg) {
+            .bump => |d| state.n += d,
+            .info_bump => {},
+        }
+        return .ok;
+    }
+
+    pub fn handle_info(state: *State, ctx: *hotload.Ctx, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        _ = from;
+        switch (msg) {
+            .info_bump => |d| state.n += d * 10,
+            .bump => {},
+        }
+        return .ok;
+    }
+};
+const hot_msg_v1 = hotload.module(HotMsgV1);
+
+test "hotload: unknown module errors, cast/send routing, purge and version bookkeeping" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-hotload-extra");
+    defer node.deinit();
+
+    try std.testing.expectError(error.ModuleNotLoaded, hotload.start(node, "ghost_mod", {}, .{}));
+    try std.testing.expectError(error.ModuleNotLoaded, hotload.upgrade(node, "ghost_mod"));
+    try std.testing.expectEqual(@as(usize, 0), hotload.purge(node, "ghost_mod"));
+
+    try hotload.load(node, hot_msg_v1.name, 1, &hot_msg_v1.vtable);
+    const a = HotMsgV1.Args{ .start = 5 };
+    const pid = try hotload.start(node, hot_msg_v1.name, a, .{ .name = "hm" });
+    const get_req: HotMsgV1.Request = .get;
+    try std.testing.expectEqual(@as(i64, 5), try hotload.call(node, pid, get_req, i64, 1000, ta));
+
+    const bump: HotMsgV1.Msg = .{ .bump = 3 };
+    try std.testing.expect(hotload.cast(node, pid, bump));
+    const info_bump: HotMsgV1.Msg = .{ .info_bump = 2 };
+    try std.testing.expect(hotload.send(node, pid, info_bump));
+    // 5 + 3 (cast) + 2*10 (info) = 28; the sync call fences the async messages.
+    try std.testing.expectEqual(@as(i64, 28), try hotload.call(node, pid, get_req, i64, 1000, ta));
+
+    // A new version is loaded but the old proc is still alive: purge keeps v1.
+    try hotload.load(node, hot_msg_v1.name, 2, &hot_msg_v1.vtable);
+    try std.testing.expectEqual(@as(usize, 0), hotload.purge(node, hot_msg_v1.name));
+    const mods = try hotload.whichModules(node, ta);
+    defer {
+        for (mods) |m| ta.free(m.name);
+        ta.free(mods);
+    }
+    try std.testing.expectEqual(@as(usize, 1), mods.len);
+    try std.testing.expectEqual(@as(u64, 2), mods[0].current_vsn);
+    try std.testing.expectEqual(@as(u64, 1), mods[0].old_vsn);
+    try std.testing.expectEqual(@as(u32, 1), mods[0].procs);
+
+    // Reloading the current version replaces it in place (no third version).
+    try hotload.load(node, hot_msg_v1.name, 2, &hot_msg_v1.vtable);
+    const mods2 = try hotload.whichModules(node, ta);
+    defer {
+        for (mods2) |m| ta.free(m.name);
+        ta.free(mods2);
+    }
+    try std.testing.expectEqual(@as(u64, 2), mods2[0].current_vsn);
+    try std.testing.expectEqual(@as(u64, 1), mods2[0].old_vsn);
+
+    // Once the old process is gone, the old version can be purged.
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+    var purged: usize = 0;
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        purged = hotload.purge(node, hot_msg_v1.name);
+        if (purged > 0) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), purged);
+    const mods3 = try hotload.whichModules(node, ta);
+    defer {
+        for (mods3) |m| ta.free(m.name);
+        ta.free(mods3);
+    }
+    try std.testing.expectEqual(@as(usize, 1), mods3.len);
+    try std.testing.expectEqual(@as(u64, 0), mods3[0].old_vsn);
+    try std.testing.expectEqual(@as(u32, 0), mods3[0].procs);
+}
 

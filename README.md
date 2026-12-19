@@ -19,8 +19,10 @@ src/
   hotload.zig      two-version module registry: load / start / upgrade / purge
   log.zig          level-filtered logger (stderr / capture sink)
   metrics.zig      atomic counters + named counter/gauge registry
-build.zig          `zig build test`, `zig build run`
+build.zig          `zig build test`, `zig build bench`, `zig build run-*`
 examples/demo.zig  supervised app + crash recovery + hot upgrade + metrics
+examples/          ping_pong, supervisor_tree, distributed demos
+bench/main.zig     EDF / runtime / metrics benchmarks
 ```
 
 ## Quick start
@@ -83,8 +85,27 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 14 tests: edf, gen_server, supervisor, application, dist, hotload
+zig build test    # 33 tests: edf, gen_server, supervisor, application, dist, hotload, metrics, log
 zig build run     # examples/demo.zig
+```
+
+## Benchmarks
+
+```
+zig build bench   # EDF encode/decode/parse, runtime cast/call/spawn, metrics
+```
+
+Each benchmark auto-calibrates to ~200 ms and prints ns/op and ops/s. The
+benchmark binary is built ReleaseFast by default even when the rest of the
+build is Debug.
+
+## Examples
+
+```
+zig build run                 # supervised app + crash recovery + hot upgrade + metrics
+zig build run-ping-pong       # ctx.call loop, send/handle_info, monitor/DOWN
+zig build run-supervisor-tree # nested supervisors + simple_one_for_one pool
+zig build run-distributed     # two nodes: handshake, call/cast by name, remote pid
 ```
 
 ## Caveats / out of scope

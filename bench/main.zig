@@ -1,0 +1,377 @@
+//! otpz benchmarks: EDF codec (mirroring ergo's net/edf/benchmarks_test.go)
+//! plus runtime messaging and metrics micro-benchmarks.
+//!
+//! Run with: `zig build bench` (compiled ReleaseFast by default; pass
+//! `-Doptimize=...` to override).
+const std = @import("std");
+const otp = @import("otpz");
+const Allocator = std.mem.Allocator;
+const gen_server = otp.gen_server;
+const Node = otp.Node;
+const Pid = otp.Pid;
+
+// ---------------------------------------------------------------------------
+// Generic EDF encode / decode / parse benchmark contexts
+// ---------------------------------------------------------------------------
+
+fn Encode(comptime T: type) type {
+    return struct {
+        alloc: Allocator,
+        value: T,
+
+        fn run(c: *const @This()) anyerror!void {
+            const bytes = try otp.edf.encode(c.alloc, c.value);
+            c.alloc.free(bytes);
+        }
+    };
+}
+
+fn Decode(comptime T: type) type {
+    return struct {
+        alloc: Allocator,
+        encoded: []u8,
+
+        fn run(c: *const @This()) anyerror!void {
+            const v = try otp.edf.decode(T, c.alloc, c.encoded);
+            otp.edf.deinit(T, c.alloc, v);
+        }
+    };
+}
+
+const Worker = struct {
+    name: []const u8,
+    pid: Pid,
+    n: u32,
+    flag: bool,
+    ratio: f64,
+};
+
+const TagMsg = union(enum) {
+    ping,
+    set: i64,
+    tag: struct { name: []const u8, pid: Pid },
+};
+
+const Color = enum { red, green, blue };
+
+const Roundtrip = struct {
+    alloc: Allocator,
+    value: Worker,
+
+    fn run(c: *const @This()) anyerror!void {
+        const bytes = try otp.edf.encode(c.alloc, c.value);
+        defer c.alloc.free(bytes);
+        const v = try otp.edf.decode(Worker, c.alloc, bytes);
+        otp.edf.deinit(Worker, c.alloc, v);
+    }
+};
+
+const Parse = struct {
+    alloc: Allocator,
+    encoded: []u8,
+
+    fn run(c: *const @This()) anyerror!void {
+        var arena_state = std.heap.ArenaAllocator.init(c.alloc);
+        defer arena_state.deinit();
+        const tree = try otp.edf.parse(arena_state.allocator(), c.encoded);
+        const n = tree.get("n") orelse return error.MissingField;
+        switch (n) {
+            .uint, .int => {},
+            else => return error.UnexpectedTag,
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Harness: auto-calibrated wall-clock timing
+// ---------------------------------------------------------------------------
+
+const Bench = struct {
+    io: std.Io,
+    warmup_ns: i96 = 25 * std.time.ns_per_ms,
+    measure_ns: i96 = 200 * std.time.ns_per_ms,
+    max_iters: u64 = 100_000_000,
+
+    fn run(
+        self: *const Bench,
+        name: []const u8,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx)) anyerror!void,
+        ops_per_iter: u64,
+    ) !void {
+        // Warmup.
+        var iters: u64 = 0;
+        var t0 = std.Io.Timestamp.now(self.io, .awake);
+        while (true) {
+            try func(ctx);
+            iters += 1;
+            const elapsed = t0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds;
+            if (elapsed >= self.warmup_ns or iters >= 1_000_000) break;
+        }
+
+        // Measurement.
+        iters = 0;
+        t0 = std.Io.Timestamp.now(self.io, .awake);
+        var elapsed: i96 = 0;
+        while (true) {
+            try func(ctx);
+            iters += 1;
+            if (iters < 64 or (iters & 0x3f) == 0) {
+                elapsed = t0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds;
+                if (elapsed >= self.measure_ns or iters >= self.max_iters) break;
+            }
+        }
+
+        const total_ops: u64 = iters * ops_per_iter;
+        const elapsed_f: f64 = @floatFromInt(if (elapsed > 0) elapsed else 1);
+        const ops_f: f64 = @floatFromInt(total_ops);
+        const ns_per_op = elapsed_f / ops_f;
+        const ops_per_sec = ops_f * @as(f64, @floatFromInt(std.time.ns_per_s)) / elapsed_f;
+        std.debug.print("{s:<30} {d:>10} ops  {d:>12.1} ns/op  {d:>12.1} ops/s\n", .{
+            name, total_ops, ns_per_op, ops_per_sec,
+        });
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Runtime benchmark server
+// ---------------------------------------------------------------------------
+
+const Sink = struct {
+    pub const State = struct { n: u64 = 0 };
+    pub const Request = union(enum) { count };
+    pub const Msg = union(enum) { noop };
+    pub const Reply = u64;
+
+    pub fn init(alloc: Allocator, args: void) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        switch (req) {
+            .count => return .{ .reply = state.n },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        _ = ctx;
+        _ = msg;
+        state.n += 1;
+        return .ok;
+    }
+};
+
+const SinkSrv = gen_server.Server(Sink);
+
+const CastCtx = struct {
+    node: *Node,
+    pid: Pid,
+    const batch: u64 = 128;
+
+    fn run(c: *const @This()) anyerror!void {
+        var i: usize = 0;
+        while (i < batch) : (i += 1) {
+            if (!SinkSrv.cast(c.node, c.pid, Sink.Msg.noop)) return error.CastFailed;
+        }
+        // Synchronous call behind the casts: drains the queue (FIFO mailbox).
+        const n = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+        _ = n;
+    }
+};
+
+const CallCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        const n = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+        _ = n;
+    }
+};
+
+const SpawnCtx = struct {
+    node: *Node,
+
+    fn run(c: *const @This()) anyerror!void {
+        const pid = try SinkSrv.spawn(c.node, {}, .{});
+        c.node.stop(pid, otp.ExitReason.shutdown);
+        while (c.node.isAlive(pid)) std.atomic.spinLoopHint();
+    }
+};
+
+const IncrCtx = struct { m: *otp.metrics.Metrics };
+fn incrRun(c: *const IncrCtx) anyerror!void {
+    c.m.incr("bench.counter", 1);
+}
+
+const GetCtx = struct { m: *otp.metrics.Metrics };
+fn getRun(c: *const GetCtx) anyerror!void {
+    if (c.m.getCounter("bench.counter") == null) return error.Missing;
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+pub fn main(init: std.process.Init) !void {
+    var gpa_state: std.heap.SafeAllocator = .init(init.gpa, .{});
+    defer {
+        _ = gpa_state.deinit();
+    }
+    const alloc = gpa_state.allocator();
+    const io = init.io;
+    const bench = Bench{ .io = io };
+
+    // ---- EDF: strings / binary blobs -------------------------------------
+    std.debug.print("-- EDF codec --\n", .{});
+    {
+        const s: []const u8 = "Ergo Framework";
+        const enc = Encode([]const u8){ .alloc = alloc, .value = s };
+        try bench.run("edf.encode.string", &enc, Encode([]const u8).run, 1);
+        const bytes = try otp.edf.encode(alloc, s);
+        defer alloc.free(bytes);
+        const dec = Decode([]const u8){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.string", &dec, Decode([]const u8).run, 1);
+    }
+    {
+        const big = try alloc.alloc(u8, 1024);
+        defer alloc.free(big);
+        @memset(big, 'x');
+        const enc = Encode([]const u8){ .alloc = alloc, .value = big };
+        try bench.run("edf.encode.string_1k", &enc, Encode([]const u8).run, 1);
+        const bytes = try otp.edf.encode(alloc, big);
+        defer alloc.free(bytes);
+        const dec = Decode([]const u8){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.string_1k", &dec, Decode([]const u8).run, 1);
+    }
+
+    // ---- EDF: scalars ----------------------------------------------------
+    {
+        const enc = Encode(i64){ .alloc = alloc, .value = -42 };
+        try bench.run("edf.encode.int", &enc, Encode(i64).run, 1);
+        const bytes = try otp.edf.encode(alloc, @as(i64, -42));
+        defer alloc.free(bytes);
+        const dec = Decode(i64){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.int", &dec, Decode(i64).run, 1);
+    }
+    {
+        const enc = Encode(otp.Pid){ .alloc = alloc, .value = .{ .node = 3, .id = 99 } };
+        try bench.run("edf.encode.pid", &enc, Encode(otp.Pid).run, 1);
+        const bytes = try otp.edf.encode(alloc, otp.Pid{ .node = 3, .id = 99 });
+        defer alloc.free(bytes);
+        const dec = Decode(otp.Pid){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.pid", &dec, Decode(otp.Pid).run, 1);
+    }
+    {
+        const enc = Encode(otp.Ref){ .alloc = alloc, .value = 0xdeadbeef };
+        try bench.run("edf.encode.ref", &enc, Encode(otp.Ref).run, 1);
+        const bytes = try otp.edf.encode(alloc, @as(otp.Ref, 0xdeadbeef));
+        defer alloc.free(bytes);
+        const dec = Decode(otp.Ref){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.ref", &dec, Decode(otp.Ref).run, 1);
+    }
+    {
+        const enc = Encode(Color){ .alloc = alloc, .value = .green };
+        try bench.run("edf.encode.enum", &enc, Encode(Color).run, 1);
+        const bytes = try otp.edf.encode(alloc, Color.green);
+        defer alloc.free(bytes);
+        const dec = Decode(Color){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.enum", &dec, Decode(Color).run, 1);
+    }
+
+    // ---- EDF: composites -------------------------------------------------
+    {
+        const nums = [_]i32{ 12345, -67890, 12345, -67890 };
+        const sl: []const i32 = &nums;
+        const enc = Encode([]const i32){ .alloc = alloc, .value = sl };
+        try bench.run("edf.encode.slice", &enc, Encode([]const i32).run, 1);
+        const bytes = try otp.edf.encode(alloc, sl);
+        defer alloc.free(bytes);
+        const dec = Decode([]const i32){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.slice", &dec, Decode([]const i32).run, 1);
+    }
+    {
+        const nums = [_]i32{ 12345, -67890, 12345, -67890 };
+        const enc = Encode([4]i32){ .alloc = alloc, .value = nums };
+        try bench.run("edf.encode.array", &enc, Encode([4]i32).run, 1);
+        const bytes = try otp.edf.encode(alloc, nums);
+        defer alloc.free(bytes);
+        const dec = Decode([4]i32){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.array", &dec, Decode([4]i32).run, 1);
+    }
+    {
+        const w = Worker{ .name = "worker", .pid = .{ .node = 3, .id = 99 }, .n = 7, .flag = true, .ratio = 0.25 };
+        const enc = Encode(Worker){ .alloc = alloc, .value = w };
+        try bench.run("edf.encode.struct", &enc, Encode(Worker).run, 1);
+        const bytes = try otp.edf.encode(alloc, w);
+        defer alloc.free(bytes);
+        const dec = Decode(Worker){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.struct", &dec, Decode(Worker).run, 1);
+        const rt = Roundtrip{ .alloc = alloc, .value = w };
+        try bench.run("edf.roundtrip.struct", &rt, Roundtrip.run, 1);
+        const parse = Parse{ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.parse.struct", &parse, Parse.run, 1);
+    }
+    {
+        var workers: [8]Worker = undefined;
+        for (&workers, 0..) |*w, i| {
+            w.* = .{
+                .name = "worker",
+                .pid = .{ .node = 1, .id = i },
+                .n = @intCast(i),
+                .flag = i % 2 == 0,
+                .ratio = 0.5,
+            };
+        }
+        const ws: []const Worker = &workers;
+        const enc = Encode([]const Worker){ .alloc = alloc, .value = ws };
+        try bench.run("edf.encode.slice_struct", &enc, Encode([]const Worker).run, 1);
+        const bytes = try otp.edf.encode(alloc, ws);
+        defer alloc.free(bytes);
+        const dec = Decode([]const Worker){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.slice_struct", &dec, Decode([]const Worker).run, 1);
+    }
+    {
+        const m: TagMsg = .{ .tag = .{ .name = "x", .pid = .{ .node = 3, .id = 99 } } };
+        const enc = Encode(TagMsg){ .alloc = alloc, .value = m };
+        try bench.run("edf.encode.union", &enc, Encode(TagMsg).run, 1);
+        const bytes = try otp.edf.encode(alloc, m);
+        defer alloc.free(bytes);
+        const dec = Decode(TagMsg){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.union", &dec, Decode(TagMsg).run, 1);
+    }
+
+    // ---- Runtime messaging + lifecycle -----------------------------------
+    std.debug.print("\n-- runtime --\n", .{});
+    const node = try Node.init(alloc, io, "bench@127.0.0.1", .{ .log_sink = .none, .log_level = .err });
+    defer node.deinit();
+    const sink = try SinkSrv.start(node, {}, .{ .name = "sink" });
+
+    const cast_ctx = CastCtx{ .node = node, .pid = sink };
+    try bench.run("runtime.cast", &cast_ctx, CastCtx.run, CastCtx.batch);
+    const call_ctx = CallCtx{ .node = node, .pid = sink };
+    try bench.run("runtime.call", &call_ctx, CallCtx.run, 1);
+    {
+        var spawn_bench = bench;
+        spawn_bench.measure_ns = 100 * std.time.ns_per_ms;
+        spawn_bench.max_iters = 1_000;
+        const spawn_ctx = SpawnCtx{ .node = node };
+        try spawn_bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1);
+    }
+
+    // ---- Metrics ----------------------------------------------------------
+    std.debug.print("\n-- metrics --\n", .{});
+    var metrics = otp.metrics.Metrics.init(alloc);
+    defer metrics.deinit();
+    const incr_ctx = IncrCtx{ .m = &metrics };
+    try bench.run("metrics.incr", &incr_ctx, incrRun, 1);
+    const get_ctx = GetCtx{ .m = &metrics };
+    try bench.run("metrics.getCounter", &get_ctx, getRun, 1);
+
+    std.debug.print("\ndone.\n", .{});
+}
