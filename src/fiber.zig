@@ -119,9 +119,9 @@ pub inline fn switchContext(old: *Context, new: *const Context) void {
               .memory = true,
             }),
         .x86_64 => asm volatile (
-            \\ call %[core]
+            \\ call *%[core]
             :
-            : [core] "X" (&switchCore),
+            : [core] "r" (&switchCore),
               [old] "{rdi}" (old),
               [new] "{rsi}" (new),
             : .{
@@ -148,9 +148,11 @@ pub inline fn switchContext(old: *Context, new: *const Context) void {
     }
 }
 
-fn switchCore(old: *Context, new: *const Context) callconv(.naked) void {
-    _ = old;
-    _ = new;
+/// The asm reads `old`/`new` from the System V argument registers (rdi/rsi on
+/// x86_64, x0/x1 on aarch64) directly, so the naked stub takes no parameters
+/// (the x86_64 self-hosted backend does not support naked functions with
+/// parameters). `switchContext` still passes the pointers in those registers.
+fn switchCore() callconv(.naked) void {
     switch (builtin.cpu.arch) {
         .aarch64 => asm volatile (
             \\ stp x19, x20, [x0, #0]
@@ -214,10 +216,10 @@ fn fiberEntry() callconv(.naked) void {
         .x86_64 => asm volatile (
             \\ movq (%%rsp), %%rdi
             \\ xorl %%ebp, %%ebp
-            \\ jmp %[main:P]
+            \\ jmp *%[main]
             :
-            : [main] "X" (&fiberMain),
-        ),
+            : [main] "r" (&fiberMain),
+            : .{ .rdi = true }),
         else => @compileError("fiber: unsupported architecture"),
     }
 }
