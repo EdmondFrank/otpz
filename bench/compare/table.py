@@ -26,6 +26,7 @@ CANONICAL = [
     "codec.encode.map", "codec.decode.map",
     "runtime.cast", "runtime.call", "runtime.call_named", "runtime.spawn+stop",
     "ping.local11", "ping.localNN",
+    "ping.network11", "ping.networkNN",
 ]
 
 STACKS = [("otpz", "otpz (Zig)"), ("go", "Ergo (Go)"), ("elixir", "Elixir (OTP 28)")]

@@ -125,4 +125,21 @@ pub fn build(b: *std.Build) void {
     bench_mem_cmd.addPassthruArgs();
     const bench_mem_step = b.step("bench-memusage", "Run the memory usage per-process benchmark");
     bench_mem_step.dependOn(&bench_mem_cmd.step);
+
+    // Distributed pub/sub benchmark aligned with
+    // ergo-services/benchmarks/distributed-pub-sub-1M.
+    const bench_pubsub_mod = b.createModule(.{
+        .root_source_file = b.path("bench/pubsub.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .link_libc = true,
+    });
+    bench_pubsub_mod.addImport("otpz", otpz_bench_mod);
+    const bench_pubsub_exe = b.addExecutable(.{ .name = "otpz-bench-pubsub", .root_module = bench_pubsub_mod });
+    b.installArtifact(bench_pubsub_exe);
+    const bench_pubsub_cmd = b.addRunArtifact(bench_pubsub_exe);
+    bench_pubsub_cmd.step.dependOn(b.getInstallStep());
+    bench_pubsub_cmd.addPassthruArgs();
+    const bench_pubsub_step = b.step("bench-pubsub", "Run the distributed pub/sub benchmark");
+    bench_pubsub_step.dependOn(&bench_pubsub_cmd.step);
 }

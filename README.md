@@ -87,7 +87,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 33 tests: edf, gen_server, supervisor, application, dist, hotload, metrics, log
+zig build test    # 36 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log
 zig build run     # examples/demo.zig
 ```
 
@@ -97,13 +97,17 @@ zig build run     # examples/demo.zig
 zig build bench            # EDF encode/decode/parse, runtime cast/call/spawn, metrics
 zig build bench-ping       # ping suite aligned with ergo-services/benchmarks/ping
 zig build bench-memusage   # memory usage per process (upstream memusage suite)
+zig build bench-pubsub     # distributed pub/sub: 1 event -> N subscribers
 ```
 
 `zig build bench` auto-calibrates each case to ~200 ms and prints ns/op and
 ops/s. Benchmarks (and the library module they import) are built ReleaseFast
 by default even when the rest of the build is Debug. EDF codec cases include
 the shapes from `ergo-services/benchmarks/serial` (complex/nested structs,
-entry-list maps, process ids).
+entry-list maps, process ids). Encode cases use `edf.Buffer`, a reusable
+growable buffer (matching Go Ergo's pooled `lib.TakeBuffer()` methodology), so
+large payloads are not measured through fresh page allocation each iteration;
+`edf.encode` / `edf.encodeInto` remain the one-shot and preallocated APIs.
 
 ### Ping suite (aligned with `ergo-services/benchmarks/ping`)
 
@@ -141,10 +145,23 @@ at `Node.init`), unlike Go's growable ~2-4 KiB goroutines, so the upstream
 1M-process run is not practical (1M x 256 KiB = 256 GiB). Use `--procs` /
 `--stack-bytes` to scale.
 
-The distributed pub/sub 1M benchmark from
-`ergo-services/benchmarks/distributed-pub-sub-1M` is not covered yet: otpz
-has no event registration / `monitor_event` / cross-node subscription-sharing
-API.
+### Events / pub/sub and distributed benchmark
+
+`otp.events` implements Ergo-style events: `registerEvent`, `unregisterEvent`,
+`sendEvent` (owner token), `monitorEvent` / `demonitorEvent`, with
+`gen_server` subscribers declaring `EventMsg` and `handle_event`. Local
+fan-out shares one ref-counted encoded payload (`runtime.SharedPayload`), and
+distributed subscription sharing sends one `event_sub` frame per
+(event, consumer node) and one `event_send` frame per subscribed node (an
+`event_sub_ack` frame lets callers observe when the owner registered the
+node via `node.events.acked`). Exiting processes unsubscribe automatically.
+
+`zig build bench-pubsub -- [--nodes N] [--per-node N] [--stack-bytes N] [--quick]`
+mirrors `ergo-services/benchmarks/distributed-pub-sub-1M`: default 10 nodes x
+100,000 subscribers = 1,000,000 (4 KiB fiber stacks; `--quick` runs 10 x
+10,000). It prints steps, `Time to publish`, `Time to deliver all`, network
+message count (= consumer nodes), delivery rate, and the canonical
+`pubsub.deliver ... ops ... ns/op ... ops/s` line.
 
 Cross-runtime comparison against Go Ergo and Elixir/OTP 28:
 see [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md); reproduce with

@@ -504,7 +504,130 @@ func runPing(node gen.Node) {
 	}
 }
 
+// ---- ping (network, aligned with ergo-services/benchmarks/ping) -----------
+
+var pingNetWG sync.WaitGroup
+
+type netPong struct{ act.Actor }
+
+func netPongFactory() gen.ProcessBehavior { return &netPong{} }
+
+func (p *netPong) HandleMessage(from gen.PID, message any) error {
+	pingNetWG.Done()
+	return nil
+}
+
+type netSenderArgs struct {
+	target gen.ProcessID
+	n      int
+	ready  chan<- struct{}
+	start  <-chan struct{}
+}
+
+type netGo struct{}
+
+type netSender struct {
+	act.Actor
+	args *netSenderArgs
+}
+
+func netSenderFactory() gen.ProcessBehavior { return &netSender{} }
+
+func (s *netSender) Init(args ...any) error {
+	for _, a := range args {
+		if v, ok := a.(*netSenderArgs); ok {
+			s.args = v
+		}
+	}
+	return nil
+}
+
+func (s *netSender) HandleMessage(from gen.PID, message any) error {
+	if _, ok := message.(netGo); !ok {
+		return nil
+	}
+	s.args.ready <- struct{}{}
+	<-s.args.start
+	target := s.args.target
+	for i := 0; i < s.args.n; i++ {
+		if err := s.Send(target, 1); err != nil {
+			panic(err)
+		}
+	}
+	return nil
+}
+
+func runPingNetwork() {
+	fmt.Println("\n-- ping (network) --")
+	cases := []struct {
+		name   string
+		tag    string
+		np     int
+		n      int
+	}{
+		{"ping.network11", "11", 1, 200_000},
+		{"ping.networkNN", "NN", stdruntime.NumCPU(), 50_000},
+	}
+	for _, tc := range cases {
+		opts := gen.NodeOptions{}
+		opts.Network.Cookie = "bench_cookie"
+		opts.Log.DefaultLogger.Disable = true
+		pingNode, err := ergo.StartNode(gen.Atom(fmt.Sprintf("netping_%s_n1@localhost", tc.tag)), opts)
+		if err != nil {
+			panic(err)
+		}
+		pongNode, err := ergo.StartNode(gen.Atom(fmt.Sprintf("netping_%s_n2@localhost", tc.tag)), opts)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := pingNode.Network().GetNode(pongNode.Name()); err != nil {
+			panic(err)
+		}
+		pongNames := make([]gen.Atom, tc.np)
+		for i := 0; i < tc.np; i++ {
+			name := gen.Atom(fmt.Sprintf("pong_%d", i))
+			pongNames[i] = name
+			if _, err := pongNode.SpawnRegister(name, netPongFactory, gen.ProcessOptions{}); err != nil {
+				panic(err)
+			}
+		}
+		pingNetWG = sync.WaitGroup{}
+		pingNetWG.Add(tc.np * tc.n)
+		ready := make(chan struct{}, tc.np)
+		start := make(chan struct{})
+		for i := 0; i < tc.np; i++ {
+			args := &netSenderArgs{
+				target: gen.ProcessID{Name: pongNames[i], Node: pongNode.Name()},
+				n:      tc.n,
+				ready:  ready,
+				start:  start,
+			}
+			pid, err := pingNode.Spawn(netSenderFactory, gen.ProcessOptions{}, args)
+			if err != nil {
+				panic(err)
+			}
+			if err := pingNode.Send(pid, netGo{}); err != nil {
+				panic(err)
+			}
+		}
+		for i := 0; i < tc.np; i++ {
+			<-ready
+		}
+		t0 := time.Now()
+		close(start)
+		pingNetWG.Wait()
+		elapsed := float64(time.Since(t0).Nanoseconds())
+		total := tc.np * tc.n
+		nsPerOp := elapsed / float64(total)
+		opsPerSec := float64(total) * 1e9 / elapsed
+		fmt.Printf("%-30s %10d ops  %12.1f ns/op  %12.1f ops/s\n", tc.name, total, nsPerOp, opsPerSec)
+		pingNode.StopForce()
+		pongNode.StopForce()
+	}
+}
+
 func main() {
+
 	runCodec()
 
 	nopt := gen.NodeOptions{}
@@ -533,6 +656,7 @@ func main() {
 	}
 	<-done
 	runPing(node)
+	runPingNetwork()
 	node.StopForce()
 	fmt.Println("\ndone.")
 }

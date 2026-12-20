@@ -843,6 +843,33 @@ test "edf: primitive round-trips" {
     }
 }
 
+test "edf: Buffer reuses capacity and matches encode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+
+    var buf = edf.Buffer.init(ta);
+    defer buf.deinit();
+
+    const first = try buf.encode(@as([]const u8, "hello"));
+    try std.testing.expectEqualSlices(u8, try edf.encode(ta, @as([]const u8, "hello")), first);
+    try std.testing.expectEqual(first.len, buf.list.items.len);
+    buf.reset();
+    try std.testing.expectEqual(@as(usize, 0), buf.list.items.len);
+
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'x');
+    const encoded = try buf.encode(@as([]const u8, &big));
+    try std.testing.expectEqual(@as(usize, 1 + 1 + 4 + 4096), encoded.len);
+    try std.testing.expectEqual(@as(u8, edf.version), encoded[0]);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(edf.Tag.string)), encoded[1]);
+
+    buf.reset();
+    const again = try buf.encode(@as([]const u8, "hello"));
+    try std.testing.expectEqualSlices(u8, try edf.encode(ta, @as([]const u8, "hello")), again);
+    try std.testing.expect(buf.list.capacity >= 4096);
+}
+
 test "edf: nested structs, slices of strings, optionals and missing fields" {
     const ta = std.testing.allocator;
 
@@ -1804,5 +1831,145 @@ test "hotload: unknown module errors, cast/send routing, purge and version bookk
     try std.testing.expectEqual(@as(usize, 1), mods3.len);
     try std.testing.expectEqual(@as(u64, 0), mods3[0].old_vsn);
     try std.testing.expectEqual(@as(u32, 0), mods3[0].procs);
+}
+
+// ---------------------------------------------------------------------------
+// Events / pubsub
+// ---------------------------------------------------------------------------
+
+fn waitCounter(counter: *std.atomic.Value(u64), target: u64) !void {
+    var i: usize = 0;
+    while (counter.load(.acquire) < target) : (i += 1) {
+        if (i > 5000) return error.TestTimeout;
+        sleepMs(1);
+    }
+}
+
+const EventSink = struct {
+    pub const State = struct {
+        got: *std.atomic.Value(u64),
+        last_len: usize = 0,
+    };
+    pub const Args = struct {
+        event: otp.Event,
+        ready: *std.atomic.Value(u64),
+        got: *std.atomic.Value(u64),
+    };
+    pub const Request = void;
+    pub const Reply = void;
+    pub const Msg = void;
+    pub const EventMsg = struct { payload: []const u8 };
+
+    pub fn init_ctx(alloc: std.mem.Allocator, ctx: *gen_server.Context, args: Args) !State {
+        _ = alloc;
+        try otp.events.monitorEvent(ctx.node, ctx.selfPid(), args.event);
+        _ = args.ready.fetchAdd(1, .monotonic);
+        return .{ .got = args.got };
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(Reply) {
+        _ = state;
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        _ = req;
+        return .{ .reply = {} };
+    }
+
+    pub fn handle_event(
+        state: *State,
+        ctx: *gen_server.Context,
+        from: Pid,
+        event: otp.Event,
+        timestamp: i64,
+        message: EventMsg,
+    ) !gen_server.CastAction {
+        _ = ctx;
+        _ = from;
+        _ = event;
+        _ = timestamp;
+        state.last_len = message.payload.len;
+        _ = state.got.fetchAdd(1, .monotonic);
+        return .ok;
+    }
+};
+const EventSinkSrv = gen_server.Server(EventSink);
+
+test "events: local register, monitor, send and cleanup on exit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+    const node = try makeTestNode(ta, "events_local@127.0.0.1");
+    defer node.deinit();
+
+    const token = try otp.events.registerEvent(node, "local.event");
+    try std.testing.expectError(error.EventTaken, otp.events.registerEvent(node, "local.event"));
+
+    const ev = otp.Event{ .node = node.id, .name = "local.event" };
+    var ready = std.atomic.Value(u64).init(0);
+    var got = std.atomic.Value(u64).init(0);
+    const pid = try EventSinkSrv.spawn(node, .{ .event = ev, .ready = &ready, .got = &got }, .{});
+    try waitCounter(&ready, 1);
+
+    try otp.events.sendEvent(node, "local.event", token, .{ .payload = "test" });
+    try waitCounter(&got, 1);
+
+    // Duplicate monitor is a no-op (delivery happens once).
+    try otp.events.monitorEvent(node, pid, ev);
+    try otp.events.sendEvent(node, "local.event", token, .{ .payload = "again" });
+    try waitCounter(&got, 2);
+
+    // Wrong token is rejected by the owner check.
+    try std.testing.expectError(error.EventOwner, otp.events.sendEvent(node, "local.event", 0xdead, .{ .payload = "x" }));
+
+    // Process exit removes the subscription.
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+    try otp.events.sendEvent(node, "local.event", token, .{ .payload = "test" });
+    try std.testing.expectEqual(@as(u64, 2), got.load(.acquire));
+
+    otp.events.unregisterEvent(node, "local.event");
+    try std.testing.expectError(error.EventUnknown, otp.events.sendEvent(node, "local.event", token, .{ .payload = "x" }));
+}
+
+test "events: distributed pub/sub delivers locally on each consumer node" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+    const io = std.testing.io;
+    const producer = try Node.init(ta, io, "ev_prod@127.0.0.1:49351", .{
+        .cookie = "s3cret",
+        .listen = "127.0.0.1:49351",
+        .log_sink = .none,
+    });
+    defer producer.deinit();
+    const consumer = try Node.init(ta, io, "ev_cons@127.0.0.1", .{ .cookie = "s3cret", .log_sink = .none });
+    defer consumer.deinit();
+
+    const remote = try consumer.dist.connect("127.0.0.1:49351");
+    try std.testing.expectEqual(producer.id, remote);
+
+    const token = try otp.events.registerEvent(producer, "shared.event");
+    const ev = otp.Event{ .node = producer.id, .name = "shared.event" };
+    var ready = std.atomic.Value(u64).init(0);
+    var got = std.atomic.Value(u64).init(0);
+    const a = try EventSinkSrv.spawn(consumer, .{ .event = ev, .ready = &ready, .got = &got }, .{});
+    const b = try EventSinkSrv.spawn(consumer, .{ .event = ev, .ready = &ready, .got = &got }, .{});
+    try waitCounter(&ready, 2);
+    try waitCounter(&consumer.events.acked, 1);
+
+    try otp.events.sendEvent(producer, "shared.event", token, .{ .payload = "test" });
+    try waitCounter(&got, 2);
+
+    consumer.stop(a, ExitReason.shutdown);
+    waitDead(consumer, a);
+    try otp.events.sendEvent(producer, "shared.event", token, .{ .payload = "test" });
+    try waitCounter(&got, 3);
+    try std.testing.expect(b.id != a.id);
+
+    consumer.stop(b, ExitReason.shutdown);
+    waitDead(consumer, b);
+    try otp.events.sendEvent(producer, "shared.event", token, .{ .payload = "test" });
+    try std.testing.expectEqual(@as(u64, 3), got.load(.acquire));
 }
 

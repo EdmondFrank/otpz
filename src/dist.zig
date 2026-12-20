@@ -30,6 +30,10 @@ const net = std.Io.net;
 const ftype_hello: u8 = 1;
 const ftype_deliver: u8 = 2;
 const ftype_bye: u8 = 3;
+const ftype_event_sub: u8 = 4;
+const ftype_event_unsub: u8 = 5;
+const ftype_event_send: u8 = 6;
+const ftype_event_sub_ack: u8 = 7;
 const max_frame: u32 = 16 * 1024 * 1024;
 
 const Peer = struct {
@@ -265,6 +269,95 @@ pub const Manager = struct {
         }
     }
 
+    // ---- events -----------------------------------------------------------
+
+    /// Consumer node -> owner node: first local subscriber for a remote event.
+    pub fn sendEventSub(self: *Manager, owner_node: u32, name: []const u8) bool {
+        const peer = self.findPeer(owner_node) orelse return false;
+        const alloc = self.node.alloc;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(alloc);
+        putU16(alloc, &b, @intCast(name.len)) catch return false;
+        b.appendSlice(alloc, name) catch return false;
+        writeFrame(peer, ftype_event_sub, b.items) catch {
+            self.peerClosed(peer);
+            return false;
+        };
+        return true;
+    }
+
+    pub fn sendEventUnsub(self: *Manager, owner_node: u32, name: []const u8) bool {
+        const peer = self.findPeer(owner_node) orelse return false;
+        const alloc = self.node.alloc;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(alloc);
+        putU16(alloc, &b, @intCast(name.len)) catch return false;
+        b.appendSlice(alloc, name) catch return false;
+        writeFrame(peer, ftype_event_unsub, b.items) catch {
+            self.peerClosed(peer);
+            return false;
+        };
+        return true;
+    }
+
+    /// Owner node -> consumer node: one frame per subscribed consumer node.
+    pub fn sendEventDelivery(self: *Manager, consumer_node: u32, name: []const u8, from: Pid, payload: []const u8) bool {
+        const peer = self.findPeer(consumer_node) orelse return false;
+        const alloc = self.node.alloc;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(alloc);
+        putU32(alloc, &b, from.node) catch return false;
+        putU64(alloc, &b, from.id) catch return false;
+        putU16(alloc, &b, @intCast(name.len)) catch return false;
+        b.appendSlice(alloc, name) catch return false;
+        putU32(alloc, &b, @intCast(payload.len)) catch return false;
+        b.appendSlice(alloc, payload) catch return false;
+        writeFrame(peer, ftype_event_send, b.items) catch {
+            self.peerClosed(peer);
+            return false;
+        };
+        return true;
+    }
+
+    fn handleEventSub(self: *Manager, peer: *Peer, body: []const u8) void {
+        var r = Rd{ .b = body };
+        const n = r.get16() catch return;
+        const name = r.take(n) catch return;
+        self.node.eventRemoteSub(peer.node_id, name);
+        // Acknowledge so the consumer knows the owner registered this node.
+        const alloc = self.node.alloc;
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(alloc);
+        putU16(alloc, &b, @intCast(name.len)) catch return;
+        b.appendSlice(alloc, name) catch return;
+        writeFrame(peer, ftype_event_sub_ack, b.items) catch {};
+    }
+
+    fn handleEventSubAck(self: *Manager, peer: *Peer, body: []const u8) void {
+        _ = peer;
+        var r = Rd{ .b = body };
+        const n = r.get16() catch return;
+        const name = r.take(n) catch return;
+        self.node.eventRemoteSubAck(name);
+    }
+
+    fn handleEventUnsub(self: *Manager, peer: *Peer, body: []const u8) void {
+        var r = Rd{ .b = body };
+        const n = r.get16() catch return;
+        const name = r.take(n) catch return;
+        self.node.eventRemoteUnsub(peer.node_id, name);
+    }
+
+    fn handleEventSend(self: *Manager, peer: *Peer, body: []const u8) void {
+        var r = Rd{ .b = body };
+        const from = Pid{ .node = r.get32() catch return, .id = r.get64() catch return };
+        const n = r.get16() catch return;
+        const name = r.take(n) catch return;
+        const plen = r.get32() catch return;
+        const payload = r.take(plen) catch return;
+        self.node.eventRemoteSend(peer.node_id, from, name, payload);
+    }
+
     fn sendErrorReply(self: *Manager, to: Pid, ref: Ref) void {
         const peer = self.findPeer(to.node) orelse return;
         const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, 1, .{}, "") catch return;
@@ -441,6 +534,10 @@ fn peerReaderLoop(peer: *Peer) void {
             ftype_deliver => mgr.handleDeliver(frame.body),
             ftype_hello => {},
             ftype_bye => break,
+            ftype_event_sub => mgr.handleEventSub(peer, frame.body),
+            ftype_event_unsub => mgr.handleEventUnsub(peer, frame.body),
+            ftype_event_send => mgr.handleEventSend(peer, frame.body),
+            ftype_event_sub_ack => mgr.handleEventSubAck(peer, frame.body),
             else => {},
         }
     }
@@ -467,7 +564,9 @@ fn writeFrameRaw(stream: net.Stream, io: std.Io, mu: ?*std.Io.Mutex, ftype: u8, 
     var hdr: [5]u8 = undefined;
     std.mem.writeInt(u32, hdr[0..4], @intCast(body.len), .little);
     hdr[4] = ftype;
-    var wbuf: [4096]u8 = undefined;
+    // Keep the writer scratch small: this path can run on fiber stacks
+    // configured as small as 4 KiB (e.g. the pub/sub benchmark).
+    var wbuf: [512]u8 = undefined;
     var w = stream.writer(io, &wbuf);
     const wr = &w.interface;
     if (mu) |m| m.lockUncancelable(io);

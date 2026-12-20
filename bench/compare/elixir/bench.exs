@@ -26,6 +26,7 @@ defmodule OtpzBench do
     codec()
     IO.puts("\n-- runtime --")
     runtime()
+    ping_network()
     IO.puts("\ndone.")
   end
 
@@ -217,7 +218,117 @@ defmodule OtpzBench do
     ping_send(pong, n - 1)
   end
 
-  # ---- harness --------------------------------------------------------------
+  # ---- ping (network, aligned with otpz bench-ping --network*) -------------
+
+  defp ensure_distributed do
+    unless Node.alive?() do
+      case Node.start(:"otpz_bench_ping@127.0.0.1", :longnames) do
+        {:ok, _} -> :ok
+        {:error, {:already_started, _}} -> :ok
+        {:error, reason} -> raise "cannot start distribution: #{inspect(reason)}"
+      end
+    end
+  end
+
+  defp ping_network do
+    IO.puts("\n-- ping (network) --")
+    ensure_distributed()
+    cookie = :erlang.get_cookie() |> Atom.to_string()
+    main_node = Node.self()
+    Process.register(self(), :otpz_bench_main)
+    peer_name = :"otpz_bench_pong@127.0.0.1"
+    elixir = System.find_executable("elixir") || raise "elixir not found"
+    peer_script = Path.join(__DIR__, "pong_peer.exs")
+
+    port =
+      Port.open({:spawn_executable, elixir}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: [
+          "--cookie",
+          cookie,
+          "--name",
+          "otpz_bench_pong@127.0.0.1",
+          peer_script,
+          Atom.to_string(main_node)
+        ]
+      ])
+
+    receive do
+      {:pong_peer_ready, ^peer_name} -> :ok
+    after
+      15_000 -> raise "pong peer did not start"
+    end
+
+    true = Node.connect(peer_name)
+
+    cases = [
+      {"ping.network11", 1, 200_000},
+      {"ping.networkNN", System.schedulers_online(), 50_000}
+    ]
+
+    for {name, np, n} <- cases do
+      total = np * n
+      send({:pong, peer_name}, {:arm, total, self()})
+
+      receive do
+        {:pong_armed, _} -> :ok
+      after
+        5_000 -> raise "network ping arm timeout"
+      end
+
+      senders =
+        for _ <- 1..np do
+          spawn(fn ->
+            receive do
+              :go -> ping_send({:pong, peer_name}, n)
+            end
+          end)
+        end
+
+      t0 = System.monotonic_time(:nanosecond)
+      for s <- senders, do: send(s, :go)
+
+      receive do
+        {:pong_done, ^total} -> :ok
+      after
+        120_000 -> raise "network ping timeout"
+      end
+
+      elapsed = max(System.monotonic_time(:nanosecond) - t0, 1)
+      ns_per_op = elapsed / total
+      ops_per_sec = total * 1_000_000_000 / elapsed
+
+      IO.puts(
+        String.pad_trailing(name, 30) <>
+          " " <>
+          String.pad_leading(Integer.to_string(total), 10) <>
+          " ops  " <>
+          String.pad_leading(:erlang.float_to_binary(ns_per_op, decimals: 1), 12) <>
+          " ns/op  " <>
+          String.pad_leading(:erlang.float_to_binary(ops_per_sec, decimals: 1), 12) <>
+          " ops/s"
+      )
+    end
+
+    send({:pong, peer_name}, :stop)
+
+    receive do
+      {^port, {:exit_status, _}} -> :ok
+    after
+      5_000 -> Port.close(port)
+    end
+  end
+
+  defp ping_send(_target, 0), do: :ok
+
+  defp ping_send(target, n) do
+    send(target, :ping)
+    ping_send(target, n - 1)
+  end
+
+  # ---- harness -------------------------------------------------------------
 
   defp bench(name, ops_per_iter, fun) do
     bench(name, ops_per_iter, @max_iters, fun)

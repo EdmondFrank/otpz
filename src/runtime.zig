@@ -10,6 +10,7 @@ const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const dist_mod = @import("dist.zig");
 const hotload_mod = @import("hotload.zig");
+const events_mod = @import("events.zig");
 const fiber = @import("fiber.zig");
 const pool = @import("pool.zig");
 
@@ -151,8 +152,8 @@ const BufferPool = struct {
     classes: []BufferClass = &.{},
 
     fn init(alloc: Allocator) !BufferPool {
-        const sizes = [_]u32{ 512, 4096, 65536 };
-        const counts = [_]u32{ 1024, 128, 8 };
+        const sizes = [_]u32{ 512, 4096, 65536, 1024 * 1024 };
+        const counts = [_]u32{ 1024, 128, 8, 2 };
         const classes = try alloc.alloc(BufferClass, sizes.len);
         errdefer alloc.free(classes);
         var done: usize = 0;
@@ -206,6 +207,31 @@ const SleepReq = struct {
     timer: Timer = .{ .kind = .sleep },
 };
 
+/// Ref-counted immutable payload shared by local event fan-out deliveries.
+pub const SharedPayload = struct {
+    refs: std.atomic.Value(u32),
+    bytes: []u8,
+    alloc: Allocator,
+
+    pub fn createOwned(alloc: Allocator, bytes: []u8) !*SharedPayload {
+        const self = try alloc.create(SharedPayload);
+        self.* = .{ .refs = std.atomic.Value(u32).init(1), .bytes = bytes, .alloc = alloc };
+        return self;
+    }
+
+    pub fn retain(self: *SharedPayload) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *SharedPayload) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.alloc;
+            if (self.bytes.len > 0) alloc.free(self.bytes);
+            alloc.destroy(self);
+        }
+    }
+};
+
 const Msg = struct {
     next: ?*Msg = null,
     kind: MsgKind,
@@ -216,6 +242,7 @@ const Msg = struct {
     err: u8 = 0,
     payload: ?[]u8 = null,
     lease: ?BufferLease = null,
+    shared: ?*SharedPayload = null,
     pooled: bool = true,
 };
 
@@ -296,6 +323,7 @@ pub const Proc = struct {
     links: std.ArrayList(Pid) = .empty,
     watchers: std.ArrayList(Watcher) = .empty,
     monitored: std.ArrayList(Monitored) = .empty,
+    event_subs: ?*events_mod.Sub = null,
     death_waiters: ?*WaitDeadReq = null,
 };
 
@@ -337,6 +365,15 @@ const Command = union(enum) {
     register_name: struct { pid: Pid, name: []const u8, wait: *Wait(anyerror!void) },
     unregister_name: struct { name: []const u8, wait: *Wait(void) },
     cancel_pending: struct { ref: Ref, wait: *Wait(void) },
+    event_register: struct { name: []const u8, owner: Pid, wait: *Wait(anyerror!Ref) },
+    event_unregister: struct { name: []const u8, wait: *Wait(void) },
+    event_monitor: struct { pid: Pid, event: types.Event, wait: *Wait(anyerror!void) },
+    event_demonitor: struct { pid: Pid, event: types.Event, wait: *Wait(void) },
+    event_send: struct { name: []const u8, token: Ref, from: Pid, bytes: []u8, wait: *Wait(anyerror!void) },
+    event_remote_sub: struct { consumer_node: u32, name: []u8 },
+    event_remote_unsub: struct { consumer_node: u32, name: []u8 },
+    event_remote_sub_ack: struct { name: []u8 },
+    event_remote_send: struct { from: Pid, event_node: u32, name: []u8, payload: []u8 },
     shutdown: struct { wait: *Wait(void) },
     exit_loop: struct {},
 };
@@ -352,6 +389,7 @@ pub const Node = struct {
     metrics: metrics_mod.Metrics,
     dist: dist_mod.Manager,
     modules: hotload_mod.Registry,
+    events: events_mod.Manager = .{},
     shutting_down: std.atomic.Value(bool) = .init(false),
 
     ingress_mu: std.Io.Mutex = .init,
@@ -444,6 +482,7 @@ pub const Node = struct {
         } else {
             self.dist.deinit();
         }
+        self.events.deinit(self);
         self.ingress.deinit(self.alloc);
         self.timers.deinit(self.alloc);
         self.pending.deinit(self.alloc);
@@ -614,6 +653,84 @@ pub const Node = struct {
         }
     }
 
+    // ---- events -----------------------------------------------------------
+
+    pub fn registerEvent(self: *Node, name: []const u8) !Ref {
+        const owner = currentPid(self);
+        if (self.onScheduler()) return self.events.register(self, name, owner);
+        var w: Wait(anyerror!Ref) = .{};
+        self.post(.{ .event_register = .{ .name = name, .owner = owner, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    pub fn unregisterEvent(self: *Node, name: []const u8) void {
+        if (self.onScheduler()) return self.events.unregister(self, name);
+        var w: Wait(void) = .{};
+        self.post(.{ .event_unregister = .{ .name = name, .wait = &w } });
+        w.wait(self.io);
+    }
+
+    pub fn monitorEvent(self: *Node, pid: Pid, event: types.Event) !void {
+        if (self.onScheduler()) return self.events.monitor(self, pid, event);
+        var w: Wait(anyerror!void) = .{};
+        self.post(.{ .event_monitor = .{ .pid = pid, .event = event, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    pub fn demonitorEvent(self: *Node, pid: Pid, event: types.Event) void {
+        if (self.onScheduler()) return self.events.demonitor(self, pid, event);
+        var w: Wait(void) = .{};
+        self.post(.{ .event_demonitor = .{ .pid = pid, .event = event, .wait = &w } });
+        w.wait(self.io);
+    }
+
+    pub fn eventSendEncodedOwned(self: *Node, name: []const u8, token: Ref, from: Pid, bytes: []u8) !void {
+        if (self.onScheduler()) return self.events.sendEncoded(self, name, token, from, bytes);
+        var w: Wait(anyerror!void) = .{};
+        self.post(.{ .event_send = .{ .name = name, .token = token, .from = from, .bytes = bytes, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    pub fn eventRemoteSub(self: *Node, consumer_node: u32, name: []const u8) void {
+        if (self.onScheduler()) {
+            self.events.remoteSub(self, consumer_node, name);
+            return;
+        }
+        const copy = self.alloc.dupe(u8, name) catch return;
+        self.post(.{ .event_remote_sub = .{ .consumer_node = consumer_node, .name = copy } });
+    }
+
+    pub fn eventRemoteUnsub(self: *Node, consumer_node: u32, name: []const u8) void {
+        if (self.onScheduler()) {
+            self.events.remoteUnsub(self, consumer_node, name);
+            return;
+        }
+        const copy = self.alloc.dupe(u8, name) catch return;
+        self.post(.{ .event_remote_unsub = .{ .consumer_node = consumer_node, .name = copy } });
+    }
+
+    pub fn eventRemoteSubAck(self: *Node, name: []const u8) void {
+        if (self.onScheduler()) {
+            self.events.remoteSubAck(self, name);
+            return;
+        }
+        const copy = self.alloc.dupe(u8, name) catch return;
+        self.post(.{ .event_remote_sub_ack = .{ .name = copy } });
+    }
+
+    pub fn eventRemoteSend(self: *Node, event_node: u32, from: Pid, name: []const u8, payload: []const u8) void {
+        const name_copy = self.alloc.dupe(u8, name) catch return;
+        const payload_copy = self.alloc.dupe(u8, payload) catch {
+            self.alloc.free(name_copy);
+            return;
+        };
+        if (self.onScheduler()) {
+            self.events.remoteDeliver(self, event_node, name_copy, from, payload_copy);
+            return;
+        }
+        self.post(.{ .event_remote_send = .{ .from = from, .event_node = event_node, .name = name_copy, .payload = payload_copy } });
+    }
+
     fn newMsg(self: *Node, kind: MsgKind, from: Pid, to: Pid, ref: Ref, payload: ?[]u8, lease: ?BufferLease) ?*Msg {
         if (self.msg_pool.acquire()) |m| {
             m.* = .{ .kind = kind, .from = from, .to = to, .ref = ref, .payload = payload, .lease = lease, .pooled = true };
@@ -625,7 +742,9 @@ pub const Node = struct {
     }
 
     fn releaseMsg(self: *Node, m: *Msg) void {
-        if (m.payload) |b| {
+        if (m.shared) |sp| {
+            sp.release();
+        } else if (m.payload) |b| {
             if (m.lease) |l| {
                 self.buffers.release(l);
             } else if (b.len > 0) self.alloc.free(b);
@@ -707,6 +826,39 @@ pub const Node = struct {
             self.releaseMsg(msg);
             return false;
         }
+        msg.next = null;
+        if (p.mb_tail) |t| {
+            t.next = msg;
+        } else {
+            p.mb_head = msg;
+        }
+        p.mb_tail = msg;
+        p.mb_count += 1;
+        if (p.state == .waiting_mailbox) {
+            p.state = .runnable;
+            self.pushRun(p);
+        }
+        _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// Enqueue an event message that shares a ref-counted encoded payload.
+    pub fn enqueueEventShared(self: *Node, to: Pid, from: Pid, shared: *SharedPayload) bool {
+        if (to.node != self.id) return false;
+        const p = self.procs.get(to.id) orelse {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            return false;
+        };
+        if (!p.alive.load(.acquire) or p.state == .finished or p.mb_count >= self.options.mailbox_max) {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            return false;
+        }
+        const msg = self.newMsg(.event, from, to, 0, null, null) orelse {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            return false;
+        };
+        shared.retain();
+        msg.shared = shared;
         msg.next = null;
         if (p.mb_tail) |t| {
             t.next = msg;
@@ -1389,6 +1541,7 @@ pub const Node = struct {
         }
         p.mb_tail = null;
         p.mb_count = 0;
+        self.events.onProcExit(self, p);
         self.procExited(p);
         if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, self.alloc);
         p.exit_reason.deinit(self.alloc);
@@ -1549,6 +1702,30 @@ pub const Node = struct {
                 _ = self.pending.remove(c.ref);
                 c.wait.complete(io, {});
             },
+            .event_register => |c| c.wait.complete(io, self.events.register(self, c.name, c.owner)),
+            .event_unregister => |c| {
+                self.events.unregister(self, c.name);
+                c.wait.complete(io, {});
+            },
+            .event_monitor => |c| c.wait.complete(io, self.events.monitor(self, c.pid, c.event)),
+            .event_demonitor => |c| {
+                self.events.demonitor(self, c.pid, c.event);
+                c.wait.complete(io, {});
+            },
+            .event_send => |c| c.wait.complete(io, self.events.sendEncoded(self, c.name, c.token, c.from, c.bytes)),
+            .event_remote_sub => |c| {
+                self.events.remoteSub(self, c.consumer_node, c.name);
+                self.alloc.free(c.name);
+            },
+            .event_remote_unsub => |c| {
+                self.events.remoteUnsub(self, c.consumer_node, c.name);
+                self.alloc.free(c.name);
+            },
+            .event_remote_sub_ack => |c| {
+                self.events.remoteSubAck(self, c.name);
+                self.alloc.free(c.name);
+            },
+            .event_remote_send => |c| self.events.remoteDeliver(self, c.event_node, c.name, c.from, c.payload),
             .shutdown => |c| {
                 self.stopping = true;
                 self.shutting_down.store(true, .release);
@@ -1629,12 +1806,18 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
             p.mb_count -= 1;
             msg.next = null;
             _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
+            const env_payload: Payload = if (msg.shared) |sp|
+                (if (sp.bytes.len > 0) .{ .bytes = sp.bytes } else .none)
+            else if (msg.payload) |b|
+                .{ .bytes = b }
+            else
+                .none;
             var env = Envelope{
                 .kind = msg.kind,
                 .from = msg.from,
                 .to = msg.to,
                 .ref = msg.ref,
-                .payload = if (msg.payload) |b| .{ .bytes = b } else .none,
+                .payload = env_payload,
                 .reason = msg.reason,
                 .err = msg.err,
             };

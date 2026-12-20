@@ -109,7 +109,30 @@ pub const MsgKind = enum(u8) {
     down = 5,
     stop = 6,
     system = 7,
+    event = 8,
 };
+
+/// Event identity: `node` is the 32-bit id of the node that owns/registered
+/// the event and `name` is the registered event name.
+pub const Event = struct {
+    node: u32 = 0,
+    name: []const u8 = "",
+
+    pub fn eql(a: Event, b: Event) bool {
+        return a.node == b.node and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
+/// Wire payload of an event delivery: event metadata plus the publisher's
+/// message. Producer and subscriber payload structs may differ as long as the
+/// EDF field names (`event`, `timestamp`, `message`) match.
+pub fn EventEnvelope(comptime T: type) type {
+    return struct {
+        event: Event,
+        timestamp: i64,
+        message: T,
+    };
+}
 
 pub const Envelope = struct {
     kind: MsgKind,

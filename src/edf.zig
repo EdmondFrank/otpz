@@ -103,6 +103,16 @@ const BufSink = struct {
         @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
         self.pos += bytes.len;
     }
+    /// Write a tag byte, a u32 length and the bytes in one bounds-checked op.
+    fn taggedString(self: *@This(), tag: u8, bytes: []const u8) Error!void {
+        if (bytes.len > std.math.maxInt(u32)) return error.InvalidEDF;
+        const total = 5 + bytes.len;
+        if (self.buf.len - self.pos < total) return error.BufferTooSmall;
+        self.buf[self.pos] = tag;
+        std.mem.writeInt(u32, self.buf[self.pos + 1 ..][0..4], @intCast(bytes.len), .little);
+        @memcpy(self.buf[self.pos + 5 ..][0..bytes.len], bytes);
+        self.pos += total;
+    }
 };
 
 const Counter = struct {
@@ -112,6 +122,10 @@ const Counter = struct {
     }
     fn raw(self: *@This(), bytes: []const u8) Error!void {
         self.pos += bytes.len;
+    }
+    fn taggedString(self: *@This(), _: u8, bytes: []const u8) Error!void {
+        if (bytes.len > std.math.maxInt(u32)) return error.InvalidEDF;
+        self.pos += 5 + bytes.len;
     }
 };
 
@@ -148,8 +162,7 @@ fn writeName(s: anytype, comptime T: type, v: T) Error!void {
     if (@typeInfo(T) == .pointer) {
         const pinfo = @typeInfo(T).pointer;
         if (pinfo.size == .one and @typeInfo(pinfo.child) == .array and @typeInfo(pinfo.child).array.child == u8) {
-            try s.byte(@intFromEnum(Tag.string));
-            try writeStr32(s, v[0..v.len]);
+            try s.taggedString(@intFromEnum(Tag.string), v[0..v.len]);
             return;
         }
     }
@@ -185,8 +198,7 @@ fn writeName(s: anytype, comptime T: type, v: T) Error!void {
         .pointer => |info| {
             if (info.size != .slice) @compileError("edf: only slices are serializable, got " ++ @typeName(T));
             if (info.child == u8) {
-                try s.byte(@intFromEnum(Tag.string));
-                try writeStr32(s, v);
+                try s.taggedString(@intFromEnum(Tag.string), v);
             } else {
                 try s.byte(@intFromEnum(Tag.list));
                 try writeIntLe(s, u32, @intCast(v.len));
@@ -251,6 +263,39 @@ pub fn encode(alloc: Allocator, value: anytype) Error![]u8 {
     _ = try encodeInto(buf, value);
     return buf;
 }
+
+/// Reusable encode buffer. `encode` retains capacity between calls, avoiding
+/// a fresh allocation (and its page faults) for every large payload.
+pub const Buffer = struct {
+    alloc: Allocator,
+    list: std.ArrayList(u8) = .empty,
+
+    pub fn init(alloc: Allocator) Buffer {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *Buffer) void {
+        const alloc = self.alloc;
+        self.list.deinit(alloc);
+        self.* = .{ .alloc = alloc };
+    }
+
+    pub fn reset(self: *Buffer) void {
+        self.list.clearRetainingCapacity();
+    }
+
+    /// Encode `value` into the retained buffer and return the written slice.
+    /// The slice is valid until the next call on this buffer.
+    pub fn encode(self: *Buffer, value: anytype) Error![]u8 {
+        const size = try encodedSize(value);
+        try self.list.ensureTotalCapacity(self.alloc, size);
+        self.list.items.len = size;
+        errdefer self.list.clearRetainingCapacity();
+        const written = try encodeInto(self.list.items, value);
+        self.list.items.len = written.len;
+        return written;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Dynamic parse (used for introspection and benchmarks)

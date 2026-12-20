@@ -127,6 +127,7 @@ pub fn Server(comptime Impl: type) type {
         pub const Request = if (@hasDecl(Impl, "Request")) Impl.Request else void;
         pub const Reply = if (@hasDecl(Impl, "Reply")) Impl.Reply else void;
         pub const Args = if (@hasDecl(Impl, "Args")) Impl.Args else void;
+        pub const EventMsg = if (@hasDecl(Impl, "EventMsg")) Impl.EventMsg else void;
 
         state: State = undefined,
         args: Args = undefined,
@@ -262,6 +263,13 @@ pub fn Server(comptime Impl: type) type {
                         action = try Impl.handle_info(&self.state, &self.ctx, env.from, msg);
                     }
                     applyCastAction(self, p, action);
+                },
+                .event => {
+                    if (@hasDecl(Impl, "handle_event")) {
+                        const ev: types.EventEnvelope(EventMsg) = runtime.decodePayload(types.EventEnvelope(EventMsg), arena, &env.payload) catch return;
+                        const action = try Impl.handle_event(&self.state, &self.ctx, env.from, ev.event, ev.timestamp, ev.message);
+                        applyCastAction(self, p, action);
+                    }
                 },
                 .down => {
                     if (@hasDecl(Impl, "handle_down")) {

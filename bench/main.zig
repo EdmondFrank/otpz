@@ -14,14 +14,17 @@ const Pid = otp.Pid;
 // Generic EDF encode / decode / parse benchmark contexts
 // ---------------------------------------------------------------------------
 
+/// Mirrors Go Ergo's pooled `lib.TakeBuffer()` encode benchmark: the buffer is
+/// reused across iterations, so this measures serialization rather than
+/// allocating fresh pages for every payload.
 fn Encode(comptime T: type) type {
     return struct {
-        alloc: Allocator,
+        buf: *otp.edf.Buffer,
         value: T,
 
         fn run(c: *const @This()) anyerror!void {
-            const bytes = try otp.edf.encode(c.alloc, c.value);
-            c.alloc.free(bytes);
+            c.buf.reset();
+            _ = try c.buf.encode(c.value);
         }
     };
 }
@@ -111,7 +114,9 @@ const Parse = struct {
 };
 
 fn benchString(bench: *const Bench, alloc: Allocator, enc_name: []const u8, dec_name: []const u8, value: []const u8) !void {
-    const enc = Encode([]const u8){ .alloc = alloc, .value = value };
+    var ebuf = otp.edf.Buffer.init(alloc);
+    defer ebuf.deinit();
+    const enc = Encode([]const u8){ .buf = &ebuf, .value = value };
     try bench.run(enc_name, &enc, Encode([]const u8).run, 1);
     const bytes = try otp.edf.encode(alloc, value);
     defer alloc.free(bytes);
@@ -321,6 +326,8 @@ pub fn main(init: std.process.Init) !void {
     const alloc = gpa_state.allocator();
     const io = init.io;
     const bench = Bench{ .io = io };
+    var encbuf = otp.edf.Buffer.init(alloc);
+    defer encbuf.deinit();
 
     // ---- EDF: strings / binary blobs -------------------------------------
     std.debug.print("-- EDF codec --\n", .{});
@@ -346,7 +353,7 @@ pub fn main(init: std.process.Init) !void {
 
     // ---- EDF: scalars ----------------------------------------------------
     {
-        const enc = Encode(i64){ .alloc = alloc, .value = -42 };
+        const enc = Encode(i64){ .buf = &encbuf, .value = -42 };
         try bench.run("edf.encode.int", &enc, Encode(i64).run, 1);
         const bytes = try otp.edf.encode(alloc, @as(i64, -42));
         defer alloc.free(bytes);
@@ -354,7 +361,7 @@ pub fn main(init: std.process.Init) !void {
         try bench.run("edf.decode.int", &dec, Decode(i64).run, 1);
     }
     {
-        const enc = Encode(otp.Pid){ .alloc = alloc, .value = .{ .node = 3, .id = 99 } };
+        const enc = Encode(otp.Pid){ .buf = &encbuf, .value = .{ .node = 3, .id = 99 } };
         try bench.run("edf.encode.pid", &enc, Encode(otp.Pid).run, 1);
         const bytes = try otp.edf.encode(alloc, otp.Pid{ .node = 3, .id = 99 });
         defer alloc.free(bytes);
@@ -362,7 +369,7 @@ pub fn main(init: std.process.Init) !void {
         try bench.run("edf.decode.pid", &dec, Decode(otp.Pid).run, 1);
     }
     {
-        const enc = Encode(otp.Ref){ .alloc = alloc, .value = 0xdeadbeef };
+        const enc = Encode(otp.Ref){ .buf = &encbuf, .value = 0xdeadbeef };
         try bench.run("edf.encode.ref", &enc, Encode(otp.Ref).run, 1);
         const bytes = try otp.edf.encode(alloc, @as(otp.Ref, 0xdeadbeef));
         defer alloc.free(bytes);
@@ -370,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
         try bench.run("edf.decode.ref", &dec, Decode(otp.Ref).run, 1);
     }
     {
-        const enc = Encode(Color){ .alloc = alloc, .value = .green };
+        const enc = Encode(Color){ .buf = &encbuf, .value = .green };
         try bench.run("edf.encode.enum", &enc, Encode(Color).run, 1);
         const bytes = try otp.edf.encode(alloc, Color.green);
         defer alloc.free(bytes);
@@ -382,7 +389,7 @@ pub fn main(init: std.process.Init) !void {
     {
         const nums = [_]i32{ 12345, -67890, 12345, -67890 };
         const sl: []const i32 = &nums;
-        const enc = Encode([]const i32){ .alloc = alloc, .value = sl };
+        const enc = Encode([]const i32){ .buf = &encbuf, .value = sl };
         try bench.run("edf.encode.slice", &enc, Encode([]const i32).run, 1);
         const bytes = try otp.edf.encode(alloc, sl);
         defer alloc.free(bytes);
@@ -391,7 +398,7 @@ pub fn main(init: std.process.Init) !void {
     }
     {
         const nums = [_]i32{ 12345, -67890, 12345, -67890 };
-        const enc = Encode([4]i32){ .alloc = alloc, .value = nums };
+        const enc = Encode([4]i32){ .buf = &encbuf, .value = nums };
         try bench.run("edf.encode.array", &enc, Encode([4]i32).run, 1);
         const bytes = try otp.edf.encode(alloc, nums);
         defer alloc.free(bytes);
@@ -400,7 +407,7 @@ pub fn main(init: std.process.Init) !void {
     }
     {
         const w = Worker{ .name = "worker", .pid = .{ .node = 3, .id = 99 }, .n = 7, .flag = true, .ratio = 0.25 };
-        const enc = Encode(Worker){ .alloc = alloc, .value = w };
+        const enc = Encode(Worker){ .buf = &encbuf, .value = w };
         try bench.run("edf.encode.struct", &enc, Encode(Worker).run, 1);
         const bytes = try otp.edf.encode(alloc, w);
         defer alloc.free(bytes);
@@ -423,7 +430,7 @@ pub fn main(init: std.process.Init) !void {
             };
         }
         const ws: []const Worker = &workers;
-        const enc = Encode([]const Worker){ .alloc = alloc, .value = ws };
+        const enc = Encode([]const Worker){ .buf = &encbuf, .value = ws };
         try bench.run("edf.encode.slice_struct", &enc, Encode([]const Worker).run, 1);
         const bytes = try otp.edf.encode(alloc, ws);
         defer alloc.free(bytes);
@@ -432,7 +439,7 @@ pub fn main(init: std.process.Init) !void {
     }
     {
         const m: TagMsg = .{ .tag = .{ .name = "x", .pid = .{ .node = 3, .id = 99 } } };
-        const enc = Encode(TagMsg){ .alloc = alloc, .value = m };
+        const enc = Encode(TagMsg){ .buf = &encbuf, .value = m };
         try bench.run("edf.encode.union", &enc, Encode(TagMsg).run, 1);
         const bytes = try otp.edf.encode(alloc, m);
         defer alloc.free(bytes);
@@ -455,7 +462,7 @@ pub fn main(init: std.process.Init) !void {
             .pid = .{ .node = 3, .id = 99 },
             .process_id = .{ .node = "node1", .name = "process1" },
         };
-        const enc = Encode(ComplexStruct){ .alloc = alloc, .value = cs };
+        const enc = Encode(ComplexStruct){ .buf = &encbuf, .value = cs };
         try bench.run("edf.encode.complex_struct", &enc, Encode(ComplexStruct).run, 1);
         const bytes = try otp.edf.encode(alloc, cs);
         defer alloc.free(bytes);
@@ -488,7 +495,7 @@ pub fn main(init: std.process.Init) !void {
             .complex_map = &complex_entries,
             .nested_map = &nested_map,
         };
-        const enc = Encode(NestedStruct){ .alloc = alloc, .value = ns };
+        const enc = Encode(NestedStruct){ .buf = &encbuf, .value = ns };
         try bench.run("edf.encode.nested_struct", &enc, Encode(NestedStruct).run, 1);
         const bytes = try otp.edf.encode(alloc, ns);
         defer alloc.free(bytes);
@@ -501,7 +508,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .key = "key2", .value = .{ .name = "value2", .id = 2 } },
         };
         const m: []const MapEntry = &entries;
-        const enc = Encode([]const MapEntry){ .alloc = alloc, .value = m };
+        const enc = Encode([]const MapEntry){ .buf = &encbuf, .value = m };
         try bench.run("edf.encode.map", &enc, Encode([]const MapEntry).run, 1);
         const bytes = try otp.edf.encode(alloc, m);
         defer alloc.free(bytes);
@@ -510,7 +517,7 @@ pub fn main(init: std.process.Init) !void {
     }
     {
         const pid_val: ProcessId = .{ .node = "demo@127.0.0.1", .name = "example" };
-        const enc = Encode(ProcessId){ .alloc = alloc, .value = pid_val };
+        const enc = Encode(ProcessId){ .buf = &encbuf, .value = pid_val };
         try bench.run("edf.encode.process_id", &enc, Encode(ProcessId).run, 1);
         const bytes = try otp.edf.encode(alloc, pid_val);
         defer alloc.free(bytes);

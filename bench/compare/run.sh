@@ -53,7 +53,7 @@ EOF
     {
       "$ROOT/zig-out/bin/otpz-bench"
       echo
-      "$ROOT/zig-out/bin/otpz-bench-ping" --quick --local11 --localNN
+      "$ROOT/zig-out/bin/otpz-bench-ping" --quick --local11 --localNN --network11 --networkNN
     } > "$OUT/otpz/run$i.txt" 2>&1
     "$GO_TMP/go-bench" > "$OUT/go/run$i.txt" 2> "$OUT/go/run$i.err"
     env -i HOME="$HOME" PATH="$ERL_BIN:$ELIXIR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
