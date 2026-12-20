@@ -14,6 +14,11 @@ const events_mod = @import("events.zig");
 const fiber = @import("fiber.zig");
 const pool = @import("pool.zig");
 
+/// Stack size for the scheduler thread and the distribution threads. glibc's
+/// pthread_create returns EINVAL for small requested stacks (256 KiB fails on
+/// ubuntu-latest's glibc), so keep a comfortable margin.
+pub const thread_stack_bytes = 1024 * 1024;
+
 const Allocator = std.mem.Allocator;
 pub const Pid = types.Pid;
 pub const Ref = types.Ref;
@@ -468,7 +473,9 @@ pub const Node = struct {
         errdefer self.dist.deinit();
         registerGlobal(self);
         errdefer unregisterGlobal(self.id, self);
-        self.sched_thread = try std.Thread.spawn(.{ .allocator = alloc, .stack_size = 256 * 1024 }, schedulerMain, .{self});
+        // glibc's pthread_create returns EINVAL for small requested stacks
+        // (256 KiB fails on ubuntu-latest's glibc), so keep a comfortable margin.
+        self.sched_thread = try std.Thread.spawn(.{ .allocator = alloc, .stack_size = thread_stack_bytes }, schedulerMain, .{self});
         return self;
     }
 

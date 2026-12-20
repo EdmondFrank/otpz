@@ -35,6 +35,7 @@ const ftype_event_unsub: u8 = 5;
 const ftype_event_send: u8 = 6;
 const ftype_event_sub_ack: u8 = 7;
 const max_frame: u32 = 16 * 1024 * 1024;
+const thread_stack_bytes = runtime.thread_stack_bytes;
 
 const Peer = struct {
     mgr: *Manager,
@@ -69,7 +70,7 @@ pub const Manager = struct {
         self.server = try addr.listen(node.io, .{ .reuse_address = true });
         self.enabled = true;
         self.accept_running.store(true, .release);
-        self.accept_thread = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = 256 * 1024 }, acceptLoop, .{self});
+        self.accept_thread = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, acceptLoop, .{self});
     }
 
     pub fn deinit(self: *Manager) void {
@@ -191,7 +192,7 @@ pub const Manager = struct {
         if (self.registerPeer(peer)) |old| {
             if (old != peer) self.peerClosed(old);
         }
-        const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = 512 * 1024 }, peerReaderThread, .{peer}) catch |err| {
+        const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, peerReaderThread, .{peer}) catch |err| {
             self.peerClosed(peer);
             return err;
         };
@@ -445,7 +446,7 @@ fn acceptLoop(self: *Manager) void {
             continue;
         };
         cc.* = .{ .mgr = self, .stream = stream };
-        const t = std.Thread.spawn(.{ .allocator = self.node.alloc, .stack_size = 512 * 1024 }, incomingThread, .{cc}) catch {
+        const t = std.Thread.spawn(.{ .allocator = self.node.alloc, .stack_size = thread_stack_bytes }, incomingThread, .{cc}) catch {
             stream.close(io);
             self.node.alloc.destroy(cc);
             continue;
