@@ -216,6 +216,9 @@ here to register the process name and to open the results collector's file).
 
 ## Caveats / out of scope
 
+- Distribution is plain TCP: the cookie is sent in cleartext in the hello frame
+  and there is no TLS, so use it only on trusted networks. Cookie
+  challenge-response and TLS are planned for v0.3.0.
 - Messages must be EDF-serializable. Pass typed values to `call`/`send`
   (`anytype` parameters do not coerce enum literals — use `const r: Req = .get;`).
 - Monitors/links across nodes, remote process spawning, and remote stop are not
