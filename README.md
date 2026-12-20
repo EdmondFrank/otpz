@@ -225,6 +225,11 @@ here to register the process name and to open the results collector's file).
 - Hot code loading is in-process (two-version module registry, Erlang-style);
   loading new native code from a shared library is left as an extension point.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the milestone plan (v0.1.0 runtime
+foundations through v1.0.0 stabilization).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

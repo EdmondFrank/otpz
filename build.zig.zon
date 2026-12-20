@@ -13,6 +13,7 @@
         "bench",
         "README.md",
         "DESIGN.md",
+        "ROADMAP.md",
         "LICENSE",
     },
 }
