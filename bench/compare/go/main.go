@@ -71,8 +71,57 @@ type Worker struct {
 	Ratio float64
 }
 
+// Shapes from ergo-services/benchmarks/serial. Maps are represented as
+// {key, value} entry lists to match the otpz/Elixir compare harnesses.
+type ProcessID struct {
+	Node string
+	Name string
+}
+
+type TagEntry struct {
+	Key   string
+	Value string
+}
+
+type MapValue struct {
+	Name string
+	Id   int32
+}
+
+type MapEntry struct {
+	Key   string
+	Value MapValue
+}
+
+type ComplexStructValue struct {
+	Name      string
+	Id        int32
+	Tags      []string
+	Metadata  []TagEntry
+	Pid       gen.PID
+	ProcessId ProcessID
+}
+
+type ComplexEntry struct {
+	Key   string
+	Value ComplexStructValue
+}
+
+type NestedStructValue struct {
+	Name       string
+	Id         int32
+	Complex    ComplexStructValue
+	ComplexMap []ComplexEntry
+	NestedMap  []TagEntry
+}
+
 func makeCodecOpts() (edf.Options, edf.Options) {
-	_ = edf.RegisterTypeOf(Worker{})
+	for _, v := range []any{
+		Worker{}, ProcessID{}, TagEntry{}, MapValue{}, MapEntry{},
+		ComplexStructValue{}, ComplexEntry{}, NestedStructValue{},
+	} {
+		_ = edf.RegisterTypeOf(v)
+	}
 	regs := edf.GetRegCache()
 	var names []string
 	for _, name := range regs {
@@ -164,6 +213,58 @@ func runCodec() {
 	}
 	benchEncode("codec.encode.slice_struct", workers, encOpts)
 	benchDecode("codec.decode.slice_struct", workers, encOpts, decOpts)
+
+	pidVal := ProcessID{Node: "demo@127.0.0.1", Name: "example"}
+	benchEncode("codec.encode.process_id", pidVal, encOpts)
+	benchDecode("codec.decode.process_id", pidVal, encOpts, decOpts)
+
+	complex := ComplexStructValue{
+		Name: "test",
+		Id:   123,
+		Tags: []string{"tag1", "tag2"},
+		Metadata: []TagEntry{
+			{Key: "key1", Value: "value1"},
+			{Key: "key2", Value: "value2"},
+		},
+		Pid:       gen.PID{Node: "node1", ID: 1, Creation: 1},
+		ProcessId: ProcessID{Node: "node1", Name: "process1"},
+	}
+	benchEncode("codec.encode.complex_struct", complex, encOpts)
+	benchDecode("codec.decode.complex_struct", complex, encOpts, decOpts)
+
+	inner := ComplexStructValue{
+		Name:     "complex_value",
+		Id:       789,
+		Tags:     []string{"tag1"},
+		Metadata: []TagEntry{{Key: "key1", Value: "value1"}},
+		Pid:      gen.PID{Node: "nested_node", ID: 2, Creation: 2},
+		ProcessId: ProcessID{
+			Node: "nested_node",
+			Name: "nested_process",
+		},
+	}
+	nested := NestedStructValue{
+		Name:    "nested_test",
+		Id:      456,
+		Complex: inner,
+		ComplexMap: []ComplexEntry{
+			{Key: "complex1", Value: inner},
+			{Key: "complex2", Value: inner},
+		},
+		NestedMap: []TagEntry{
+			{Key: "key1", Value: "value1"},
+			{Key: "key2", Value: "value2"},
+		},
+	}
+	benchEncode("codec.encode.nested_struct", nested, encOpts)
+	benchDecode("codec.decode.nested_struct", nested, encOpts, decOpts)
+
+	m := []MapEntry{
+		{Key: "key1", Value: MapValue{Name: "value1", Id: 1}},
+		{Key: "key2", Value: MapValue{Name: "value2", Id: 2}},
+	}
+	benchEncode("codec.encode.map", m, encOpts)
+	benchDecode("codec.decode.map", m, encOpts, decOpts)
 }
 
 // ---- runtime ----------------------------------------------------------------
@@ -293,6 +394,116 @@ func (d *Driver) runAll() {
 	})
 }
 
+// ---- ping (local, aligned with otpz bench-ping --quick) --------------------
+
+type pingSink struct {
+	act.Actor
+	wg *sync.WaitGroup
+}
+
+func pingSinkFactory() gen.ProcessBehavior { return &pingSink{} }
+
+func (s *pingSink) Init(args ...any) error {
+	for _, a := range args {
+		if wg, ok := a.(*sync.WaitGroup); ok {
+			s.wg = wg
+		}
+	}
+	return nil
+}
+
+func (s *pingSink) HandleMessage(from gen.PID, message any) error {
+	s.wg.Done()
+	return nil
+}
+
+type pingGo struct{}
+
+type pingArgs struct {
+	pong  gen.PID
+	n     int
+	wg    *sync.WaitGroup
+	ready chan struct{}
+	start chan struct{}
+}
+
+type pingActor struct {
+	act.Actor
+	args *pingArgs
+}
+
+func pingActorFactory() gen.ProcessBehavior { return &pingActor{} }
+
+func (p *pingActor) Init(args ...any) error {
+	for _, a := range args {
+		if v, ok := a.(*pingArgs); ok {
+			p.args = v
+		}
+	}
+	return nil
+}
+
+func (p *pingActor) HandleMessage(from gen.PID, message any) error {
+	if _, ok := message.(pingGo); !ok {
+		return nil
+	}
+	p.args.wg.Add(p.args.n)
+	p.args.ready <- struct{}{}
+	<-p.args.start
+	for i := 0; i < p.args.n; i++ {
+		if err := p.Send(p.args.pong, 1); err != nil {
+			panic(err)
+		}
+	}
+	return nil
+}
+
+func runPing(node gen.Node) {
+	fmt.Println("\n-- ping (local) --")
+	cases := []struct {
+		name string
+		np   int
+		n    int
+	}{
+		{"ping.local11", 1, 200_000},
+		{"ping.localNN", stdruntime.NumCPU(), 50_000},
+	}
+	for _, tc := range cases {
+		var wg sync.WaitGroup
+		ready := make(chan struct{}, tc.np)
+		start := make(chan struct{})
+		pingers := make([]gen.PID, tc.np)
+		for i := 0; i < tc.np; i++ {
+			sink, err := node.Spawn(pingSinkFactory, gen.ProcessOptions{}, &wg)
+			if err != nil {
+				panic(err)
+			}
+			args := &pingArgs{pong: sink, n: tc.n, wg: &wg, ready: ready, start: start}
+			pid, err := node.Spawn(pingActorFactory, gen.ProcessOptions{}, args)
+			if err != nil {
+				panic(err)
+			}
+			pingers[i] = pid
+		}
+		for _, pid := range pingers {
+			if err := node.Send(pid, pingGo{}); err != nil {
+				panic(err)
+			}
+		}
+		for i := 0; i < tc.np; i++ {
+			<-ready
+		}
+		t0 := time.Now()
+		close(start)
+		wg.Wait()
+		elapsed := float64(time.Since(t0).Nanoseconds())
+		total := tc.np * tc.n
+		nsPerOp := elapsed / float64(total)
+		opsPerSec := float64(total) * 1e9 / elapsed
+		fmt.Printf("%-30s %10d ops  %12.1f ns/op  %12.1f ops/s\n", tc.name, total, nsPerOp, opsPerSec)
+	}
+}
+
 func main() {
 	runCodec()
 
@@ -321,6 +532,7 @@ func main() {
 		os.Exit(1)
 	}
 	<-done
+	runPing(node)
 	node.StopForce()
 	fmt.Println("\ndone.")
 }

@@ -50,7 +50,11 @@ EOF
   echo "== running benchmarks ($RUNS runs each) =="
   for i in $(seq 1 "$RUNS"); do
     echo "  run $i/$RUNS"
-    "$ROOT/zig-out/bin/otpz-bench" > "$OUT/otpz/run$i.txt" 2>&1
+    {
+      "$ROOT/zig-out/bin/otpz-bench"
+      echo
+      "$ROOT/zig-out/bin/otpz-bench-ping" --quick --local11 --localNN
+    } > "$OUT/otpz/run$i.txt" 2>&1
     "$GO_TMP/go-bench" > "$OUT/go/run$i.txt" 2> "$OUT/go/run$i.err"
     env -i HOME="$HOME" PATH="$ERL_BIN:$ELIXIR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
       elixir "$COMPARE/elixir/bench.exs" > "$OUT/elixir/run$i.txt" 2> "$OUT/elixir/run$i.err"

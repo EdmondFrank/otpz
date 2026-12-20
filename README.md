@@ -22,7 +22,9 @@ src/
 build.zig          `zig build test`, `zig build bench`, `zig build run-*`
 examples/demo.zig  supervised app + crash recovery + hot upgrade + metrics
 examples/          ping_pong, supervisor_tree, distributed demos
-bench/main.zig     EDF / runtime / metrics benchmarks
+bench/main.zig     EDF / runtime / metrics benchmarks (+ serial-suite shapes)
+bench/ping.zig     ping suite aligned with ergo-services/benchmarks/ping
+bench/memusage.zig memory usage per process (upstream memusage suite)
 ```
 
 ## Quick start
@@ -92,12 +94,57 @@ zig build run     # examples/demo.zig
 ## Benchmarks
 
 ```
-zig build bench   # EDF encode/decode/parse, runtime cast/call/spawn, metrics
+zig build bench            # EDF encode/decode/parse, runtime cast/call/spawn, metrics
+zig build bench-ping       # ping suite aligned with ergo-services/benchmarks/ping
+zig build bench-memusage   # memory usage per process (upstream memusage suite)
 ```
 
-Each benchmark auto-calibrates to ~200 ms and prints ns/op and ops/s. The
-benchmark binary is built ReleaseFast by default even when the rest of the
-build is Debug.
+`zig build bench` auto-calibrates each case to ~200 ms and prints ns/op and
+ops/s. Benchmarks (and the library module they import) are built ReleaseFast
+by default even when the rest of the build is Debug. EDF codec cases include
+the shapes from `ergo-services/benchmarks/serial` (complex/nested structs,
+entry-list maps, process ids).
+
+### Ping suite (aligned with `ergo-services/benchmarks/ping`)
+
+`zig build bench-ping -- [flags]` runs the four upstream scenarios:
+
+| Flag | Scenario | Default messages |
+|---|---|---|
+| `--local11` | 1 process -> 1 local process | 3,000,000 |
+| `--localNN` | CPU-count processes -> same number of local processes | 1,000,000 each |
+| `--network11` | 1 process -> 1 remote process over TCP | 3,000,000 |
+| `--networkNN` | CPU-count processes -> remote processes over TCP | 1,000,000 each |
+
+With no scenario flag all four run. Also `--quick` (smaller counts),
+`--messages N` (override per-process count), `--senders N` (override N-N
+sender count), `--help`.
+
+Differences from the Go upstream: the scheduler is a single cooperative
+thread, so senders yield every 64 messages (the scheduler's per-turn receive
+budget) and check the pong's count at the end. otpz has no remote spawn, so
+network pongs are pre-registered on the server node (`pong_0..`) and
+addressed by name over the TCP wire protocol; a `count` call after each
+2048-message batch is both the completion check and a FIFO barrier that keeps
+the remote mailbox bounded. Each scenario prints upstream-style `msg/sec`
+plus a canonical `ping.* ... ops ... ns/op ... ops/s` line.
+
+### Memory usage (aligned with `ergo-services/benchmarks/memusage`)
+
+`zig build bench-memusage -- [--procs N] [--stack-bytes N]` spawns N idle
+`gen_server` processes and reports OS resident/virtual deltas before and after
+spawn plus static sizes (`@sizeOf(Proc)`, `@sizeOf(IdleSrv)`). Defaults:
+10,000 processes, 16 KiB fiber stacks.
+
+otpz fibers use fixed preallocated stacks (`max_procs * stack_bytes` reserved
+at `Node.init`), unlike Go's growable ~2-4 KiB goroutines, so the upstream
+1M-process run is not practical (1M x 256 KiB = 256 GiB). Use `--procs` /
+`--stack-bytes` to scale.
+
+The distributed pub/sub 1M benchmark from
+`ergo-services/benchmarks/distributed-pub-sub-1M` is not covered yet: otpz
+has no event registration / `monitor_event` / cross-node subscription-sharing
+API.
 
 Cross-runtime comparison against Go Ergo and Elixir/OTP 28:
 see [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md); reproduce with

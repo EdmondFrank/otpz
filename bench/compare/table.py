@@ -20,7 +20,12 @@ CANONICAL = [
     "codec.encode.struct", "codec.decode.struct",
     "codec.roundtrip.struct",
     "codec.encode.slice_struct", "codec.decode.slice_struct",
+    "codec.encode.process_id", "codec.decode.process_id",
+    "codec.encode.complex_struct", "codec.decode.complex_struct",
+    "codec.encode.nested_struct", "codec.decode.nested_struct",
+    "codec.encode.map", "codec.decode.map",
     "runtime.cast", "runtime.call", "runtime.call_named", "runtime.spawn+stop",
+    "ping.local11", "ping.localNN",
 ]
 
 STACKS = [("otpz", "otpz (Zig)"), ("go", "Ergo (Go)"), ("elixir", "Elixir (OTP 28)")]

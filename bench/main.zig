@@ -54,6 +54,34 @@ const TagMsg = union(enum) {
 
 const Color = enum { red, green, blue };
 
+// Shapes from ergo-services/benchmarks/serial (ComplexStructValue,
+// NestedStructValue, map[string]...). Zig EDF has no std.HashMap encoder, so
+// maps are represented as lists of {key, value} entries; the encoder/decoder
+// still walks the same dynamic key/value shape.
+const ProcessId = struct { node: []const u8, name: []const u8 };
+const TagEntry = struct { key: []const u8, value: []const u8 };
+const MapValue = struct { name: []const u8, id: i32 };
+const MapEntry = struct { key: []const u8, value: MapValue };
+
+const ComplexStruct = struct {
+    name: []const u8,
+    id: i32,
+    tags: []const []const u8,
+    metadata: []const TagEntry,
+    pid: Pid,
+    process_id: ProcessId,
+};
+
+const ComplexEntry = struct { key: []const u8, value: ComplexStruct };
+
+const NestedStruct = struct {
+    name: []const u8,
+    id: i32,
+    complex: ComplexStruct,
+    complex_map: []const ComplexEntry,
+    nested_map: []const TagEntry,
+};
+
 const Roundtrip = struct {
     alloc: Allocator,
     value: Worker,
@@ -410,6 +438,84 @@ pub fn main(init: std.process.Init) !void {
         defer alloc.free(bytes);
         const dec = Decode(TagMsg){ .alloc = alloc, .encoded = bytes };
         try bench.run("edf.decode.union", &dec, Decode(TagMsg).run, 1);
+    }
+
+    // ---- EDF: serial suite shapes (complex / nested / maps) --------------
+    {
+        const tags = [_][]const u8{ "tag1", "tag2" };
+        const metadata = [_]TagEntry{
+            .{ .key = "key1", .value = "value1" },
+            .{ .key = "key2", .value = "value2" },
+        };
+        const cs = ComplexStruct{
+            .name = "test",
+            .id = 123,
+            .tags = &tags,
+            .metadata = &metadata,
+            .pid = .{ .node = 3, .id = 99 },
+            .process_id = .{ .node = "node1", .name = "process1" },
+        };
+        const enc = Encode(ComplexStruct){ .alloc = alloc, .value = cs };
+        try bench.run("edf.encode.complex_struct", &enc, Encode(ComplexStruct).run, 1);
+        const bytes = try otp.edf.encode(alloc, cs);
+        defer alloc.free(bytes);
+        const dec = Decode(ComplexStruct){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.complex_struct", &dec, Decode(ComplexStruct).run, 1);
+    }
+    {
+        const tags = [_][]const u8{"tag1"};
+        const metadata = [_]TagEntry{.{ .key = "key1", .value = "value1" }};
+        const inner = ComplexStruct{
+            .name = "complex_value",
+            .id = 789,
+            .tags = &tags,
+            .metadata = &metadata,
+            .pid = .{ .node = 4, .id = 12 },
+            .process_id = .{ .node = "nested_node", .name = "nested_process" },
+        };
+        const complex_entries = [_]ComplexEntry{
+            .{ .key = "complex1", .value = inner },
+            .{ .key = "complex2", .value = inner },
+        };
+        const nested_map = [_]TagEntry{
+            .{ .key = "key1", .value = "value1" },
+            .{ .key = "key2", .value = "value2" },
+        };
+        const ns = NestedStruct{
+            .name = "nested_test",
+            .id = 456,
+            .complex = inner,
+            .complex_map = &complex_entries,
+            .nested_map = &nested_map,
+        };
+        const enc = Encode(NestedStruct){ .alloc = alloc, .value = ns };
+        try bench.run("edf.encode.nested_struct", &enc, Encode(NestedStruct).run, 1);
+        const bytes = try otp.edf.encode(alloc, ns);
+        defer alloc.free(bytes);
+        const dec = Decode(NestedStruct){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.nested_struct", &dec, Decode(NestedStruct).run, 1);
+    }
+    {
+        const entries = [_]MapEntry{
+            .{ .key = "key1", .value = .{ .name = "value1", .id = 1 } },
+            .{ .key = "key2", .value = .{ .name = "value2", .id = 2 } },
+        };
+        const m: []const MapEntry = &entries;
+        const enc = Encode([]const MapEntry){ .alloc = alloc, .value = m };
+        try bench.run("edf.encode.map", &enc, Encode([]const MapEntry).run, 1);
+        const bytes = try otp.edf.encode(alloc, m);
+        defer alloc.free(bytes);
+        const dec = Decode([]const MapEntry){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.map", &dec, Decode([]const MapEntry).run, 1);
+    }
+    {
+        const pid_val: ProcessId = .{ .node = "demo@127.0.0.1", .name = "example" };
+        const enc = Encode(ProcessId){ .alloc = alloc, .value = pid_val };
+        try bench.run("edf.encode.process_id", &enc, Encode(ProcessId).run, 1);
+        const bytes = try otp.edf.encode(alloc, pid_val);
+        defer alloc.free(bytes);
+        const dec = Decode(ProcessId){ .alloc = alloc, .encoded = bytes };
+        try bench.run("edf.decode.process_id", &dec, Decode(ProcessId).run, 1);
     }
 
     // ---- Runtime messaging + lifecycle -----------------------------------

@@ -71,13 +71,21 @@ pub fn build(b: *std.Build) void {
     // Benchmarks: built ReleaseFast by default when the rest of the build is
     // unoptimized so `zig build bench` gives meaningful numbers out of the box.
     const bench_optimize = if (optimize == .debug) .fast else optimize;
+    // Benchmarks import a ReleaseFast build of the library itself; the default
+    // `otpz` module follows the top-level optimize mode (Debug unless
+    // -Doptimize is passed).
+    const otpz_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+    });
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/main.zig"),
         .target = target,
         .optimize = bench_optimize,
         .link_libc = true,
     });
-    bench_mod.addImport("otpz", otpz_mod);
+    bench_mod.addImport("otpz", otpz_bench_mod);
     const bench_exe = b.addExecutable(.{ .name = "otpz-bench", .root_module = bench_mod });
     b.installArtifact(bench_exe);
     const bench_cmd = b.addRunArtifact(bench_exe);
@@ -85,4 +93,36 @@ pub fn build(b: *std.Build) void {
     bench_cmd.addPassthruArgs();
     const bench_step = b.step("bench", "Run EDF, runtime and metrics benchmarks");
     bench_step.dependOn(&bench_cmd.step);
+
+    // Ping benchmarks aligned with ergo-services/benchmarks/ping.
+    const bench_ping_mod = b.createModule(.{
+        .root_source_file = b.path("bench/ping.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .link_libc = true,
+    });
+    bench_ping_mod.addImport("otpz", otpz_bench_mod);
+    const bench_ping_exe = b.addExecutable(.{ .name = "otpz-bench-ping", .root_module = bench_ping_mod });
+    b.installArtifact(bench_ping_exe);
+    const bench_ping_cmd = b.addRunArtifact(bench_ping_exe);
+    bench_ping_cmd.step.dependOn(b.getInstallStep());
+    bench_ping_cmd.addPassthruArgs();
+    const bench_ping_step = b.step("bench-ping", "Run ping benchmarks aligned with ergo-services/benchmarks");
+    bench_ping_step.dependOn(&bench_ping_cmd.step);
+
+    // Memory usage benchmark aligned with ergo-services/benchmarks/memusage.
+    const bench_mem_mod = b.createModule(.{
+        .root_source_file = b.path("bench/memusage.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .link_libc = true,
+    });
+    bench_mem_mod.addImport("otpz", otpz_bench_mod);
+    const bench_mem_exe = b.addExecutable(.{ .name = "otpz-bench-memusage", .root_module = bench_mem_mod });
+    b.installArtifact(bench_mem_exe);
+    const bench_mem_cmd = b.addRunArtifact(bench_mem_exe);
+    bench_mem_cmd.step.dependOn(b.getInstallStep());
+    bench_mem_cmd.addPassthruArgs();
+    const bench_mem_step = b.step("bench-memusage", "Run the memory usage per-process benchmark");
+    bench_mem_step.dependOn(&bench_mem_cmd.step);
 }

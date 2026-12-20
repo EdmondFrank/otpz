@@ -76,6 +76,50 @@ defmodule OtpzBench do
     bench("codec.encode.slice_struct", 1, fn -> :erlang.term_to_binary(workers) end)
     workers_bin = :erlang.term_to_binary(workers)
     bench("codec.decode.slice_struct", 1, fn -> :erlang.binary_to_term(workers_bin) end)
+
+    process_id = %{node: "demo@127.0.0.1", name: "example"}
+    bench("codec.encode.process_id", 1, fn -> :erlang.term_to_binary(process_id) end)
+    process_id_bin = :erlang.term_to_binary(process_id)
+    bench("codec.decode.process_id", 1, fn -> :erlang.binary_to_term(process_id_bin) end)
+
+    complex = %{
+      name: "test",
+      id: 123,
+      tags: ["tag1", "tag2"],
+      metadata: [%{key: "key1", value: "value1"}, %{key: "key2", value: "value2"}],
+      pid: pid,
+      process_id: %{node: "node1", name: "process1"}
+    }
+    bench("codec.encode.complex_struct", 1, fn -> :erlang.term_to_binary(complex) end)
+    complex_bin = :erlang.term_to_binary(complex)
+    bench("codec.decode.complex_struct", 1, fn -> :erlang.binary_to_term(complex_bin) end)
+
+    inner = %{
+      name: "complex_value",
+      id: 789,
+      tags: ["tag1"],
+      metadata: [%{key: "key1", value: "value1"}],
+      pid: pid,
+      process_id: %{node: "nested_node", name: "nested_process"}
+    }
+    nested = %{
+      name: "nested_test",
+      id: 456,
+      complex: inner,
+      complex_map: [%{key: "complex1", value: inner}, %{key: "complex2", value: inner}],
+      nested_map: [%{key: "key1", value: "value1"}, %{key: "key2", value: "value2"}]
+    }
+    bench("codec.encode.nested_struct", 1, fn -> :erlang.term_to_binary(nested) end)
+    nested_bin = :erlang.term_to_binary(nested)
+    bench("codec.decode.nested_struct", 1, fn -> :erlang.binary_to_term(nested_bin) end)
+
+    map_entries = [
+      %{key: "key1", value: %{name: "value1", id: 1}},
+      %{key: "key2", value: %{name: "value2", id: 2}}
+    ]
+    bench("codec.encode.map", 1, fn -> :erlang.term_to_binary(map_entries) end)
+    map_bin = :erlang.term_to_binary(map_entries)
+    bench("codec.decode.map", 1, fn -> :erlang.binary_to_term(map_bin) end)
   end
 
   # ---- runtime --------------------------------------------------------------
@@ -97,6 +141,8 @@ defmodule OtpzBench do
     end)
 
     GenServer.stop(sink)
+    IO.puts("")
+    ping()
   end
 
   defp cast_batch(_pid, 0), do: :ok
@@ -104,6 +150,71 @@ defmodule OtpzBench do
   defp cast_batch(pid, n) do
     GenServer.cast(pid, :noop)
     cast_batch(pid, n - 1)
+  end
+
+  # ---- ping (local, aligned with otpz bench-ping --quick) ------------------
+
+  defp ping do
+    IO.puts("-- ping (local) --")
+    cases = [
+      {"ping.local11", 1, 200_000},
+      {"ping.localNN", System.schedulers_online(), 50_000}
+    ]
+
+    for {name, np, n} <- cases do
+      parent = self()
+
+      pingers =
+        for _ <- 1..np do
+          pong = spawn(fn -> ping_pong(n, parent) end)
+          spawn(fn -> ping_sender(pong, n) end)
+        end
+
+      t0 = System.monotonic_time(:nanosecond)
+      for p <- pingers, do: send(p, :go)
+      for _ <- 1..np do
+        receive do
+          {:ping_done, _} -> :ok
+        end
+      end
+
+      elapsed = max(System.monotonic_time(:nanosecond) - t0, 1)
+      total = np * n
+      ns_per_op = elapsed / total
+      ops_per_sec = total * 1_000_000_000 / elapsed
+
+      IO.puts(
+        String.pad_trailing(name, 30) <>
+          " " <>
+          String.pad_leading(Integer.to_string(total), 10) <>
+          " ops  " <>
+          String.pad_leading(:erlang.float_to_binary(ns_per_op, decimals: 1), 12) <>
+          " ns/op  " <>
+          String.pad_leading(:erlang.float_to_binary(ops_per_sec, decimals: 1), 12) <>
+          " ops/s"
+      )
+    end
+  end
+
+  defp ping_pong(0, parent), do: send(parent, {:ping_done, self()})
+
+  defp ping_pong(n, parent) do
+    receive do
+      :ping -> ping_pong(n - 1, parent)
+    end
+  end
+
+  defp ping_sender(pong, n) do
+    receive do
+      :go -> ping_send(pong, n)
+    end
+  end
+
+  defp ping_send(_pong, 0), do: :ok
+
+  defp ping_send(pong, n) do
+    send(pong, :ping)
+    ping_send(pong, n - 1)
   end
 
   # ---- harness --------------------------------------------------------------

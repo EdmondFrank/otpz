@@ -1744,6 +1744,20 @@ fn removeDeathWaiter(p: *Proc, req: *WaitDeadReq) void {
     }
 }
 
+/// Cooperative yield: re-queues the calling process at the back of the
+/// scheduler run queue and resumes it on a later turn. Lets other runnable
+/// processes (for example a receiver draining its mailbox) interleave while a
+/// fiber runs a busy loop of sends. No-op outside a process fiber on this
+/// node's scheduler.
+pub fn yield(node: *Node) void {
+    if (current_proc) |p| {
+        if (p.node == node and node.onScheduler()) {
+            p.state = .runnable;
+            fiber.switchContext(&p.ctx, &node.sched_ctx);
+        }
+    }
+}
+
 /// Cooperative sleep for process fibers: suspends the calling process and
 /// resumes it after `ms` milliseconds, letting other processes run meanwhile.
 /// Outside a process (or off the scheduler) it falls back to a blocking sleep.

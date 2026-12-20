@@ -1,144 +1,125 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
 Measured on **Apple M4** (Darwin arm64, macOS 26.5.2), 3 runs per stack,
-median reported. Each case has a 25 ms warmup and a ~200 ms measurement
-window.
+median reported. Each micro-benchmark case has a 25 ms warmup and a ~200 ms
+measurement window. Ping cases are one-shot (elapsed to deliver all messages).
 
 | Runtime | Version |
 |---|---|
-| otpz | Zig 0.17.0, ReleaseFast (zig build default bench optimize) |
+| otpz | Zig 0.17.0, ReleaseFast (including the `otpz` library module) |
 | Ergo | Go 1.25.4, `ergo.services/ergo` @ `364c7ef` (`~/code/ergo`) |
 | Elixir | Elixir 1.19.5 / Erlang/OTP 28 (erts-16.3.1, JIT), asdf install |
 
 Reproduce:
 
 ```sh
-bench/compare/run.sh            # build + 3 runs + table
-bench/compare/run.sh --table-only
-RUNS=5 bench/compare/run.sh     # more samples
+zig build bench            # otpz-only micro-benchmarks (incl. serial shapes)
+zig build bench-ping       # upstream ping scenarios (local + network)
+zig build bench-memusage   # memory usage per process
+RUNS=3 bench/compare/run.sh   # cross-runtime compare + table
 ```
 
-Overrides: `ERGO_DIR`, `ERL_BIN`, `ELIXIR_BIN`, `RUNS`, `PYTHON`.
-Raw per-run outputs land in `bench/compare/out/` (gitignored). The Elixir
-harness is launched with `env -i` because the interactive shell in this
-environment leaks `BINDIR`/`ROOTDIR`/`MIX_ENV` from an unrelated release.
+The compare harness runs `zig-out/bin/otpz-bench` plus
+`zig-out/bin/otpz-bench-ping --quick --local11 --localNN` for otpz, the
+matching Go Ergo harness (`bench/compare/go/main.go`) and Elixir harness
+(`bench/compare/elixir/bench.exs`).
 
 ## Results
-> otpz runtime rows reflect the zoxy-inspired fiber scheduler: one scheduler
-> OS thread owns pools/tables, processes are stackful fibers on pooled 256 KiB
-> stacks, pooled message/payload buffers, direct reply-slot completion, and
-> the runtime cases now run fiber-to-fiber inside an otpz driver process
-> (Apple M4, later run; codec rows are from the earlier run).
-
-
 
 `codec.*` = EDF encode/decode for otpz and Ergo; Elixir uses native
-`:erlang.term_to_binary/1` and `:erlang.binary_to_term/1` (ETF), since
-Elixir has no EDF. Lower is better.
+`:erlang.term_to_binary/1` and `:erlang.binary_to_term/1` (ETF). Lower is
+better.
 
 | Case | otpz (Zig) | Ergo (Go) | Elixir (OTP 28) | Fastest |
 |---|---:|---:|---:|---|
-| codec.encode.string | 45.6 ns | 35.3 ns | 22.4 ns | Elixir (OTP 28) |
-| codec.decode.string | 46.9 ns | 73.6 ns | 25.3 ns | Elixir (OTP 28) |
-| codec.encode.string_16 | 49.6 ns | 34.6 ns | 22.1 ns | Elixir (OTP 28) |
-| codec.decode.string_16 | 46.8 ns | 73.8 ns | 25.0 ns | Elixir (OTP 28) |
-| codec.encode.string_64 | 46.0 ns | 34.6 ns | 72.9 ns | Ergo (Go) |
-| codec.decode.string_64 | 54.2 ns | 76.6 ns | 26.1 ns | Elixir (OTP 28) |
-| codec.encode.string_1k | 179.2 ns | 45.3 ns | 87.4 ns | Ergo (Go) |
-| codec.decode.string_1k | 201.3 ns | 155.3 ns | 83.6 ns | Elixir (OTP 28) |
-| codec.encode.string_32k | 2.71 µs | 327.1 ns | 404.3 ns | Ergo (Go) |
-| codec.decode.string_32k | 4.56 µs | 2.30 µs | 448.6 ns | Elixir (OTP 28) |
-| codec.encode.int | 43.0 ns | 32.8 ns | 21.6 ns | Elixir (OTP 28) |
-| codec.decode.int | 4.4 ns | 58.7 ns | 22.3 ns | otpz (Zig) |
-| codec.encode.pid | 45.7 ns | 36.0 ns | 26.0 ns | Elixir (OTP 28) |
-| codec.decode.pid | 4.6 ns | 99.3 ns | 42.8 ns | otpz (Zig) |
-| codec.encode.slice | 57.1 ns | 113.3 ns | 51.3 ns | Elixir (OTP 28) |
-| codec.decode.slice | 74.6 ns | 204.9 ns | 35.8 ns | Elixir (OTP 28) |
-| codec.encode.struct | 77.4 ns | 84.8 ns | 169.2 ns | otpz (Zig) |
-| codec.decode.struct | 127.8 ns | 210.8 ns | 169.9 ns | otpz (Zig) |
-| codec.roundtrip.struct | 213.5 ns | 323.7 ns | 347.6 ns | otpz (Zig) |
-| codec.encode.slice_struct | 472.0 ns | 441.4 ns | 1.02 µs | Ergo (Go) |
-| codec.decode.slice_struct | 1.22 µs | 1.25 µs | 1.29 µs | otpz (Zig) |
-| runtime.cast | 24.4 ns | 155.1 ns | 71.8 ns | otpz (Zig) |
-| runtime.call | 333.9 ns | 857.9 ns | 645.5 ns | otpz (Zig) |
-| runtime.call_named | 339.2 ns | 838.6 ns | 657.8 ns | otpz (Zig) |
-| runtime.spawn+stop | 818.4 ns | 2.33 µs | 1.90 µs | otpz (Zig) |
+| codec.encode.string | 17.6 ns | 36.9 ns | 22.6 ns | otpz (Zig) |
+| codec.decode.string | 17.7 ns | 73.2 ns | 25.0 ns | otpz (Zig) |
+| codec.encode.string_16 | 17.3 ns | 36.1 ns | 21.9 ns | otpz (Zig) |
+| codec.decode.string_16 | 17.1 ns | 73.0 ns | 24.3 ns | otpz (Zig) |
+| codec.encode.string_64 | 20.9 ns | 37.0 ns | 72.2 ns | otpz (Zig) |
+| codec.decode.string_64 | 20.3 ns | 76.6 ns | 25.8 ns | otpz (Zig) |
+| codec.encode.string_1k | 87.6 ns | 46.8 ns | 88.5 ns | Ergo (Go) |
+| codec.decode.string_1k | 91.7 ns | 152.6 ns | 81.1 ns | Elixir (OTP 28) |
+| codec.encode.string_32k | 2.46 µs | 324.9 ns | 408.6 ns | Ergo (Go) |
+| codec.decode.string_32k | 2.47 µs | 2.18 µs | 445.6 ns | Elixir (OTP 28) |
+| codec.encode.int | 15.7 ns | 33.8 ns | 21.8 ns | otpz (Zig) |
+| codec.decode.int | 0.5 ns | 58.6 ns | 22.3 ns | otpz (Zig) |
+| codec.encode.pid | 16.3 ns | 37.4 ns | 26.3 ns | otpz (Zig) |
+| codec.decode.pid | 0.4 ns | 99.3 ns | 43.0 ns | otpz (Zig) |
+| codec.encode.slice | 17.8 ns | 115.0 ns | 49.7 ns | otpz (Zig) |
+| codec.decode.slice | 19.8 ns | 210.0 ns | 35.7 ns | otpz (Zig) |
+| codec.encode.struct | 65.6 ns | 85.3 ns | 178.1 ns | otpz (Zig) |
+| codec.decode.struct | 54.0 ns | 213.4 ns | 175.7 ns | otpz (Zig) |
+| codec.roundtrip.struct | 100.4 ns | 324.3 ns | 345.7 ns | otpz (Zig) |
+| codec.encode.slice_struct | 101.4 ns | 444.2 ns | 1.03 µs | otpz (Zig) |
+| codec.decode.slice_struct | 487.9 ns | 1.25 µs | 1.30 µs | otpz (Zig) |
+| codec.encode.process_id | 29.8 ns | 72.2 ns | 61.2 ns | otpz (Zig) |
+| codec.decode.process_id | 47.1 ns | 136.9 ns | 72.8 ns | otpz (Zig) |
+| codec.encode.complex_struct | 138.3 ns | 171.5 ns | 392.8 ns | otpz (Zig) |
+| codec.decode.complex_struct | 280.1 ns | 574.2 ns | 388.8 ns | otpz (Zig) |
+| codec.encode.nested_struct | 387.7 ns | 433.5 ns | 1.17 µs | otpz (Zig) |
+| codec.decode.nested_struct | 917.6 ns | 1.70 µs | 1.41 µs | otpz (Zig) |
+| codec.encode.map | 40.3 ns | 190.7 ns | 274.0 ns | otpz (Zig) |
+| codec.decode.map | 123.2 ns | 372.5 ns | 235.9 ns | otpz (Zig) |
+| runtime.cast | 21.8 ns | 160.0 ns | 71.3 ns | otpz (Zig) |
+| runtime.call | 336.5 ns | 854.8 ns | 638.5 ns | otpz (Zig) |
+| runtime.call_named | 339.6 ns | 844.7 ns | 655.8 ns | otpz (Zig) |
+| runtime.spawn+stop | 792.7 ns | 2.37 µs | 1.89 µs | otpz (Zig) |
+| ping.local11 | 19.6 ns | 158.9 ns | 68.5 ns | otpz (Zig) |
+| ping.localNN | 20.6 ns | 88.2 ns | 18.8 ns | Elixir (OTP 28) |
 
-### Payloads and cases
+### Extended serial shapes
 
-- `string` = "Ergo Framework" (14 B); `string_16/64/1k/32k` = that many
-  'x' bytes. `int` = -42; `pid` = a PID/self() term;
-  `slice` = [12345, -67890, 12345, -67890];
-  `struct` = {name: "worker", pid, n: 7, flag: true, ratio: 0.25};
-  `slice_struct` = 8 such structs/maps.
-  EDF string size is capped at 65535 bytes by Go Ergo, hence 32k not 64k.
-- `runtime.cast`: batch of 128 async messages to a counter server, then a
-  synchronous drain; reported per message.
-- `runtime.call`: synchronous request/response returning the counter.
-  `runtime.call_named` does the same by registered name.
-- `runtime.spawn+stop`: spawn a fresh counter server, stop it, wait until it
-  is gone.
+Mirrors `ergo-services/benchmarks/serial`: `complex_struct`, `nested_struct`,
+`map`, `process_id`. Because Zig EDF has no `std.HashMap` encoder, all three
+harnesses represent map-like fields (`metadata`, `complex_map`, `nested_map`,
+`map`) as lists of `{key, value}` entries. Encode/decode still walks the same
+dynamic key/value shape; results are not a test of native map iteration.
 
-## Findings
+### Ping (local, `ergo-services/benchmarks/ping`)
 
-- **Serialization**: Elixir's native ETF BIFs win small terms and almost all
-  decodes (22-26 ns for small strings, 449 ns vs 2.3-4.6 µs for 32k bytes).
-  Ergo's EDF encode scales best on medium/large payloads (45 ns at 1k, 327 ns
-  at 32k), while its reflection-based decode is the slowest for scalars/PIDs
-  (59-99 ns). otpz's static typed codec is allocation-free and fastest on
-  int/pid decode (4.4-4.6 ns) and on struct decode/roundtrip (128 ns /
-  214 ns), but its encoder allocates a fresh buffer per call, which shows at
-  1k-32k (179 ns / 2.71 µs).
-- **Runtime messaging**: Elixir/BEAM is fastest across the board:
-  cast 71.8 ns, call 646 ns, spawn+stop 1.90 µs. otpz is close to Ergo on
-  casts (166 ns vs 155 ns) but ~4.5x slower on local calls (2.93 µs vs
-  Elixir's 646 ns) and ~17x slower on spawn/stop (32.4 µs). Two architectural
-  reasons are visible in the numbers: otpz runs one OS thread per process
-  (1 MiB stack) and EDF-encodes/decodes every message even locally; Ergo
-  passes Go values directly for local sends and uses goroutines; BEAM has
-  green processes, JIT and direct term copying.
-- **Spawn+stop semantics differ**: Ergo/Elixir `GenServer.start` waits for
-  the init handshake, otpz `spawn` returns after creating the thread and the
-  benchmark waits for death; Elixir `GenServer.stop` is synchronous.
+`ping.local11` = 1 sender -> 1 receiver (200,000 messages);
+`ping.localNN` = `NCPU` sender/receiver pairs, 50,000 messages each
+(10 x 50,000 = 500,000 on this machine). otpz uses `zig build bench-ping -- --quick --local11
+--localNN`; Go Ergo uses actors with a `sync.WaitGroup` completion barrier;
+Elixir uses native process `send/2`.
 
-## Ergo call caveat (important)
+otpz-only network ping (`zig build bench-ping -- --quick`, two in-process nodes
+over real TCP via `dist`, 200k/50k messages):
 
-While running the call benchmarks we found a race in Ergo's synchronous call
-path: `node/process.go:waitResponse` receives from an unbuffered
-`p.response` channel, while `RouteSendResponse` publishes with a
-non-blocking `select { case p.response <- ...: default: return
-ErrResponseIgnored }`. A fast local callee that replies before the caller
-enters `select` loses the reply and the caller waits for the full timeout
-(5 s default), which surfaced as sporadic timeouts in tight loops.
-
-The Go harness works around this without touching Ergo (external repo):
-
-- `runtime.call` / `runtime.call_named`: run with `GOMAXPROCS(1)` and
-  `runtime.Gosched()` at the start of `Sink.HandleCall`, making the
-  caller-to-reply handoff deterministic. The yield costs roughly 200 ns
-  (807 ns -> 1024 ns in a 100k-call microtest), so Ergo's call numbers are a
-  slightly conservative estimate.
-- `runtime.cast`: drains with a FIFO sentinel `Send` plus a Go channel
-  instead of a `Call`, so cast throughput is unaffected and measures
-  multi-core sender/receiver overlap.
-
-## Footprint (indicative)
-
-| Stack | Harness artifact | Peak RSS (full suite) |
+| Case | ns/op | msg/sec |
 |---|---:|---:|
-| otpz | 582,520 B (~0.56 MiB) native binary | 139.3 MB (~133 MiB) |
-| Ergo (Go) | 9,473,618 B (~9.0 MiB) binary | 27.0 MB (~25.8 MiB) |
-| Elixir | 4,898 B script + 152 MiB OTP+Elixir install (beam.smp 5.2 MiB) | 81.2 MB (~77.4 MiB) |
+| ping.network11 | 4243.7 ns | 235,642 |
+| ping.networkNN | 4174.4 ns | 239,555 |
 
-Peak RSS was measured with `/usr/bin/time -l` while the three full suites
-ran concurrently, so treat it as indicative. otpz's peak is dominated by the
-~13k OS threads spawned/stack retained during the `spawn+stop` case (1 MiB
-thread stack each).
+Adaptation notes: otpz schedules on one cooperative thread, so local senders
+yield every 64 messages (the scheduler quantum) and network senders follow each
+2048-message batch with a `count` call as a FIFO barrier (`pong_0..` are
+pre-registered; otpz has no remote spawn). Network ping is not cross-runtime
+compared yet. The distributed pub/sub 1M benchmark is not covered: otpz has no
+event registration / `monitor_event` / cross-node subscription-sharing API.
 
-## Not covered in this run
+### Memory usage (`ergo-services/benchmarks/memusage`)
 
-- Loopback distributed `call`/`cast` across two OS nodes (otpz `dist`, Ergo
-  network transports, Elixir `Node.connect`) is a possible tier-2 addition;
-  the local suite was kept stable and reproducible first.
-- Elixir large binaries are reference-counted and shared between processes
-  (no copy), so codec numbers are serializer-only, not message-copying.
+`zig build bench-memusage -- --procs 2000` (16 KiB fiber stacks): 2,000 idle
+`gen_server` processes, 31.25 MiB of stacks reserved at `Node.init`, resident
+memory +17,047 B/process (~16.65 KiB/proc); `sizeof(Proc)` = 584 B,
+`sizeof(IdleSrv)` = 32 B. otpz uses fixed preallocated fiber stacks, so the
+upstream 1M-goroutine run is not directly comparable (1M x 256 KiB = 256 GiB
+with default 256 KiB stacks).
+
+## Caveats
+
+- Ergo's synchronous call path has a race (`p.response` unbuffered channel with
+  non-blocking reply send); the Go harness runs call cases with `GOMAXPROCS(1)`
+  and `runtime.Gosched()` in the callee so replies are not dropped. The yield
+  costs roughly 200 ns, so Ergo call numbers are conservative. Ergo cast uses a
+  FIFO sentinel + channel drain for the same reason.
+- `spawn+stop` semantics differ: Ergo/Elixir starts wait for the init handshake
+  and Elixir stop is synchronous; otpz spawn returns after creating the fiber
+  and the harness waits for process death.
+- Elixir large binaries are reference-counted/shared, so codec numbers measure
+  serializer overhead only, not message-copying cost.
+- The previous report's "Findings" and "Footprint" sections described the old
+  thread-per-process otpz implementation and were stale; they are superseded by
+  this run.
