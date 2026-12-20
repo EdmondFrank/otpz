@@ -82,6 +82,15 @@ const Parse = struct {
     }
 };
 
+fn benchString(bench: *const Bench, alloc: Allocator, enc_name: []const u8, dec_name: []const u8, value: []const u8) !void {
+    const enc = Encode([]const u8){ .alloc = alloc, .value = value };
+    try bench.run(enc_name, &enc, Encode([]const u8).run, 1);
+    const bytes = try otp.edf.encode(alloc, value);
+    defer alloc.free(bytes);
+    const dec = Decode([]const u8){ .alloc = alloc, .encoded = bytes };
+    try bench.run(dec_name, &dec, Decode([]const u8).run, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Harness: auto-calibrated wall-clock timing
 // ---------------------------------------------------------------------------
@@ -194,6 +203,16 @@ const CallCtx = struct {
     }
 };
 
+const NamedCallCtx = struct {
+    node: *Node,
+
+    fn run(c: *const @This()) anyerror!void {
+        const req: Sink.Request = .count;
+        const n = try otp.runtime.callByName(c.node, c.node.id, "sink", req, u64, 5000, c.node.alloc);
+        _ = n;
+    }
+};
+
 const SpawnCtx = struct {
     node: *Node,
 
@@ -229,25 +248,24 @@ pub fn main(init: std.process.Init) !void {
 
     // ---- EDF: strings / binary blobs -------------------------------------
     std.debug.print("-- EDF codec --\n", .{});
+    try benchString(&bench, alloc, "edf.encode.string", "edf.decode.string", "Ergo Framework");
     {
-        const s: []const u8 = "Ergo Framework";
-        const enc = Encode([]const u8){ .alloc = alloc, .value = s };
-        try bench.run("edf.encode.string", &enc, Encode([]const u8).run, 1);
-        const bytes = try otp.edf.encode(alloc, s);
-        defer alloc.free(bytes);
-        const dec = Decode([]const u8){ .alloc = alloc, .encoded = bytes };
-        try bench.run("edf.decode.string", &dec, Decode([]const u8).run, 1);
-    }
-    {
-        const big = try alloc.alloc(u8, 1024);
-        defer alloc.free(big);
-        @memset(big, 'x');
-        const enc = Encode([]const u8){ .alloc = alloc, .value = big };
-        try bench.run("edf.encode.string_1k", &enc, Encode([]const u8).run, 1);
-        const bytes = try otp.edf.encode(alloc, big);
-        defer alloc.free(bytes);
-        const dec = Decode([]const u8){ .alloc = alloc, .encoded = bytes };
-        try bench.run("edf.decode.string_1k", &dec, Decode([]const u8).run, 1);
+        const sizes = [_]struct { suffix: []const u8, len: usize }{
+            .{ .suffix = "string_16", .len = 16 },
+            .{ .suffix = "string_64", .len = 64 },
+            .{ .suffix = "string_1k", .len = 1024 },
+            .{ .suffix = "string_32k", .len = 32 * 1024 },
+        };
+        for (sizes) |sz| {
+            const buf = try alloc.alloc(u8, sz.len);
+            defer alloc.free(buf);
+            @memset(buf, 'x');
+            const enc_name = try std.fmt.allocPrint(alloc, "edf.encode.{s}", .{sz.suffix});
+            defer alloc.free(enc_name);
+            const dec_name = try std.fmt.allocPrint(alloc, "edf.decode.{s}", .{sz.suffix});
+            defer alloc.free(dec_name);
+            try benchString(&bench, alloc, enc_name, dec_name, buf);
+        }
     }
 
     // ---- EDF: scalars ----------------------------------------------------
@@ -356,13 +374,10 @@ pub fn main(init: std.process.Init) !void {
     try bench.run("runtime.cast", &cast_ctx, CastCtx.run, CastCtx.batch);
     const call_ctx = CallCtx{ .node = node, .pid = sink };
     try bench.run("runtime.call", &call_ctx, CallCtx.run, 1);
-    {
-        var spawn_bench = bench;
-        spawn_bench.measure_ns = 100 * std.time.ns_per_ms;
-        spawn_bench.max_iters = 1_000;
-        const spawn_ctx = SpawnCtx{ .node = node };
-        try spawn_bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1);
-    }
+    const named_call_ctx = NamedCallCtx{ .node = node };
+    try bench.run("runtime.call_named", &named_call_ctx, NamedCallCtx.run, 1);
+    const spawn_ctx = SpawnCtx{ .node = node };
+    try bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1);
 
     // ---- Metrics ----------------------------------------------------------
     std.debug.print("\n-- metrics --\n", .{});

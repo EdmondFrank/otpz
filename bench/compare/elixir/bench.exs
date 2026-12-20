@@ -1,0 +1,163 @@
+# Native Elixir/OTP benchmark harness aligned with bench/main.zig and
+# bench/compare/go/main.go.
+#
+# Run via bench/compare/run.sh (uses a clean env so asdf paths are used).
+
+defmodule OtpzBench.Sink do
+  use GenServer
+
+  @impl true
+  def init(_), do: {:ok, 0}
+
+  @impl true
+  def handle_cast(:noop, n), do: {:noreply, n + 1}
+
+  @impl true
+  def handle_call(:count, _from, n), do: {:reply, n, n}
+end
+
+defmodule OtpzBench do
+  @warmup_ns 25_000_000
+  @measure_ns 200_000_000
+  @max_iters 100_000_000
+
+  def run do
+    IO.puts("-- codec --")
+    codec()
+    IO.puts("\n-- runtime --")
+    runtime()
+    IO.puts("\ndone.")
+  end
+
+  # ---- codec ----------------------------------------------------------------
+
+  defp codec do
+    for {suffix, value} <- [
+          {"string", "Ergo Framework"},
+          {"string_16", :binary.copy("x", 16)},
+          {"string_64", :binary.copy("x", 64)},
+          {"string_1k", :binary.copy("x", 1024)},
+          {"string_32k", :binary.copy("x", 32_768)}
+        ] do
+      bench("codec.encode." <> suffix, 1, fn -> :erlang.term_to_binary(value) end)
+      bin = :erlang.term_to_binary(value)
+      bench("codec.decode." <> suffix, 1, fn -> :erlang.binary_to_term(bin) end)
+    end
+
+    int = -42
+    bench("codec.encode.int", 1, fn -> :erlang.term_to_binary(int) end)
+    int_bin = :erlang.term_to_binary(int)
+    bench("codec.decode.int", 1, fn -> :erlang.binary_to_term(int_bin) end)
+
+    pid = self()
+    bench("codec.encode.pid", 1, fn -> :erlang.term_to_binary(pid) end)
+    pid_bin = :erlang.term_to_binary(pid)
+    bench("codec.decode.pid", 1, fn -> :erlang.binary_to_term(pid_bin) end)
+
+    slice = [12_345, -67_890, 12_345, -67_890]
+    bench("codec.encode.slice", 1, fn -> :erlang.term_to_binary(slice) end)
+    slice_bin = :erlang.term_to_binary(slice)
+    bench("codec.decode.slice", 1, fn -> :erlang.binary_to_term(slice_bin) end)
+
+    worker = %{name: "worker", pid: pid, n: 7, flag: true, ratio: 0.25}
+    bench("codec.encode.struct", 1, fn -> :erlang.term_to_binary(worker) end)
+    worker_bin = :erlang.term_to_binary(worker)
+    bench("codec.decode.struct", 1, fn -> :erlang.binary_to_term(worker_bin) end)
+
+    bench("codec.roundtrip.struct", 1, fn ->
+      :erlang.binary_to_term(:erlang.term_to_binary(worker))
+    end)
+
+    workers =
+      for i <- 0..7 do
+        %{name: "worker", pid: pid, n: i, flag: rem(i, 2) == 0, ratio: 0.5}
+      end
+
+    bench("codec.encode.slice_struct", 1, fn -> :erlang.term_to_binary(workers) end)
+    workers_bin = :erlang.term_to_binary(workers)
+    bench("codec.decode.slice_struct", 1, fn -> :erlang.binary_to_term(workers_bin) end)
+  end
+
+  # ---- runtime --------------------------------------------------------------
+
+  defp runtime do
+    {:ok, sink} = GenServer.start(OtpzBench.Sink, 0, name: :bench_sink)
+
+    bench("runtime.cast", 128, fn ->
+      cast_batch(sink, 128)
+      GenServer.call(sink, :count)
+    end)
+
+    bench("runtime.call", 1, fn -> GenServer.call(sink, :count) end)
+    bench("runtime.call_named", 1, fn -> GenServer.call(:bench_sink, :count) end)
+
+    bench("runtime.spawn+stop", 1, fn ->
+      {:ok, pid} = GenServer.start(OtpzBench.Sink, 0)
+      GenServer.stop(pid)
+    end)
+
+    GenServer.stop(sink)
+  end
+
+  defp cast_batch(_pid, 0), do: :ok
+
+  defp cast_batch(pid, n) do
+    GenServer.cast(pid, :noop)
+    cast_batch(pid, n - 1)
+  end
+
+  # ---- harness --------------------------------------------------------------
+
+  defp bench(name, ops_per_iter, fun) do
+    bench(name, ops_per_iter, @max_iters, fun)
+  end
+
+  defp bench(name, ops_per_iter, max_iters, fun) do
+    _ = loop(fun, @warmup_ns, 1_000_000)
+    {elapsed, iters} = loop(fun, @measure_ns, max_iters)
+    elapsed = max(elapsed, 1)
+    total_ops = iters * ops_per_iter
+    ns_per_op = elapsed / total_ops
+    ops_per_sec = total_ops * 1_000_000_000 / elapsed
+
+    IO.puts(
+      String.pad_trailing(name, 30) <>
+        " " <>
+        String.pad_leading(Integer.to_string(total_ops), 10) <>
+        " ops  " <>
+        String.pad_leading(:erlang.float_to_binary(ns_per_op, decimals: 1), 12) <>
+        " ns/op  " <>
+        String.pad_leading(:erlang.float_to_binary(ops_per_sec, decimals: 1), 12) <>
+        " ops/s"
+    )
+  end
+
+  defp loop(fun, limit_ns, max_iters) do
+    start = System.monotonic_time(:nanosecond)
+    loop(fun, start, limit_ns, max_iters, 0)
+  end
+
+  defp loop(fun, start, limit_ns, max_iters, iters) do
+    fun.()
+    iters = iters + 1
+
+    cond do
+      iters >= max_iters ->
+        {System.monotonic_time(:nanosecond) - start, iters}
+
+      iters >= 64 and rem(iters, 64) == 0 ->
+        elapsed = System.monotonic_time(:nanosecond) - start
+
+        if elapsed >= limit_ns do
+          {elapsed, iters}
+        else
+          loop(fun, start, limit_ns, max_iters, iters)
+        end
+
+      true ->
+        loop(fun, start, limit_ns, max_iters, iters)
+    end
+  end
+end
+
+OtpzBench.run()

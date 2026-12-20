@@ -99,6 +99,11 @@ Each benchmark auto-calibrates to ~200 ms and prints ns/op and ops/s. The
 benchmark binary is built ReleaseFast by default even when the rest of the
 build is Debug.
 
+Cross-runtime comparison against Go Ergo and Elixir/OTP 28:
+see [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md); reproduce with
+`bench/compare/run.sh` (builds otpz + Go harnesses, runs 3 rounds each,
+prints a combined table).
+
 ## Examples
 
 ```

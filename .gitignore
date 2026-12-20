@@ -2,3 +2,4 @@
 .aider.input.history
 .zig-cache/
 zig-out/
+bench/compare/out/
