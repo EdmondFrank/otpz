@@ -5,7 +5,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	stdruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -626,8 +628,64 @@ func runPingNetwork() {
 	}
 }
 
+// ---- memory usage (aligned with ergo-services/benchmarks/memusage) ---------
+
+type idleActor struct{ act.Actor }
+
+func idleActorFactory() gen.ProcessBehavior { return &idleActor{} }
+
+func (a *idleActor) HandleMessage(from gen.PID, message any) error { return nil }
+
+func readRSSBytes() (uint64, error) {
+	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
+	if err != nil {
+		return 0, err
+	}
+	kb, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return kb * 1024, nil
+}
+
+func runMemUsage() {
+	const procs = 10_000
+	opts := gen.NodeOptions{}
+	opts.Log.DefaultLogger.Disable = true
+	node, err := ergo.StartNode("memusage@localhost", opts)
+	if err != nil {
+		panic(err)
+	}
+	stdruntime.GC()
+	time.Sleep(100 * time.Millisecond)
+	before, err := readRSSBytes()
+	if err != nil {
+		panic(err)
+	}
+	for i := 0; i < procs; i++ {
+		if _, err := node.Spawn(idleActorFactory, gen.ProcessOptions{}); err != nil {
+			panic(err)
+		}
+	}
+	stdruntime.GC()
+	time.Sleep(100 * time.Millisecond)
+	after, err := readRSSBytes()
+	if err != nil {
+		panic(err)
+	}
+	var delta uint64
+	if after > before {
+		delta = after - before
+	}
+	perProc := float64(delta) / float64(procs)
+	totalMiB := float64(after) / (1024 * 1024)
+	fmt.Printf("%-30s %10d ops  %12.1f B/op  %12.2f MiB\n", "memusage.per_proc", procs, perProc, totalMiB)
+	node.StopForce()
+}
+
 func main() {
 
+	runMemUsage()
 	runCodec()
 
 	nopt := gen.NodeOptions{}

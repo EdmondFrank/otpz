@@ -2,5 +2,6 @@
 .aider.input.history
 .zig-cache/
 zig-out/
+.DS_Store
+*.log
 bench/compare/out/
-tour03-results.log

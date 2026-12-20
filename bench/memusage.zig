@@ -205,6 +205,11 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("total:       resident {d:.2} MiB  virtual {d:.2} MiB\n", .{
         mib(after_spawn.resident), mib(after_spawn.virtual),
     });
+    std.debug.print("memusage.per_proc {d} ops {d:.1} B/op {d:.2} MiB\n", .{
+        opts.procs,
+        @as(f64, @floatFromInt(resident_per_proc)),
+        mib(after_spawn.resident),
+    });
     std.debug.print("-------------------------- MEMORY USAGE (end) ----------------------------------\n", .{});
     std.debug.print("\ndone.\n", .{});
 }

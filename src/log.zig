@@ -43,7 +43,7 @@ pub const Logger = struct {
     }
 
     pub fn logFields(self: *Logger, level: Level, fields: []const Field, comptime fmt: []const u8, args: anytype) void {
-        if (@intFromEnum(level) < @intFromEnum(self.level)) return;
+        if (@backingInt(level) < @backingInt(self.level)) return;
         var buf: [2048]u8 = undefined;
         var used: usize = 0;
         const head = std.fmt.bufPrint(buf[used..], "[{s}] ", .{level.label()}) catch return;

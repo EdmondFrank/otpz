@@ -369,8 +369,8 @@ pub const Manager = struct {
         const node = self.node;
         var r = Rd{ .b = body };
         const kind_b = r.get8() catch return;
-        if (kind_b > @intFromEnum(MsgKind.system)) return;
-        const kind: MsgKind = @enumFromInt(kind_b);
+        if (kind_b > @backingInt(MsgKind.system)) return;
+        const kind: MsgKind = @fromBackingInt(@intCast(kind_b));
         const from = Pid{ .node = r.get32() catch return, .id = r.get64() catch return };
         const ref = r.get64() catch return;
         const ttype = r.get8() catch return;
@@ -384,13 +384,13 @@ pub const Manager = struct {
         }
         const err = r.get8() catch return;
         const rkind_b = r.get8() catch return;
-        if (rkind_b > @intFromEnum(ExitReason.Kind.killed)) return;
+        if (rkind_b > @backingInt(ExitReason.Kind.killed)) return;
         const rlen = r.get16() catch return;
         const rmsg = r.take(rlen) catch return;
         const plen = r.get32() catch return;
         const pslice = r.take(plen) catch return;
 
-        var reason = ExitReason{ .kind = @enumFromInt(rkind_b) };
+        var reason = ExitReason{ .kind = @fromBackingInt(@intCast(rkind_b)) };
         if (rmsg.len > 0) {
             const dup = node.alloc.dupe(u8, rmsg) catch return;
             reason.msg = dup;
@@ -654,7 +654,7 @@ fn parseHello(body: []const u8) !struct { name: []const u8, cookie: []const u8 }
 fn buildDeliver(alloc: Allocator, kind: MsgKind, from: Pid, ref: Ref, target: Target, err: u8, reason: ExitReason, payload: []const u8) ![]u8 {
     var b: std.ArrayList(u8) = .empty;
     errdefer b.deinit(alloc);
-    try b.append(alloc, @intFromEnum(kind));
+    try b.append(alloc, @backingInt(kind));
     try putU32(alloc, &b, from.node);
     try putU64(alloc, &b, from.id);
     try putU64(alloc, &b, ref);
@@ -671,7 +671,7 @@ fn buildDeliver(alloc: Allocator, kind: MsgKind, from: Pid, ref: Ref, target: Ta
         },
     }
     try b.append(alloc, err);
-    try b.append(alloc, @intFromEnum(reason.kind));
+    try b.append(alloc, @backingInt(reason.kind));
     try putU16(alloc, &b, @intCast(reason.msg.len));
     try b.appendSlice(alloc, reason.msg);
     try putU32(alloc, &b, @intCast(payload.len));

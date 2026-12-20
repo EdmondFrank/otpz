@@ -5,6 +5,7 @@
 //!
 //! Run with: `zig build bench-pubsub -- [--quick]` (default 10 x 100,000 = 1M).
 const std = @import("std");
+const builtin = @import("builtin");
 const otp = @import("otpz");
 const gen_server = otp.gen_server;
 const Node = otp.Node;
@@ -107,6 +108,51 @@ fn spinWait(io: std.Io, counter: *std.atomic.Value(u64), target: u64, start: std
     return start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
 }
 
+const Mem = struct {
+    resident: u64 = 0,
+    virtual: u64 = 0,
+};
+
+fn readMem(io: std.Io, alloc: Allocator) !Mem {
+    if (builtin.os.tag == .macos) {
+        var info: std.c.mach_task_basic_info = undefined;
+        var count: std.c.mach_msg_type_number_t = std.c.MACH.TASK.BASIC.INFO_COUNT;
+        const kr = std.c.task_info(
+            std.c.mach_task_self(),
+            std.c.MACH.TASK.BASIC.INFO,
+            @ptrCast(&info),
+            &count,
+        );
+        if (kr != 0) return error.MemoryInfoUnavailable;
+        return .{
+            .resident = @intCast(info.resident_size),
+            .virtual = @intCast(info.virtual_size),
+        };
+    }
+    if (builtin.os.tag == .linux) {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/statm", alloc, .limited(256));
+        defer alloc.free(data);
+        var it = std.mem.tokenizeAny(u8, data, " \t\r\n");
+        const size_s = it.next() orelse return error.MemoryInfoUnavailable;
+        const rss_s = it.next() orelse return error.MemoryInfoUnavailable;
+        const size_pages = try std.fmt.parseInt(u64, size_s, 10);
+        const rss_pages = try std.fmt.parseInt(u64, rss_s, 10);
+        return .{
+            .resident = rss_pages * 4096,
+            .virtual = size_pages * 4096,
+        };
+    }
+    return .{};
+}
+
+fn mib(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+}
+
+fn sub(a: u64, b: u64) u64 {
+    return if (a > b) a - b else 0;
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa_state: std.heap.SafeAllocator = .init(init.gpa, .{});
     defer {
@@ -195,6 +241,7 @@ pub fn main(init: std.process.Init) !void {
     const token = try otp.events.registerEvent(producer, EVENT_NAME);
     const event = otp.Event{ .node = producer.id, .name = EVENT_NAME };
 
+    const mem_before = try readMem(io, alloc);
     std.debug.print("Step 5: Spawning {d} consumers ({d} per node)...\n", .{ total, opts.per_node });
     var ready = std.atomic.Value(u64).init(0);
     var received = std.atomic.Value(u64).init(0);
@@ -224,6 +271,7 @@ pub fn main(init: std.process.Init) !void {
         if (ack_spins > 180_000) return error.Timeout;
         std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
     }
+    const mem_after_sub = try readMem(io, alloc);
     const spawn_ns = spawn_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     std.debug.print("All {d} consumers subscribed in {d:.2} ms\n\n", .{ total, @as(f64, @floatFromInt(spawn_ns)) / 1_000_000.0 });
 
@@ -235,6 +283,7 @@ pub fn main(init: std.process.Init) !void {
     try otp.events.sendEvent(producer, EVENT_NAME, token, EventPayload{ .payload = "test" });
     const publish_ns = t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     const total_ns = try spinWait(io, &received, @intCast(total), t0);
+    const mem_after_deliver = try readMem(io, alloc);
 
     const elapsed_f: f64 = @floatFromInt(if (total_ns > 0) total_ns else 1);
     const total_f: f64 = @floatFromInt(total);
@@ -252,6 +301,15 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Time to deliver all:     {d:.3} ms\n", .{@as(f64, @floatFromInt(total_ns)) / 1_000_000.0});
     std.debug.print("Network messages sent:   {d} (1 per consumer node)\n", .{opts.nodes});
     std.debug.print("Delivery rate:           {d:.0} msg/sec\n", .{ops_per_sec});
+    std.debug.print("Resident memory:         before spawn {d:.2} MiB, after subscribers +{d:.2} MiB ({d:.2} MiB), after delivery {d:.2} MiB\n", .{
+        mib(mem_before.resident),
+        mib(sub(mem_after_sub.resident, mem_before.resident)),
+        mib(mem_after_sub.resident),
+        mib(mem_after_deliver.resident),
+    });
+    std.debug.print("Virtual memory:          after subscribers {d:.2} MiB, after delivery {d:.2} MiB\n", .{
+        mib(mem_after_sub.virtual), mib(mem_after_deliver.virtual),
+    });
     std.debug.print("=================================================================\n", .{});
     std.debug.print("{s:<30} {d:>10} ops  {d:>12.1} ns/op  {d:>12.1} ops/s\n", .{ "pubsub.deliver", total, ns_per_op, ops_per_sec });
     std.debug.print("\ndone.\n", .{});

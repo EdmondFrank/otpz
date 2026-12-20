@@ -267,7 +267,10 @@ pub const Response = struct {
     lease: ?BufferLease = null,
 
     pub fn release(self: *Response, node: *Node) void {
-        var buf = PayloadBuf{ .bytes = switch (self.payload) { .none => &.{}, .bytes => |b| b }, .lease = self.lease };
+        var buf = PayloadBuf{ .bytes = switch (self.payload) {
+            .none => &.{},
+            .bytes => |b| b,
+        }, .lease = self.lease };
         buf.release(node);
         self.* = .{};
     }
@@ -754,7 +757,10 @@ pub const Node = struct {
     }
 
     fn adoptEnvelope(self: *Node, env: *Envelope) ?*Msg {
-        const payload: ?[]u8 = switch (env.payload) { .none => null, .bytes => |b| b };
+        const payload: ?[]u8 = switch (env.payload) {
+            .none => null,
+            .bytes => |b| b,
+        };
         env.payload = .none;
         const reason = env.reason;
         env.reason = .{};
@@ -947,7 +953,10 @@ pub const Node = struct {
     }
 
     pub fn callPayloadTo(self: *Node, caller: Pid, target: SendTarget, req_payload: Payload, timeout_ms: u32) CallError!Payload {
-        const req_bytes: ?[]u8 = switch (req_payload) { .none => null, .bytes => |b| b };
+        const req_bytes: ?[]u8 = switch (req_payload) {
+            .none => null,
+            .bytes => |b| b,
+        };
         var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms);
         if (resp.lease != null) {
             const bytes = self.alloc.dupe(u8, resp.payload.bytes) catch {
@@ -1169,7 +1178,10 @@ pub const Node = struct {
             self.completeSlotError(slot, e);
             return;
         }
-        const bytes: ?[]u8 = switch (payload) { .none => null, .bytes => |b| b };
+        const bytes: ?[]u8 = switch (payload) {
+            .none => null,
+            .bytes => |b| b,
+        };
         self.completeSlotPayload(slot, bytes, null);
     }
 

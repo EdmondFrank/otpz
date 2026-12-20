@@ -11,28 +11,35 @@
 | `link/1`, `monitor/2`, `demonitor/1`         | `Node.link/monitor/demonitor`                    |
 | supervisor strategies, intensity             | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor` |
 | `application` controller, `ensure_all_started` | `application.ensureAllStarted`, `App`, `Controller` |
+| events (`RegisterEvent`/`SendEvent`/`MonitorEvent`) | `events.registerEvent/sendEvent/monitorEvent`, `gen_server` `EventMsg`/`handle_event` |
 | EDF wire format                              | `edf.zig` (own EDF v1 subset, documented in file) |
-| distribution, node cookie                    | `dist.zig` (TCP, hello/deliver frames)           |
+| distribution, node cookie                    | `dist.zig` (TCP, hello/deliver/event_* frames)   |
 | `code:load_file`, `sys:change_code`          | `hotload.load/upgrade/purge` two-version registry |
 | logger, metrics                              | `log.Logger` (levels, fields, capture sink), `metrics.Metrics` |
 
 ## Runtime model
 
-- **One OS thread per process** (`std.Thread.spawn`, 1 MiB stack). The process
-  loop pops envelopes from its mailbox, dispatches by kind:
-  `send`/`cast`/`call` → behaviour `handle`; `exit` → trap-exit or terminate;
-  `stop` → terminate with reason; `system` → hot code change.
-- **All payloads are EDF bytes** (locally and remotely). Handlers decode into a
-  per-message arena; retaining data requires duplicating with `ctx.alloc()`.
-- **Calls** register a stack `PendingCall` (mutex+condvar) in `Node.pending`
-  keyed by `Ref`; replies are delivered directly to the slot by ref, bypassing
-  the mailbox (so a blocked caller cannot deadlock its own reply path). On
-  timeout the ref is removed under `pending_mu`; late replies are freed.
-  Target death fails pending calls with `NoProcess`.
-- **Memory**: `Proc` structs and their thread stacks are owned by `Node` and
-  released in `Node.deinit()` after threads are joined. Topology (procs, names,
-  links, watchers) is guarded by `node.mu`; mailboxes by `proc.mu`; lock order
-  is always `node.mu` → `proc.mu`.
+- **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and
+  a run queue of processes. A process is a stackful fiber (`fiber.zig`, saved
+  callee-saved registers and stack pointer, aarch64/x86_64) running on a fixed
+  stack from a pool. `Node.init` reserves `max_procs * stack_bytes` up front
+  (default 256 KiB per stack; benchmarks use 4 KiB stacks) and recycles stacks
+  when processes exit. A fiber yields on receive, call wait or when its
+  scheduler time slice is exhausted. Timers live in a per-node min-heap;
+  external threads and the distribution layer post commands through a bounded
+  ingress queue and wait on condition variables.
+- **Messages are EDF bytes** everywhere (local and remote). Each process has a
+  FIFO mailbox of `Envelope`s; senders enqueue encoded payloads. Payload and
+  message buffers come from size-class pools, and benchmarks use reusable
+  `edf.Buffer` encoders. Event fan-out shares one ref-counted encoded payload
+  (`runtime.SharedPayload`) across local subscribers.
+- **Calls** allocate a caller-owned `PendingCall` slot keyed by `Ref` in
+  `Node.pending`. When the callee replies, the slot is completed directly and
+  the waiting fiber is made runnable; on timeout the ref is removed and late
+  replies are freed. Target death completes pending calls with `NoProcess`.
+- **Memory**: process structs come from a fixed-size pool and fiber stacks are
+  sliced from one reserved allocation, both released in `Node.deinit()`. The
+  node allocator owns dynamic mailboxes, names and event subscriptions.
 - **Exit signals**: abnormal reasons stop the target (running `terminate`);
   graceful reasons are ignored unless `trap_exit`, in which case the behaviour
   receives `handle_exit`. Supervisors use monitors, not links.
@@ -45,11 +52,17 @@
   (loaded/running/stopping), monitors each top supervisor, handles `stop`
   synchronously via pending stop requests, keeps an env map and derives node
   shutdown from `permanent`/`transient` app failures.
+- **Events / pub-sub**: `events.Manager` tracks owned event names, local
+  subscriber lists and remote consumer nodes. Local delivery fans out to
+  subscriber mailboxes; distributed delivery shares one `event_sub` subscription
+  per (event, consumer node), acknowledged by `event_sub_ack`, and sends one
+  `event_send` delivery frame per subscribed consumer node. Exiting processes
+  unsubscribe automatically.
 - **Distribution**: `Node.id` is a hash of the node name; `connect` exchanges
-  hello frames (name+cookie) and registers bidirectional peers; `deliver`
-  frames address a name (resolved via registry) or a pid, and replies route by
-  `from.node`. Reader threads own stream close; other threads `shutdown(.both)`
-  to wake them (avoids closing an fd another thread is reading).
+  hello frames (name+cookie) and registers bidirectional peers. Framed TCP
+  messages carry `hello`, `deliver`, `bye` and event frames; each peer has a
+  dedicated reader thread. Replies route by `from.node`, and remote pids are
+  resolved through the peer table.
 - **Hot loading**: module versions are stored per name; processes hold their
   vtable and EDF-encoded state; `upgrade` enqueues `system` envelopes that
   trigger `code_change`/`migrate` and registry bookkeeping; `purge` removes
@@ -59,7 +72,10 @@
 
 - No selective receive, no priorities, no per-process heap/GC (allocator is the
   node's allocator).
-- Stackful threads instead of a work-stealing scheduler.
+- Cooperative scheduling on a single thread per node (no work stealing or
+  parallel process execution); fixed-size preallocated fiber stacks rather than
+  growable stacks.
+- No native `std.HashMap` EDF encoding (maps are encoded as entry lists).
 - Remote monitors/links and remote stop are not implemented.
 - `gen_server` sends decode failures silently (no reply → caller times out)
   rather than crashing the server.

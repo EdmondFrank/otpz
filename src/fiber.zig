@@ -90,16 +90,34 @@ pub inline fn switchContext(old: *Context, new: *const Context) void {
               [old] "{x0}" (old),
               [new] "{x1}" (new),
             : .{
-                .x0 = true,  .x1 = true,  .x2 = true,  .x3 = true,
-                .x4 = true,  .x5 = true,  .x6 = true,  .x7 = true,
-                .x8 = true,  .x9 = true,  .x10 = true, .x11 = true,
-                .x12 = true, .x13 = true, .x14 = true, .x15 = true,
-                .x16 = true, .x17 = true,
-                .z0 = true,  .z1 = true,  .z2 = true,  .z3 = true,
-                .z4 = true,  .z5 = true,  .z6 = true,  .z7 = true,
-                .memory = true,
-            }
-        ),
+              .x0 = true,
+              .x1 = true,
+              .x2 = true,
+              .x3 = true,
+              .x4 = true,
+              .x5 = true,
+              .x6 = true,
+              .x7 = true,
+              .x8 = true,
+              .x9 = true,
+              .x10 = true,
+              .x11 = true,
+              .x12 = true,
+              .x13 = true,
+              .x14 = true,
+              .x15 = true,
+              .x16 = true,
+              .x17 = true,
+              .z0 = true,
+              .z1 = true,
+              .z2 = true,
+              .z3 = true,
+              .z4 = true,
+              .z5 = true,
+              .z6 = true,
+              .z7 = true,
+              .memory = true,
+            }),
         .x86_64 => asm volatile (
             \\ call %[core]
             :
@@ -107,13 +125,25 @@ pub inline fn switchContext(old: *Context, new: *const Context) void {
               [old] "{rdi}" (old),
               [new] "{rsi}" (new),
             : .{
-                .rax = true, .rcx = true, .rdx = true, .rdi = true, .rsi = true,
-                .r8 = true,  .r9 = true,  .r10 = true, .r11 = true,
-                .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true,
-                .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm7 = true,
-                .memory = true,
-            }
-        ),
+              .rax = true,
+              .rcx = true,
+              .rdx = true,
+              .rdi = true,
+              .rsi = true,
+              .r8 = true,
+              .r9 = true,
+              .r10 = true,
+              .r11 = true,
+              .xmm0 = true,
+              .xmm1 = true,
+              .xmm2 = true,
+              .xmm3 = true,
+              .xmm4 = true,
+              .xmm5 = true,
+              .xmm6 = true,
+              .xmm7 = true,
+              .memory = true,
+            }),
         else => @compileError("fiber: unsupported architecture"),
     }
 }
@@ -148,8 +178,7 @@ fn switchCore(old: *Context, new: *const Context) callconv(.naked) void {
             \\ ldr x2, [x1, #96]
             \\ mov sp, x2
             \\ ret
-            ::: .{ .memory = true }
-        ),
+            ::: .{ .memory = true }),
         .x86_64 => asm volatile (
             \\ movq %%rsp, 0(%%rdi)
             \\ movq %%rbx, 8(%%rdi)
@@ -166,8 +195,7 @@ fn switchCore(old: *Context, new: *const Context) callconv(.naked) void {
             \\ movq 40(%%rsi), %%r14
             \\ movq 48(%%rsi), %%r15
             \\ ret
-            ::: .{ .memory = true }
-        ),
+            ::: .{ .memory = true }),
         else => @compileError("fiber: unsupported architecture"),
     }
 }

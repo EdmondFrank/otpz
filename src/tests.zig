@@ -543,7 +543,6 @@ test "supervisor: temporary stays, transient crashes restart, simple_one_for_one
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Application tests
 // ---------------------------------------------------------------------------
@@ -657,7 +656,6 @@ test "application: permanent app death requests node shutdown" {
     while (!node.shutting_down.load(.acquire) and i < 2000) : (i += 1) sleepMs(1);
     try std.testing.expect(node.shutting_down.load(.acquire));
 }
-
 
 // ---------------------------------------------------------------------------
 // Distribution + hot code loading tests
@@ -862,7 +860,7 @@ test "edf: Buffer reuses capacity and matches encode" {
     const encoded = try buf.encode(@as([]const u8, &big));
     try std.testing.expectEqual(@as(usize, 1 + 1 + 4 + 4096), encoded.len);
     try std.testing.expectEqual(@as(u8, edf.version), encoded[0]);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(edf.Tag.string)), encoded[1]);
+    try std.testing.expectEqual(@as(u8, @backingInt(edf.Tag.string)), encoded[1]);
 
     buf.reset();
     const again = try buf.encode(@as([]const u8, "hello"));
@@ -1972,4 +1970,3 @@ test "events: distributed pub/sub delivers locally on each consumer node" {
     try otp.events.sendEvent(producer, "shared.event", token, .{ .payload = "test" });
     try std.testing.expectEqual(@as(u64, 3), got.load(.acquire));
 }
-

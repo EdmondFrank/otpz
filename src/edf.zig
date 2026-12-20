@@ -149,69 +149,69 @@ fn writeStr32(s: anytype, str: []const u8) Error!void {
 
 fn writeName(s: anytype, comptime T: type, v: T) Error!void {
     if (T == Pid) {
-        try s.byte(@intFromEnum(Tag.pid));
+        try s.byte(@backingInt(Tag.pid));
         try writeIntLe(s, u32, v.node);
         try writeIntLe(s, u64, v.id);
         return;
     }
     if (T == Ref) {
-        try s.byte(@intFromEnum(Tag.ref));
+        try s.byte(@backingInt(Tag.ref));
         try writeIntLe(s, u64, v);
         return;
     }
     if (@typeInfo(T) == .pointer) {
         const pinfo = @typeInfo(T).pointer;
         if (pinfo.size == .one and @typeInfo(pinfo.child) == .array and @typeInfo(pinfo.child).array.child == u8) {
-            try s.taggedString(@intFromEnum(Tag.string), v[0..v.len]);
+            try s.taggedString(@backingInt(Tag.string), v[0..v.len]);
             return;
         }
     }
     switch (@typeInfo(T)) {
-        .void => try s.byte(@intFromEnum(Tag.nil)),
-        .bool => try s.byte(@intFromEnum(if (v) Tag.bool_true else Tag.bool_false)),
+        .void => try s.byte(@backingInt(Tag.nil)),
+        .bool => try s.byte(@backingInt(if (v) Tag.bool_true else Tag.bool_false)),
         .int => |info| {
             if (info.signedness == .signed) {
                 if (info.bits > 64) @compileError("edf: integers wider than 64 bits are not supported");
-                try s.byte(@intFromEnum(Tag.int));
+                try s.byte(@backingInt(Tag.int));
                 try writeIntLe(s, i64, @intCast(v));
             } else {
                 if (info.bits > 64) @compileError("edf: integers wider than 64 bits are not supported");
-                try s.byte(@intFromEnum(Tag.uint));
+                try s.byte(@backingInt(Tag.uint));
                 try writeIntLe(s, u64, @intCast(v));
             }
         },
         .float => |info| {
-            try s.byte(@intFromEnum(Tag.float));
+            try s.byte(@backingInt(Tag.float));
             const f: f64 = @floatCast(v);
             try writeIntLe(s, u64, @bitCast(f));
             _ = info;
         },
         .optional => |info| {
             if (v) |inner| {
-                try s.byte(@intFromEnum(Tag.list));
+                try s.byte(@backingInt(Tag.list));
                 try writeIntLe(s, u32, 1);
                 try writeName(s, info.child, inner);
             } else {
-                try s.byte(@intFromEnum(Tag.nil));
+                try s.byte(@backingInt(Tag.nil));
             }
         },
         .pointer => |info| {
             if (info.size != .slice) @compileError("edf: only slices are serializable, got " ++ @typeName(T));
             if (info.child == u8) {
-                try s.taggedString(@intFromEnum(Tag.string), v);
+                try s.taggedString(@backingInt(Tag.string), v);
             } else {
-                try s.byte(@intFromEnum(Tag.list));
+                try s.byte(@backingInt(Tag.list));
                 try writeIntLe(s, u32, @intCast(v.len));
                 for (v) |item| try writeName(s, info.child, item);
             }
         },
         .array => |info| {
-            try s.byte(@intFromEnum(Tag.list));
+            try s.byte(@backingInt(Tag.list));
             try writeIntLe(s, u32, @intCast(v.len));
             for (v) |item| try writeName(s, info.child, item);
         },
         .@"struct" => |info| {
-            try s.byte(@intFromEnum(Tag.map));
+            try s.byte(@backingInt(Tag.map));
             try writeIntLe(s, u32, @intCast(info.field_names.len));
             inline for (info.field_names, info.field_types) |fname, FType| {
                 try writeStr32(s, fname);
@@ -220,7 +220,7 @@ fn writeName(s: anytype, comptime T: type, v: T) Error!void {
         },
         .@"enum" => {
             const name = @tagName(v);
-            try s.byte(@intFromEnum(Tag.enum_value));
+            try s.byte(@backingInt(Tag.enum_value));
             try writeStr16(s, name);
         },
         .@"union" => |info| {
@@ -228,7 +228,7 @@ fn writeName(s: anytype, comptime T: type, v: T) Error!void {
             switch (v) {
                 inline else => |payload, tag| {
                     const name = @tagName(tag);
-                    try s.byte(@intFromEnum(Tag.union_value));
+                    try s.byte(@backingInt(Tag.union_value));
                     try writeStr16(s, name);
                     try writeName(s, @TypeOf(payload), payload);
                 },
@@ -334,8 +334,8 @@ const Cursor = struct {
 
 fn readTree(cur: *Cursor, arena: Allocator) Error!Value {
     const tag_byte = try cur.byte();
-    if (tag_byte > @intFromEnum(Tag.union_value)) return error.InvalidEDF;
-    const tag: Tag = @enumFromInt(tag_byte);
+    if (tag_byte > @backingInt(Tag.union_value)) return error.InvalidEDF;
+    const tag: Tag = @fromBackingInt(@intCast(tag_byte));
     switch (tag) {
         .nil => return .nil,
         .bool_false => return .{ .boolean = false },
@@ -443,8 +443,8 @@ const Reader = struct {
 
 fn skipValue(r: *Reader) Error!void {
     const tag_byte = try r.byte();
-    if (tag_byte > @intFromEnum(Tag.union_value)) return error.InvalidEDF;
-    const tag: Tag = @enumFromInt(tag_byte);
+    if (tag_byte > @backingInt(Tag.union_value)) return error.InvalidEDF;
+    const tag: Tag = @fromBackingInt(@intCast(tag_byte));
     switch (tag) {
         .nil, .bool_false, .bool_true => {},
         .int, .uint, .float, .ref => _ = try r.take(8),
@@ -522,16 +522,16 @@ fn cleanup(comptime T: type, alloc: Allocator, v: T, borrow: bool) void {
 fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Error!T {
     if (T == Pid) {
         const tag = try r.byte();
-        if (tag != @intFromEnum(Tag.pid)) return error.InvalidEDF;
+        if (tag != @backingInt(Tag.pid)) return error.InvalidEDF;
         const node = try r.u32le();
         const id = try r.u64le();
         return .{ .node = node, .id = id };
     }
     if (T == Ref) {
         const tag = try r.byte();
-        if (tag == @intFromEnum(Tag.ref)) return try r.u64le();
-        if (tag == @intFromEnum(Tag.uint)) return try r.u64le();
-        if (tag == @intFromEnum(Tag.int)) {
+        if (tag == @backingInt(Tag.ref)) return try r.u64le();
+        if (tag == @backingInt(Tag.uint)) return try r.u64le();
+        if (tag == @backingInt(Tag.int)) {
             const i = try r.intLe(i64);
             if (i < 0) return error.InvalidEDF;
             return @intCast(i);
@@ -541,22 +541,22 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
     switch (@typeInfo(T)) {
         .void => {
             const tag = try r.byte();
-            if (tag != @intFromEnum(Tag.nil)) return error.InvalidEDF;
+            if (tag != @backingInt(Tag.nil)) return error.InvalidEDF;
             return {};
         },
         .bool => {
             const tag = try r.byte();
             return switch (tag) {
-                @intFromEnum(Tag.bool_false) => false,
-                @intFromEnum(Tag.bool_true) => true,
+                @backingInt(Tag.bool_false) => false,
+                @backingInt(Tag.bool_true) => true,
                 else => error.InvalidEDF,
             };
         },
         .int => |info| {
             const tag = try r.byte();
             const raw: i64 = switch (tag) {
-                @intFromEnum(Tag.int) => try r.intLe(i64),
-                @intFromEnum(Tag.uint) => std.math.cast(i64, try r.u64le()) orelse return error.InvalidEDF,
+                @backingInt(Tag.int) => try r.intLe(i64),
+                @backingInt(Tag.uint) => std.math.cast(i64, try r.u64le()) orelse return error.InvalidEDF,
                 else => return error.InvalidEDF,
             };
             if (info.signedness == .signed) {
@@ -569,9 +569,9 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         .float => |info| {
             const tag = try r.byte();
             const f: f64 = switch (tag) {
-                @intFromEnum(Tag.float) => @bitCast(try r.u64le()),
-                @intFromEnum(Tag.int) => @floatFromInt(try r.intLe(i64)),
-                @intFromEnum(Tag.uint) => @floatFromInt(try r.u64le()),
+                @backingInt(Tag.float) => @bitCast(try r.u64le()),
+                @backingInt(Tag.int) => @floatFromInt(try r.intLe(i64)),
+                @backingInt(Tag.uint) => @floatFromInt(try r.u64le()),
                 else => return error.InvalidEDF,
             };
             _ = info;
@@ -580,11 +580,11 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         .@"enum" => {
             const tag = try r.byte();
             const name: []const u8 = switch (tag) {
-                @intFromEnum(Tag.enum_value), @intFromEnum(Tag.atom) => blk: {
+                @backingInt(Tag.enum_value), @backingInt(Tag.atom) => blk: {
                     const n = try r.u16le();
                     break :blk try r.take(n);
                 },
-                @intFromEnum(Tag.string) => blk: {
+                @backingInt(Tag.string) => blk: {
                     const n = try r.u32le();
                     break :blk try r.take(n);
                 },
@@ -594,8 +594,8 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         },
         .optional => |info| {
             const tag = try r.byte();
-            if (tag == @intFromEnum(Tag.nil)) return null;
-            if (tag != @intFromEnum(Tag.list)) return error.InvalidEDF;
+            if (tag == @backingInt(Tag.nil)) return null;
+            if (tag != @backingInt(Tag.list)) return error.InvalidEDF;
             const n = try r.u32le();
             if (n != 1) return error.InvalidEDF;
             return try decodeValue(info.child, r, alloc, borrow);
@@ -604,13 +604,13 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
             if (info.size != .slice) @compileError("edf: only slices are supported for decoding, got " ++ @typeName(T));
             if (info.child == u8) {
                 const tag = try r.byte();
-                if (tag == @intFromEnum(Tag.nil)) {
+                if (tag == @backingInt(Tag.nil)) {
                     const empty: []const u8 = &.{};
                     if (info.attrs.@"const") return empty;
                     return @constCast(empty);
                 }
                 const s: []const u8 = switch (tag) {
-                    @intFromEnum(Tag.string), @intFromEnum(Tag.binary), @intFromEnum(Tag.atom) => blk: {
+                    @backingInt(Tag.string), @backingInt(Tag.binary), @backingInt(Tag.atom) => blk: {
                         const n = try r.u32le();
                         break :blk try r.take(n);
                     },
@@ -623,9 +623,9 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
             }
             const tag = try r.byte();
             var n: u32 = 0;
-            if (tag == @intFromEnum(Tag.nil)) {
+            if (tag == @backingInt(Tag.nil)) {
                 n = 0;
-            } else if (tag == @intFromEnum(Tag.list)) {
+            } else if (tag == @backingInt(Tag.list)) {
                 n = try r.u32le();
                 if (n > 1_000_000) return error.InvalidEDF;
             } else return error.InvalidEDF;
@@ -643,7 +643,7 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         },
         .array => |info| {
             const tag = try r.byte();
-            if (tag != @intFromEnum(Tag.list)) return error.InvalidEDF;
+            if (tag != @backingInt(Tag.list)) return error.InvalidEDF;
             const n = try r.u32le();
             if (n != info.len) return error.InvalidEDF;
             var out: [info.len]info.child = undefined;
@@ -660,7 +660,7 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         },
         .@"struct" => |info| {
             const tag = try r.byte();
-            if (tag != @intFromEnum(Tag.map)) return error.InvalidEDF;
+            if (tag != @backingInt(Tag.map)) return error.InvalidEDF;
             const n = try r.u32le();
             if (n > 1_000_000) return error.InvalidEDF;
             var out: T = undefined;
@@ -700,7 +700,7 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
         .@"union" => |info| {
             if (info.tag_type == null) @compileError("edf: only tagged unions are supported for decoding");
             const tag = try r.byte();
-            if (tag != @intFromEnum(Tag.union_value)) return error.InvalidEDF;
+            if (tag != @backingInt(Tag.union_value)) return error.InvalidEDF;
             const n = try r.u16le();
             const name = try r.take(n);
             inline for (info.field_names, info.field_types) |fname, FType| {

@@ -7,6 +7,8 @@ import statistics
 import sys
 
 LINE_RE = re.compile(r"^(\S+)\s+(\d+)\s+ops\s+([\d.]+)\s+ns/op\s+([\d.]+)\s+ops/s")
+MEM_LINE_RE = re.compile(r"^(memusage\.\S+)\s+(\d+)\s+ops\s+([\d.]+)\s+B/op\s+([\d.]+)\s+MiB")
+MEM_CANONICAL = ["memusage.per_proc"]
 
 CANONICAL = [
     "codec.encode.string", "codec.decode.string",
@@ -46,21 +48,36 @@ def fmt_ns(ns):
     return f"{ns / 1_000_000:.2f} ms"
 
 
+def fmt_bytes(n):
+    if n < 1024:
+        return f"{n:.0f} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.2f} KiB"
+    return f"{n / (1024 * 1024):.2f} MiB"
+
+
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "out")
     results = {}
+    mem_results = {}
     for stack, _ in STACKS:
         samples = {}
+        mem_samples = {}
         files = sorted(glob.glob(os.path.join(out_dir, stack, "run*.txt")))
         for path in files:
             with open(path, encoding="utf-8") as fh:
                 for line in fh:
+                    mm = MEM_LINE_RE.match(line)
+                    if mm:
+                        mem_samples.setdefault(mm.group(1), []).append(float(mm.group(3)))
+                        continue
                     m = LINE_RE.match(line)
                     if not m:
                         continue
                     name = canonical_name(stack, m.group(1))
                     samples.setdefault(name, []).append(float(m.group(3)))
         results[stack] = {k: (statistics.median(v), len(v)) for k, v in samples.items()}
+        mem_results[stack] = {k: statistics.median(v) for k, v in mem_samples.items()}
 
     cases = [c for c in CANONICAL if any(c in results[s] for s, _ in STACKS)]
 
@@ -82,6 +99,27 @@ def main():
                 best_stack = stack
         label = dict(STACKS).get(best_stack, "—")
         print(f"| {case} | {cells[0]} | {cells[1]} | {cells[2]} | {label} |")
+
+    mem_cases = [c for c in MEM_CANONICAL if any(c in mem_results[s] for s, _ in STACKS)]
+    if mem_cases:
+        print()
+        print("| Memory case | otpz (Zig) | Ergo (Go) | Elixir (OTP 28) | Lowest |")
+        print("|---|---:|---:|---:|---|")
+        for case in mem_cases:
+            cells = []
+            best = None
+            best_stack = None
+            for stack, _ in STACKS:
+                val = mem_results[stack].get(case)
+                if val is None:
+                    cells.append("—")
+                    continue
+                cells.append(fmt_bytes(val))
+                if best is None or val < best:
+                    best = val
+                    best_stack = stack
+            label = dict(STACKS).get(best_stack, "—")
+            print(f"| {case} (bytes/process) | {cells[0]} | {cells[1]} | {cells[2]} | {label} |")
 
 
 if __name__ == "__main__":

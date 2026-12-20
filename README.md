@@ -14,8 +14,10 @@ src/
                    restart types, restart intensity, which_children API
   application.zig  application controller: ensure_all_started, deps, env,
                    start types (permanent/transient/temporary), which_applications
-  dist.zig         TCP wire protocol: hello/cookie handshake, deliver frames,
-                   send/cast/call by registered name, remote pid routing
+  events.zig       event pub/sub: register/monitor/send, local + distributed
+                   fan-out with subscription sharing
+  dist.zig         TCP wire protocol: hello/cookie handshake, deliver and event
+                   frames, send/cast/call by registered name, remote pid routing
   hotload.zig      two-version module registry: load / start / upgrade / purge
   log.zig          level-filtered logger (stderr / capture sink)
   metrics.zig      atomic counters + named counter/gauge registry
@@ -25,6 +27,8 @@ examples/          ping_pong, supervisor_tree, distributed demos
 bench/main.zig     EDF / runtime / metrics benchmarks (+ serial-suite shapes)
 bench/ping.zig     ping suite aligned with ergo-services/benchmarks/ping
 bench/memusage.zig memory usage per process (upstream memusage suite)
+bench/pubsub.zig   distributed pub/sub benchmark (upstream 1M subscribers)
+bench/compare/     otpz vs Go Ergo vs Elixir harness, run.sh and RESULTS.md
 ```
 
 ## Quick start
@@ -64,7 +68,8 @@ returns the remote node id. Afterwards:
 - `runtime.send(remote_pid, typed_msg)` — remote pids obtained in replies work
   because replies are routed back by `Pid.node`.
 
-Wire format: `[u32 LE len][u8 ftype][body]`; ftypes `hello`, `deliver`, `bye`.
+Wire format: `[u32 LE len][u8 ftype][body]`; ftypes `hello`, `deliver`, `bye`,
+and event frames `event_sub`, `event_unsub`, `event_send`, `event_sub_ack`.
 Every payload is EDF-encoded, so local and remote messaging share one path.
 Monitors/links are local-only in this version.
 
@@ -143,7 +148,9 @@ spawn plus static sizes (`@sizeOf(Proc)`, `@sizeOf(IdleSrv)`). Defaults:
 otpz fibers use fixed preallocated stacks (`max_procs * stack_bytes` reserved
 at `Node.init`), unlike Go's growable ~2-4 KiB goroutines, so the upstream
 1M-process run is not practical (1M x 256 KiB = 256 GiB). Use `--procs` /
-`--stack-bytes` to scale.
+`--stack-bytes` to scale. It also prints a canonical
+`memusage.per_proc ... B/op ... MiB` line used by the cross-runtime comparison
+(10,000 idle actors, resident delta per process).
 
 ### Events / pub/sub and distributed benchmark
 
@@ -163,10 +170,11 @@ mirrors `ergo-services/benchmarks/distributed-pub-sub-1M`: default 10 nodes x
 message count (= consumer nodes), delivery rate, and the canonical
 `pubsub.deliver ... ops ... ns/op ... ops/s` line.
 
-Cross-runtime comparison against Go Ergo and Elixir/OTP 28:
-see [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md); reproduce with
-`bench/compare/run.sh` (builds otpz + Go harnesses, runs 3 rounds each,
-prints a combined table).
+Cross-runtime comparison against Go Ergo and Elixir/OTP 28 (codec, runtime,
+ping, memory per process): see [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md);
+reproduce with `bench/compare/run.sh` (builds otpz + Go harnesses, runs 3
+rounds each, prints combined timing and memory tables). Set `ERGO_DIR` to the
+Ergo checkout and `ERL_BIN` / `ELIXIR_BIN` if they are not on `PATH`.
 
 ## Examples
 
@@ -216,3 +224,7 @@ here to register the process name and to open the results collector's file).
   still runs); brutal kill without terminate is not modelled.
 - Hot code loading is in-process (two-version module registry, Erlang-style);
   loading new native code from a shared library is left as an extension point.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

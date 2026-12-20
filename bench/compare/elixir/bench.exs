@@ -16,13 +16,22 @@ defmodule OtpzBench.Sink do
   def handle_call(:count, _from, n), do: {:reply, n, n}
 end
 
+defmodule OtpzBench.Idle do
+  use GenServer
+
+  @impl true
+  def init(_), do: {:ok, nil}
+end
+
 defmodule OtpzBench do
   @warmup_ns 25_000_000
   @measure_ns 200_000_000
   @max_iters 100_000_000
 
   def run do
-    IO.puts("-- codec --")
+    IO.puts("-- memusage --")
+    memusage()
+    IO.puts("\n-- codec --")
     codec()
     IO.puts("\n-- runtime --")
     runtime()
@@ -326,6 +335,46 @@ defmodule OtpzBench do
   defp ping_send(target, n) do
     send(target, :ping)
     ping_send(target, n - 1)
+  end
+
+  # ---- memory usage (aligned with ergo-services/benchmarks/memusage) --------
+
+  defp memusage do
+    procs = 10_000
+    :erlang.garbage_collect()
+    Process.sleep(100)
+    before = rss_bytes()
+
+    pids =
+      for _ <- 1..procs do
+        {:ok, pid} = GenServer.start(OtpzBench.Idle, nil)
+        pid
+      end
+
+    :erlang.garbage_collect()
+    Process.sleep(100)
+    after_rss = rss_bytes()
+    delta = max(after_rss - before, 0)
+    per_proc = delta / procs
+    total_mib = after_rss / 1_048_576
+
+    IO.puts(
+      String.pad_trailing("memusage.per_proc", 30) <>
+        " " <>
+        String.pad_leading(Integer.to_string(procs), 10) <>
+        " ops  " <>
+        String.pad_leading(:erlang.float_to_binary(per_proc, decimals: 1), 12) <>
+        " B/op  " <>
+        String.pad_leading(:erlang.float_to_binary(total_mib, decimals: 2), 12) <>
+        " MiB"
+    )
+
+    Enum.each(pids, &GenServer.stop/1)
+  end
+
+  defp rss_bytes do
+    {out, 0} = System.cmd("ps", ["-o", "rss=", "-p", System.pid()])
+    String.to_integer(String.trim(out)) * 1024
   end
 
   # ---- harness -------------------------------------------------------------
