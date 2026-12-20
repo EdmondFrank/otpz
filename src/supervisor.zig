@@ -178,16 +178,10 @@ pub const Sup = struct {
     }
 
     fn waitDead(self: *Sup, pid: Pid, timeout_ms: u64) void {
-        var waited: u64 = 0;
-        while (self.node.isAlive(pid) and waited < timeout_ms) : (waited += 1) {
-            std.Io.sleep(self.node.io, .fromMilliseconds(1), .awake) catch {};
-        }
+        _ = runtime.waitDead(self.node, pid, timeout_ms);
         if (self.node.isAlive(pid)) {
             self.node.stop(pid, ExitReason.killed);
-            waited = 0;
-            while (self.node.isAlive(pid) and waited < 200) : (waited += 1) {
-                std.Io.sleep(self.node.io, .fromMilliseconds(1), .awake) catch {};
-            }
+            _ = runtime.waitDead(self.node, pid, 200);
         }
     }
 

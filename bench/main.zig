@@ -219,9 +219,57 @@ const SpawnCtx = struct {
     fn run(c: *const @This()) anyerror!void {
         const pid = try SinkSrv.spawn(c.node, {}, .{});
         c.node.stop(pid, otp.ExitReason.shutdown);
-        while (c.node.isAlive(pid)) std.atomic.spinLoopHint();
+        _ = otp.runtime.waitDead(c.node, pid, 5000);
     }
 };
+
+/// Runs the runtime benchmarks inside a process fiber so timings reflect
+/// fiber-to-fiber messaging (pooled payloads, direct slot completion).
+const RuntimeDriver = struct {
+    pub const Args = struct { bench: *const Bench, node: *Node };
+    pub const State = Args;
+    pub const Request = void;
+    pub const Reply = u32;
+
+    pub fn init(alloc: Allocator, args: Args) !State {
+        _ = alloc;
+        return args;
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(Reply) {
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        _ = req;
+        var fails: u32 = 0;
+        const bench = state.bench;
+        const node = state.node;
+        const sink = node.whereis("sink") orelse return .{ .reply = 1 };
+        const cast_ctx = CastCtx{ .node = node, .pid = sink };
+        bench.run("runtime.cast", &cast_ctx, CastCtx.run, CastCtx.batch) catch |err| {
+            std.debug.print("runtime.cast failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const call_ctx = CallCtx{ .node = node, .pid = sink };
+        bench.run("runtime.call", &call_ctx, CallCtx.run, 1) catch |err| {
+            std.debug.print("runtime.call failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const named_call_ctx = NamedCallCtx{ .node = node };
+        bench.run("runtime.call_named", &named_call_ctx, NamedCallCtx.run, 1) catch |err| {
+            std.debug.print("runtime.call_named failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const spawn_ctx = SpawnCtx{ .node = node };
+        bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1) catch |err| {
+            std.debug.print("runtime.spawn+stop failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        return .{ .reply = fails };
+    }
+};
+
+const RuntimeDriverSrv = gen_server.Server(RuntimeDriver);
 
 const IncrCtx = struct { m: *otp.metrics.Metrics };
 fn incrRun(c: *const IncrCtx) anyerror!void {
@@ -368,16 +416,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("\n-- runtime --\n", .{});
     const node = try Node.init(alloc, io, "bench@127.0.0.1", .{ .log_sink = .none, .log_level = .err });
     defer node.deinit();
-    const sink = try SinkSrv.start(node, {}, .{ .name = "sink" });
-
-    const cast_ctx = CastCtx{ .node = node, .pid = sink };
-    try bench.run("runtime.cast", &cast_ctx, CastCtx.run, CastCtx.batch);
-    const call_ctx = CallCtx{ .node = node, .pid = sink };
-    try bench.run("runtime.call", &call_ctx, CallCtx.run, 1);
-    const named_call_ctx = NamedCallCtx{ .node = node };
-    try bench.run("runtime.call_named", &named_call_ctx, NamedCallCtx.run, 1);
-    const spawn_ctx = SpawnCtx{ .node = node };
-    try bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1);
+    _ = try SinkSrv.start(node, {}, .{ .name = "sink" });
+    const driver = try RuntimeDriverSrv.start(node, .{ .bench = &bench, .node = node }, .{});
+    const fails = try RuntimeDriverSrv.call(node, driver, {}, 300_000);
+    if (fails != 0) return error.BenchmarkFailed;
 
     // ---- Metrics ----------------------------------------------------------
     std.debug.print("\n-- metrics --\n", .{});

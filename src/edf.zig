@@ -49,6 +49,7 @@ pub const Error = error{
     InvalidEnum,
     InvalidUnion,
     MissingField,
+    BufferTooSmall,
     OutOfMemory,
 };
 
@@ -85,52 +86,72 @@ pub const Value = union(enum) {
 };
 
 // ---------------------------------------------------------------------------
-// Encoding
+// Encoding into a caller-supplied buffer (or a sizing pass)
 // ---------------------------------------------------------------------------
 
-const Sink = struct {
-    alloc: Allocator,
-    buf: std.ArrayList(u8) = .empty,
+const BufSink = struct {
+    buf: []u8,
+    pos: usize = 0,
 
-    fn byte(self: *Sink, b: u8) !void {
-        try self.buf.append(self.alloc, b);
+    fn byte(self: *@This(), b: u8) Error!void {
+        if (self.pos >= self.buf.len) return error.BufferTooSmall;
+        self.buf[self.pos] = b;
+        self.pos += 1;
     }
-    fn raw(self: *Sink, b: []const u8) !void {
-        try self.buf.appendSlice(self.alloc, b);
-    }
-    fn intLe(self: *Sink, comptime T: type, v: T) !void {
-        var tmp: [@sizeOf(T)]u8 = undefined;
-        std.mem.writeInt(T, &tmp, v, .little);
-        try self.raw(&tmp);
-    }
-    fn u16le(self: *Sink, v: u16) !void {
-        try self.intLe(u16, v);
-    }
-    fn u32le(self: *Sink, v: u32) !void {
-        try self.intLe(u32, v);
-    }
-    fn str16(self: *Sink, s: []const u8) !void {
-        if (s.len > std.math.maxInt(u16)) return error.InvalidEDF;
-        try self.u16le(@intCast(s.len));
-        try self.raw(s);
-    }
-    fn str32(self: *Sink, s: []const u8) !void {
-        try self.u32le(@intCast(s.len));
-        try self.raw(s);
+    fn raw(self: *@This(), bytes: []const u8) Error!void {
+        if (self.buf.len - self.pos < bytes.len) return error.BufferTooSmall;
+        @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
+        self.pos += bytes.len;
     }
 };
 
-fn writeName(s: *Sink, comptime T: type, v: T) !void {
+const Counter = struct {
+    pos: usize = 0,
+    fn byte(self: *@This(), _: u8) Error!void {
+        self.pos += 1;
+    }
+    fn raw(self: *@This(), bytes: []const u8) Error!void {
+        self.pos += bytes.len;
+    }
+};
+
+fn writeIntLe(s: anytype, comptime T: type, v: T) Error!void {
+    var tmp: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &tmp, v, .little);
+    try s.raw(&tmp);
+}
+
+fn writeStr16(s: anytype, str: []const u8) Error!void {
+    if (str.len > std.math.maxInt(u16)) return error.InvalidEDF;
+    try writeIntLe(s, u16, @intCast(str.len));
+    try s.raw(str);
+}
+
+fn writeStr32(s: anytype, str: []const u8) Error!void {
+    if (str.len > std.math.maxInt(u32)) return error.InvalidEDF;
+    try writeIntLe(s, u32, @intCast(str.len));
+    try s.raw(str);
+}
+
+fn writeName(s: anytype, comptime T: type, v: T) Error!void {
     if (T == Pid) {
         try s.byte(@intFromEnum(Tag.pid));
-        try s.u32le(v.node);
-        try s.intLe(u64, v.id);
+        try writeIntLe(s, u32, v.node);
+        try writeIntLe(s, u64, v.id);
         return;
     }
     if (T == Ref) {
         try s.byte(@intFromEnum(Tag.ref));
-        try s.intLe(u64, v);
+        try writeIntLe(s, u64, v);
         return;
+    }
+    if (@typeInfo(T) == .pointer) {
+        const pinfo = @typeInfo(T).pointer;
+        if (pinfo.size == .one and @typeInfo(pinfo.child) == .array and @typeInfo(pinfo.child).array.child == u8) {
+            try s.byte(@intFromEnum(Tag.string));
+            try writeStr32(s, v[0..v.len]);
+            return;
+        }
     }
     switch (@typeInfo(T)) {
         .void => try s.byte(@intFromEnum(Tag.nil)),
@@ -139,22 +160,23 @@ fn writeName(s: *Sink, comptime T: type, v: T) !void {
             if (info.signedness == .signed) {
                 if (info.bits > 64) @compileError("edf: integers wider than 64 bits are not supported");
                 try s.byte(@intFromEnum(Tag.int));
-                try s.intLe(i64, @intCast(v));
+                try writeIntLe(s, i64, @intCast(v));
             } else {
                 if (info.bits > 64) @compileError("edf: integers wider than 64 bits are not supported");
                 try s.byte(@intFromEnum(Tag.uint));
-                try s.intLe(u64, @intCast(v));
+                try writeIntLe(s, u64, @intCast(v));
             }
         },
         .float => |info| {
             try s.byte(@intFromEnum(Tag.float));
-            try s.intLe(u64, @bitCast(@as(f64, @floatCast(v))));
+            const f: f64 = @floatCast(v);
+            try writeIntLe(s, u64, @bitCast(f));
             _ = info;
         },
         .optional => |info| {
             if (v) |inner| {
                 try s.byte(@intFromEnum(Tag.list));
-                try s.u32le(1);
+                try writeIntLe(s, u32, 1);
                 try writeName(s, info.child, inner);
             } else {
                 try s.byte(@intFromEnum(Tag.nil));
@@ -164,30 +186,30 @@ fn writeName(s: *Sink, comptime T: type, v: T) !void {
             if (info.size != .slice) @compileError("edf: only slices are serializable, got " ++ @typeName(T));
             if (info.child == u8) {
                 try s.byte(@intFromEnum(Tag.string));
-                try s.str32(v);
+                try writeStr32(s, v);
             } else {
                 try s.byte(@intFromEnum(Tag.list));
-                try s.u32le(@intCast(v.len));
+                try writeIntLe(s, u32, @intCast(v.len));
                 for (v) |item| try writeName(s, info.child, item);
             }
         },
         .array => |info| {
             try s.byte(@intFromEnum(Tag.list));
-            try s.u32le(@intCast(v.len));
+            try writeIntLe(s, u32, @intCast(v.len));
             for (v) |item| try writeName(s, info.child, item);
         },
         .@"struct" => |info| {
             try s.byte(@intFromEnum(Tag.map));
-            try s.u32le(@intCast(info.field_names.len));
+            try writeIntLe(s, u32, @intCast(info.field_names.len));
             inline for (info.field_names, info.field_types) |fname, FType| {
-                try s.str32(fname);
+                try writeStr32(s, fname);
                 try writeName(s, FType, @field(v, fname));
             }
         },
         .@"enum" => {
             const name = @tagName(v);
             try s.byte(@intFromEnum(Tag.enum_value));
-            try s.str16(name);
+            try writeStr16(s, name);
         },
         .@"union" => |info| {
             if (info.tag_type == null) @compileError("edf: only tagged unions are serializable, got " ++ @typeName(T));
@@ -195,7 +217,7 @@ fn writeName(s: *Sink, comptime T: type, v: T) !void {
                 inline else => |payload, tag| {
                     const name = @tagName(tag);
                     try s.byte(@intFromEnum(Tag.union_value));
-                    try s.str16(name);
+                    try writeStr16(s, name);
                     try writeName(s, @TypeOf(payload), payload);
                 },
             }
@@ -204,17 +226,34 @@ fn writeName(s: *Sink, comptime T: type, v: T) !void {
     }
 }
 
-/// Encode a value to EDF bytes. Caller owns the returned slice.
-pub fn encode(alloc: Allocator, value: anytype) Error![]u8 {
-    var sink = Sink{ .alloc = alloc };
-    errdefer sink.buf.deinit(alloc);
+/// Exact encoded size in bytes, including the version byte.
+pub fn encodedSize(value: anytype) Error!usize {
+    var counter = Counter{};
+    try counter.byte(version);
+    try writeName(&counter, @TypeOf(value), value);
+    return counter.pos;
+}
+
+/// Encode into `buf`, returning the written prefix. Fails with
+/// `error.BufferTooSmall` without writing past the end.
+pub fn encodeInto(buf: []u8, value: anytype) Error![]u8 {
+    var sink = BufSink{ .buf = buf };
     try sink.byte(version);
     try writeName(&sink, @TypeOf(value), value);
-    return sink.buf.toOwnedSlice(alloc);
+    return buf[0..sink.pos];
+}
+
+/// Encode a value to EDF bytes. Caller owns the returned slice.
+pub fn encode(alloc: Allocator, value: anytype) Error![]u8 {
+    const size = try encodedSize(value);
+    const buf = try alloc.alloc(u8, size);
+    errdefer alloc.free(buf);
+    _ = try encodeInto(buf, value);
+    return buf;
 }
 
 // ---------------------------------------------------------------------------
-// Decoding into the dynamic Value tree
+// Dynamic parse (used for introspection and benchmarks)
 // ---------------------------------------------------------------------------
 
 const Cursor = struct {
@@ -323,34 +362,156 @@ pub fn parse(arena: Allocator, bytes: []const u8) Error!Value {
 }
 
 // ---------------------------------------------------------------------------
-// Converting a Value tree into a typed Zig value (allocating with `alloc`)
+// Direct typed decoding (no intermediate Value tree)
 // ---------------------------------------------------------------------------
 
-fn fromTree(comptime T: type, alloc: Allocator, v: Value) Error!T {
+const Reader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn byte(self: *Reader) Error!u8 {
+        if (self.pos >= self.bytes.len) return error.UnexpectedEOF;
+        const b = self.bytes[self.pos];
+        self.pos += 1;
+        return b;
+    }
+    fn take(self: *Reader, n: usize) Error![]const u8 {
+        if (self.bytes.len - self.pos < n) return error.UnexpectedEOF;
+        const out = self.bytes[self.pos .. self.pos + n];
+        self.pos += n;
+        return out;
+    }
+    fn intLe(self: *Reader, comptime T: type) Error!T {
+        const raw = try self.take(@sizeOf(T));
+        return std.mem.readInt(T, raw[0..@sizeOf(T)], .little);
+    }
+    fn u16le(self: *Reader) Error!u16 {
+        return self.intLe(u16);
+    }
+    fn u32le(self: *Reader) Error!u32 {
+        return self.intLe(u32);
+    }
+    fn u64le(self: *Reader) Error!u64 {
+        return self.intLe(u64);
+    }
+};
+
+fn skipValue(r: *Reader) Error!void {
+    const tag_byte = try r.byte();
+    if (tag_byte > @intFromEnum(Tag.union_value)) return error.InvalidEDF;
+    const tag: Tag = @enumFromInt(tag_byte);
+    switch (tag) {
+        .nil, .bool_false, .bool_true => {},
+        .int, .uint, .float, .ref => _ = try r.take(8),
+        .string, .binary => {
+            const n = try r.u32le();
+            _ = try r.take(n);
+        },
+        .atom, .enum_value => {
+            const n = try r.u16le();
+            _ = try r.take(n);
+        },
+        .pid => {
+            _ = try r.take(4 + 8);
+        },
+        .list => {
+            const n = try r.u32le();
+            if (n > 1_000_000) return error.InvalidEDF;
+            var i: u32 = 0;
+            while (i < n) : (i += 1) try skipValue(r);
+        },
+        .map => {
+            const n = try r.u32le();
+            if (n > 1_000_000) return error.InvalidEDF;
+            var i: u32 = 0;
+            while (i < n) : (i += 1) {
+                const klen = try r.u32le();
+                if (klen > 1 << 20) return error.InvalidEDF;
+                _ = try r.take(klen);
+                try skipValue(r);
+            }
+        },
+        .union_value => {
+            const n = try r.u16le();
+            _ = try r.take(n);
+            try skipValue(r);
+        },
+    }
+}
+
+fn cleanup(comptime T: type, alloc: Allocator, v: T, borrow: bool) void {
+    if (T == Pid or T == Ref) return;
+    switch (@typeInfo(T)) {
+        .pointer => |info| {
+            if (info.size == .slice) {
+                if (info.child == u8) {
+                    if (!(borrow and info.attrs.@"const")) {
+                        if (v.len > 0) alloc.free(v);
+                    }
+                } else {
+                    for (v) |item| cleanup(info.child, alloc, item, borrow);
+                    if (v.len > 0) alloc.free(v);
+                }
+            }
+        },
+        .array => |info| {
+            for (v) |item| cleanup(info.child, alloc, item, borrow);
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names, info.field_types) |fname, FType| {
+                cleanup(FType, alloc, @field(v, fname), borrow);
+            }
+        },
+        .optional => |info| {
+            if (v) |inner| cleanup(info.child, alloc, inner, borrow);
+        },
+        .@"union" => {
+            switch (v) {
+                inline else => |payload| cleanup(@TypeOf(payload), alloc, payload, borrow),
+            }
+        },
+        else => {},
+    }
+}
+
+fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Error!T {
     if (T == Pid) {
-        return switch (v) {
-            .pid => |p| p,
-            else => error.InvalidEDF,
-        };
+        const tag = try r.byte();
+        if (tag != @intFromEnum(Tag.pid)) return error.InvalidEDF;
+        const node = try r.u32le();
+        const id = try r.u64le();
+        return .{ .node = node, .id = id };
     }
     if (T == Ref) {
-        return switch (v) {
-            .ref => |r| r,
-            .uint => |u| u,
-            .int => |i| @intCast(i),
-            else => error.InvalidEDF,
-        };
+        const tag = try r.byte();
+        if (tag == @intFromEnum(Tag.ref)) return try r.u64le();
+        if (tag == @intFromEnum(Tag.uint)) return try r.u64le();
+        if (tag == @intFromEnum(Tag.int)) {
+            const i = try r.intLe(i64);
+            if (i < 0) return error.InvalidEDF;
+            return @intCast(i);
+        }
+        return error.InvalidEDF;
     }
     switch (@typeInfo(T)) {
-        .void => return {},
-        .bool => return switch (v) {
-            .boolean => |b| b,
-            else => error.InvalidEDF,
+        .void => {
+            const tag = try r.byte();
+            if (tag != @intFromEnum(Tag.nil)) return error.InvalidEDF;
+            return {};
+        },
+        .bool => {
+            const tag = try r.byte();
+            return switch (tag) {
+                @intFromEnum(Tag.bool_false) => false,
+                @intFromEnum(Tag.bool_true) => true,
+                else => error.InvalidEDF,
+            };
         },
         .int => |info| {
-            const raw: i64 = switch (v) {
-                .int => |i| i,
-                .uint => |u| std.math.cast(i64, u) orelse return error.InvalidEDF,
+            const tag = try r.byte();
+            const raw: i64 = switch (tag) {
+                @intFromEnum(Tag.int) => try r.intLe(i64),
+                @intFromEnum(Tag.uint) => std.math.cast(i64, try r.u64le()) orelse return error.InvalidEDF,
                 else => return error.InvalidEDF,
             };
             if (info.signedness == .signed) {
@@ -361,118 +522,146 @@ fn fromTree(comptime T: type, alloc: Allocator, v: Value) Error!T {
             }
         },
         .float => |info| {
-            const f: f64 = switch (v) {
-                .float => |x| x,
-                .int => |i| @floatFromInt(i),
-                .uint => |u| @floatFromInt(u),
+            const tag = try r.byte();
+            const f: f64 = switch (tag) {
+                @intFromEnum(Tag.float) => @bitCast(try r.u64le()),
+                @intFromEnum(Tag.int) => @floatFromInt(try r.intLe(i64)),
+                @intFromEnum(Tag.uint) => @floatFromInt(try r.u64le()),
                 else => return error.InvalidEDF,
             };
             _ = info;
             return @floatCast(f);
         },
         .@"enum" => {
-            const name: []const u8 = switch (v) {
-                .enum_value => |s| s,
-                .string => |s| s,
-                .atom => |s| s,
+            const tag = try r.byte();
+            const name: []const u8 = switch (tag) {
+                @intFromEnum(Tag.enum_value), @intFromEnum(Tag.atom) => blk: {
+                    const n = try r.u16le();
+                    break :blk try r.take(n);
+                },
+                @intFromEnum(Tag.string) => blk: {
+                    const n = try r.u32le();
+                    break :blk try r.take(n);
+                },
                 else => return error.InvalidEDF,
             };
             return std.meta.stringToEnum(T, name) orelse error.InvalidEnum;
         },
         .optional => |info| {
-            switch (v) {
-                .nil => return null,
-                .list => |items| {
-                    if (items.len == 0) return null;
-                    if (items.len != 1) return error.InvalidEDF;
-                    return try fromTree(info.child, alloc, items[0]);
-                },
-                else => return try fromTree(info.child, alloc, v),
-            }
+            const tag = try r.byte();
+            if (tag == @intFromEnum(Tag.nil)) return null;
+            if (tag != @intFromEnum(Tag.list)) return error.InvalidEDF;
+            const n = try r.u32le();
+            if (n != 1) return error.InvalidEDF;
+            return try decodeValue(info.child, r, alloc, borrow);
         },
         .pointer => |info| {
             if (info.size != .slice) @compileError("edf: only slices are supported for decoding, got " ++ @typeName(T));
             if (info.child == u8) {
-                const s: []const u8 = switch (v) {
-                    .string => |s| s,
-                    .binary => |s| s,
-                    .atom => |s| s,
-                    .nil => return @constCast(&[_]u8{}),
+                const tag = try r.byte();
+                if (tag == @intFromEnum(Tag.nil)) {
+                    const empty: []const u8 = &.{};
+                    if (info.attrs.@"const") return empty;
+                    return @constCast(empty);
+                }
+                const s: []const u8 = switch (tag) {
+                    @intFromEnum(Tag.string), @intFromEnum(Tag.binary), @intFromEnum(Tag.atom) => blk: {
+                        const n = try r.u32le();
+                        break :blk try r.take(n);
+                    },
                     else => return error.InvalidEDF,
                 };
-                const dup = try alloc.dupe(u8, s);
-                return dup;
+                if (info.attrs.@"const") {
+                    if (borrow) return @ptrCast(s);
+                }
+                return try alloc.dupe(u8, s);
             }
-            const items: []Value = switch (v) {
-                .list => |it| it,
-                .nil => &[_]Value{},
-                else => return error.InvalidEDF,
-            };
-            const out = try alloc.alloc(info.child, items.len);
-            errdefer alloc.free(out);
+            const tag = try r.byte();
+            var n: u32 = 0;
+            if (tag == @intFromEnum(Tag.nil)) {
+                n = 0;
+            } else if (tag == @intFromEnum(Tag.list)) {
+                n = try r.u32le();
+                if (n > 1_000_000) return error.InvalidEDF;
+            } else return error.InvalidEDF;
+            const out = try alloc.alloc(info.child, n);
             var filled: usize = 0;
-            errdefer for (out[0..filled]) |item| deinit(info.child, alloc, item);
-            for (items, 0..) |item, i| {
-                out[i] = try fromTree(info.child, alloc, item);
+            errdefer {
+                for (out[0..filled]) |item| cleanup(info.child, alloc, item, borrow);
+                if (out.len > 0) alloc.free(out);
+            }
+            for (out, 0..) |*dst, i| {
+                dst.* = try decodeValue(info.child, r, alloc, borrow);
                 filled = i + 1;
             }
             return out;
         },
         .array => |info| {
-            const items: []Value = switch (v) {
-                .list => |it| it,
-                else => return error.InvalidEDF,
-            };
-            if (items.len != info.len) return error.InvalidEDF;
+            const tag = try r.byte();
+            if (tag != @intFromEnum(Tag.list)) return error.InvalidEDF;
+            const n = try r.u32le();
+            if (n != info.len) return error.InvalidEDF;
             var out: [info.len]info.child = undefined;
             var filled: usize = 0;
-            errdefer for (out[0..filled]) |item| deinit(info.child, alloc, item);
-            for (items, 0..) |item, i| {
-                out[i] = try fromTree(info.child, alloc, item);
+            errdefer {
+                var i: usize = 0;
+                while (i < filled) : (i += 1) cleanup(info.child, alloc, out[i], borrow);
+            }
+            for (&out, 0..) |*dst, i| {
+                dst.* = try decodeValue(info.child, r, alloc, borrow);
                 filled = i + 1;
             }
             return out;
         },
         .@"struct" => |info| {
-            const entries: []Entry = switch (v) {
-                .map => |m| m,
-                else => return error.InvalidEDF,
-            };
+            const tag = try r.byte();
+            if (tag != @intFromEnum(Tag.map)) return error.InvalidEDF;
+            const n = try r.u32le();
+            if (n > 1_000_000) return error.InvalidEDF;
             var out: T = undefined;
-            var init_count: usize = 0;
+            var seen: [info.field_names.len]bool = undefined;
+            @memset(&seen, false);
             errdefer {
-                // Free only fields initialized so far.
-                inline for (info.field_names, info.field_types, 0..) |_, FType, idx| {
-                    if (idx < init_count) deinit(FType, alloc, @field(out, info.field_names[idx]));
+                inline for (info.field_names, info.field_types, 0..) |fname, FType, fi| {
+                    if (seen[fi]) cleanup(FType, alloc, @field(out, fname), borrow);
                 }
             }
-            inline for (info.field_names, info.field_types, 0..) |fname, FType, idx| {
-                var found: ?Value = null;
-                for (entries) |e| {
-                    if (std.mem.eql(u8, e.key, fname)) {
-                        found = e.value;
-                        break;
+            var entry_i: u32 = 0;
+            while (entry_i < n) : (entry_i += 1) {
+                const klen = try r.u32le();
+                if (klen > 1 << 20) return error.InvalidEDF;
+                const key = try r.take(klen);
+                var matched = false;
+                inline for (info.field_names, info.field_types, 0..) |fname, FType, fi| {
+                    if (std.mem.eql(u8, key, fname)) {
+                        @field(out, fname) = try decodeValue(FType, r, alloc, borrow);
+                        seen[fi] = true;
+                        matched = true;
                     }
                 }
-                if (found) |fv| {
-                    @field(out, fname) = try fromTree(FType, alloc, fv);
-                } else if (@typeInfo(FType) == .optional) {
-                    @field(out, fname) = null;
-                } else {
-                    return error.MissingField;
+                if (!matched) try skipValue(r);
+            }
+            inline for (info.field_names, info.field_types, 0..) |fname, FType, fi| {
+                if (!seen[fi]) {
+                    if (@typeInfo(FType) == .optional) {
+                        @field(out, fname) = null;
+                    } else {
+                        return error.MissingField;
+                    }
                 }
-                init_count = idx + 1;
             }
             return out;
         },
         .@"union" => |info| {
-            const uv: UnionValue = switch (v) {
-                .union_value => |x| x,
-                else => return error.InvalidEDF,
-            };
+            if (info.tag_type == null) @compileError("edf: only tagged unions are supported for decoding");
+            const tag = try r.byte();
+            if (tag != @intFromEnum(Tag.union_value)) return error.InvalidEDF;
+            const n = try r.u16le();
+            const name = try r.take(n);
             inline for (info.field_names, info.field_types) |fname, FType| {
-                if (std.mem.eql(u8, fname, uv.tag)) {
-                    return @unionInit(T, fname, try fromTree(FType, alloc, uv.payload.*));
+                if (std.mem.eql(u8, name, fname)) {
+                    const payload = try decodeValue(FType, r, alloc, borrow);
+                    return @unionInit(T, fname, payload);
                 }
             }
             return error.InvalidUnion;
@@ -484,44 +673,26 @@ fn fromTree(comptime T: type, alloc: Allocator, v: Value) Error!T {
 /// Decode EDF bytes into a typed value. Memory owned by the result is
 /// allocated with `alloc`; release it with `deinit(T, alloc, value)`.
 pub fn decode(comptime T: type, alloc: Allocator, bytes: []const u8) Error!T {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const tree = try parse(arena_state.allocator(), bytes);
-    return fromTree(T, alloc, tree);
+    var r = Reader{ .bytes = bytes };
+    const ver = try r.byte();
+    if (ver != version) return error.InvalidEDF;
+    return decodeValue(T, &r, alloc, false);
+}
+
+/// Decode EDF bytes into a typed value, borrowing `[]const u8` fields from
+/// `bytes` instead of duplicating them. The result is only valid while
+/// `bytes` is alive; other owned data (slices of non-u8) is allocated with
+/// `alloc`. Do not call `deinit` on borrowed fields.
+pub fn decodeBorrowed(comptime T: type, alloc: Allocator, bytes: []const u8) Error!T {
+    var r = Reader{ .bytes = bytes };
+    const ver = try r.byte();
+    if (ver != version) return error.InvalidEDF;
+    return decodeValue(T, &r, alloc, true);
 }
 
 /// Free memory owned by a decoded value (recursively).
 pub fn deinit(comptime T: type, alloc: Allocator, v: T) void {
-    if (T == Pid or T == Ref) return;
-    switch (@typeInfo(T)) {
-        .pointer => |info| {
-            if (info.size == .slice) {
-                if (info.child == u8) {
-                    alloc.free(v);
-                } else {
-                    for (v) |item| deinit(info.child, alloc, item);
-                    alloc.free(v);
-                }
-            }
-        },
-        .array => |info| {
-            for (v) |item| deinit(info.child, alloc, item);
-        },
-        .@"struct" => |info| {
-            inline for (info.field_names, info.field_types) |fname, FType| {
-                deinit(FType, alloc, @field(v, fname));
-            }
-        },
-        .optional => |info| {
-            if (v) |inner| deinit(info.child, alloc, inner);
-        },
-        .@"union" => {
-            switch (v) {
-                inline else => |payload| deinit(@TypeOf(payload), alloc, payload),
-            }
-        },
-        else => {},
-    }
+    cleanup(T, alloc, v, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,5 +765,12 @@ test "edf round-trips primitives and composites" {
         defer deinit([]const i32, alloc, got2);
         try std.testing.expectEqual(@as(usize, 2), got2.len);
         try std.testing.expectEqual(@as(i32, 5), got2[1]);
+    }
+    {
+        const bytes = try encode(alloc, "borrowed");
+        const s = try decodeBorrowed([]const u8, alloc, bytes);
+        try std.testing.expectEqualStrings("borrowed", s);
+        try std.testing.expectEqual(@as(usize, 8), s.len);
+        alloc.free(bytes);
     }
 }

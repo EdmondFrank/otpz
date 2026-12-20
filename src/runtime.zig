@@ -1,5 +1,8 @@
-//! Node runtime: process table, name registry, links/monitors, call/reply,
-//! EDF-serialized mailbox delivery.
+//! Node runtime: one scheduler thread owns the process table, run queue,
+//! mailboxes, timers and pools. Processes are stackful fibers with pooled
+//! stacks; messages/payloads come from fixed pools; calls use a caller-owned
+//! pending slot completed directly on reply. External threads and dist post
+//! commands through a bounded ingress queue and wait on condition variables.
 const std = @import("std");
 const types = @import("types.zig");
 const edf = @import("edf.zig");
@@ -7,6 +10,8 @@ const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const dist_mod = @import("dist.zig");
 const hotload_mod = @import("hotload.zig");
+const fiber = @import("fiber.zig");
+const pool = @import("pool.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Pid = types.Pid;
@@ -16,10 +21,6 @@ pub const Envelope = types.Envelope;
 pub const Payload = types.Payload;
 pub const MsgKind = types.MsgKind;
 pub const Atom = types.Atom;
-
-// ---------------------------------------------------------------------------
-// Process behaviour vtable
-// ---------------------------------------------------------------------------
 
 pub const Behavior = struct {
     ctx: *anyopaque,
@@ -37,31 +38,10 @@ pub const Behavior = struct {
 pub const Watcher = struct { pid: Pid, ref: Ref };
 pub const Monitored = struct { pid: Pid, ref: Ref };
 
-pub const State = enum { init, running, terminating, terminated };
-
-pub const Proc = struct {
-    node: *Node,
-    io: std.Io,
-    pid: Pid,
-    name: ?[]const u8 = null,
-    behavior: Behavior,
-    state: State = .init,
-    trap_exit: bool = false,
-    alive: std.atomic.Value(bool) = .init(true),
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    queue: std.ArrayList(Envelope) = .empty,
-    head: usize = 0,
-    links: std.ArrayList(Pid) = .empty,
-    watchers: std.ArrayList(Watcher) = .empty,
-    monitored: std.ArrayList(Monitored) = .empty,
-    exit_reason: ExitReason = .{},
-    stop_requested: bool = false,
-    stop_reason: ExitReason = .{},
-    thread: ?std.Thread = null,
-};
+const ProcState = enum { runnable, running, waiting_mailbox, waiting_call, terminating, finished };
 
 threadlocal var current_proc: ?*Proc = null;
+threadlocal var current_scheduler: ?*Node = null;
 
 pub fn currentProc() ?*Proc {
     return current_proc;
@@ -74,17 +54,11 @@ pub fn currentPid(node: *Node) Pid {
     return .{ .node = node.id, .id = 0 };
 }
 
-// ---------------------------------------------------------------------------
-// Global node registry (Pid.node -> *Node)
-// ---------------------------------------------------------------------------
-
 var global_nodes: std.AutoHashMapUnmanaged(u32, *Node) = .empty;
 var global_lock: std.atomic.Value(bool) = .init(false);
 
 fn spinLock(m: *std.atomic.Value(bool)) void {
-    while (m.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
+    while (m.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
 }
 fn spinUnlock(m: *std.atomic.Value(bool)) void {
     m.store(false, .release);
@@ -116,15 +90,218 @@ pub fn nodeId(name: []const u8) u32 {
     return id;
 }
 
-// ---------------------------------------------------------------------------
-// Node
-// ---------------------------------------------------------------------------
+const BufferLease = struct { class: u8, index: u32 };
+
+const PayloadBuf = struct {
+    bytes: []u8 = &.{},
+    lease: ?BufferLease = null,
+
+    fn release(self: *PayloadBuf, node: *Node) void {
+        if (self.lease) |l| {
+            node.buffers.release(l);
+        } else if (self.bytes.len > 0) {
+            node.alloc.free(self.bytes);
+        }
+        self.* = .{};
+    }
+};
+
+const BufferClass = struct {
+    block_size: u32,
+    mem: []align(16) u8 = &.{},
+    next: []u32 = &.{},
+    free_head: u32 = pool.sentinel_none,
+
+    fn init(alloc: Allocator, block_size: u32, count: u32) !BufferClass {
+        const mem = try alloc.alignedAlloc(u8, .@"16", @as(usize, block_size) * count);
+        errdefer alloc.free(mem);
+        const next = try alloc.alloc(u32, count);
+        for (0..count) |i| next[i] = if (i + 1 < count) @intCast(i + 1) else pool.sentinel_none;
+        return .{ .block_size = block_size, .mem = mem, .next = next, .free_head = if (count == 0) pool.sentinel_none else 0 };
+    }
+
+    fn deinit(self: *BufferClass, alloc: Allocator) void {
+        if (self.mem.len > 0) alloc.free(self.mem);
+        if (self.next.len > 0) alloc.free(self.next);
+        self.* = undefined;
+    }
+
+    fn acquire(self: *BufferClass) ?u32 {
+        const idx = self.free_head;
+        if (idx == pool.sentinel_none) return null;
+        self.free_head = self.next[idx];
+        self.next[idx] = pool.sentinel_none;
+        return idx;
+    }
+
+    fn release(self: *BufferClass, idx: u32) void {
+        self.next[idx] = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn block(self: *BufferClass, idx: u32) []u8 {
+        const start = @as(usize, idx) * self.block_size;
+        return self.mem[start .. start + self.block_size];
+    }
+};
+
+const AcquiredBuf = struct { buf: []u8, lease: BufferLease };
+
+const BufferPool = struct {
+    classes: []BufferClass = &.{},
+
+    fn init(alloc: Allocator) !BufferPool {
+        const sizes = [_]u32{ 512, 4096, 65536 };
+        const counts = [_]u32{ 1024, 128, 8 };
+        const classes = try alloc.alloc(BufferClass, sizes.len);
+        errdefer alloc.free(classes);
+        var done: usize = 0;
+        errdefer for (classes[0..done]) |*c| c.deinit(alloc);
+        for (sizes, counts, 0..) |s, n, i| {
+            classes[i] = try BufferClass.init(alloc, s, n);
+            done = i + 1;
+        }
+        return .{ .classes = classes };
+    }
+
+    fn deinit(self: *BufferPool, alloc: Allocator) void {
+        for (self.classes) |*c| c.deinit(alloc);
+        if (self.classes.len > 0) alloc.free(self.classes);
+        self.* = undefined;
+    }
+
+    fn acquireAtLeast(self: *BufferPool, min: usize) ?AcquiredBuf {
+        for (self.classes, 0..) |*c, ci| {
+            if (c.block_size >= min) {
+                if (c.acquire()) |idx| return .{ .buf = c.block(idx), .lease = .{ .class = @intCast(ci), .index = idx } };
+            }
+        }
+        return null;
+    }
+
+    fn release(self: *BufferPool, lease: BufferLease) void {
+        self.classes[lease.class].release(lease.index);
+    }
+};
+
+const Timer = struct {
+    deadline_ns: i96 = 0,
+    ptr: ?*anyopaque = null,
+    pending: bool = true,
+    heap_index: usize = std.math.maxInt(usize),
+};
+
+const WaitDeadReq = struct {
+    proc: *Proc,
+    target: Pid,
+    next: ?*WaitDeadReq = null,
+    linked: bool = false,
+    timed_out: bool = false,
+    timer: Timer = .{ .pending = false },
+};
+
+const Msg = struct {
+    next: ?*Msg = null,
+    kind: MsgKind,
+    from: Pid = Pid.zero,
+    to: Pid = Pid.zero,
+    ref: Ref = 0,
+    reason: ExitReason = .{},
+    err: u8 = 0,
+    payload: ?[]u8 = null,
+    lease: ?BufferLease = null,
+    pooled: bool = true,
+};
+
+const MsgPool = pool.Pool(Msg);
+pub const CallError = error{ NoProcess, Timeout, TargetDown };
+
+pub const PendingCall = struct {
+    ref: Ref = 0,
+    target: Pid = Pid.zero,
+    done: bool = false,
+    err: ?CallError = null,
+    payload: Payload = .none,
+    lease: ?BufferLease = null,
+    waiter: union(enum) { fiber: *Proc, external: void } = .external,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    timer: Timer = .{},
+};
+
+pub const Response = struct {
+    payload: Payload = .none,
+    lease: ?BufferLease = null,
+
+    pub fn release(self: *Response, node: *Node) void {
+        var buf = PayloadBuf{ .bytes = switch (self.payload) { .none => &.{}, .bytes => |b| b }, .lease = self.lease };
+        buf.release(node);
+        self.* = .{};
+    }
+};
+
+fn Wait(comptime T: type) type {
+    return struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        value: T = undefined,
+
+        fn complete(self: *@This(), io: std.Io, v: T) void {
+            self.mu.lockUncancelable(io);
+            self.value = v;
+            self.done = true;
+            self.cond.signal(io);
+            self.mu.unlock(io);
+        }
+
+        fn wait(self: *@This(), io: std.Io) T {
+            self.mu.lockUncancelable(io);
+            while (!self.done) self.cond.waitUncancelable(io, &self.mu);
+            const v = self.value;
+            self.mu.unlock(io);
+            return v;
+        }
+    };
+}
+
+pub const Proc = struct {
+    node: *Node,
+    io: std.Io,
+    pid: Pid,
+    name: ?[]const u8 = null,
+    name_buf: [128]u8 = undefined,
+    behavior: Behavior,
+    state: ProcState = .runnable,
+    trap_exit: bool = false,
+    alive: std.atomic.Value(bool) = .init(true),
+    run_next: ?*Proc = null,
+    run_queued: bool = false,
+    ctx: fiber.Context = undefined,
+    fiber_entry: fiber.Entry = undefined,
+    stack_idx: u32 = 0,
+    arena_state: std.heap.ArenaAllocator = undefined,
+    mb_head: ?*Msg = null,
+    mb_tail: ?*Msg = null,
+    mb_count: u32 = 0,
+    stop_requested: bool = false,
+    stop_reason: ExitReason = .{},
+    exit_reason: ExitReason = .{},
+    links: std.ArrayList(Pid) = .empty,
+    watchers: std.ArrayList(Watcher) = .empty,
+    monitored: std.ArrayList(Monitored) = .empty,
+    death_waiters: ?*WaitDeadReq = null,
+};
 
 pub const NodeOptions = struct {
     cookie: []const u8 = "",
     log_level: log_mod.Level = .info,
     log_sink: log_mod.Sink = .stderr,
     listen: ?[]const u8 = null,
+    max_procs: u32 = 256,
+    stack_bytes: u32 = 256 * 1024,
+    mailbox_max: u32 = 4096,
+    envelope_max: u32 = 4096,
 };
 
 pub const SpawnOptions = struct {
@@ -132,15 +309,30 @@ pub const SpawnOptions = struct {
     trap_exit: bool = false,
 };
 
-pub const CallError = error{ NoProcess, Timeout, TargetDown };
+pub const SendTarget = union(enum) {
+    pid: Pid,
+    name: struct { node: u32, name: []const u8 },
+};
 
-pub const PendingCall = struct {
-    target: Pid,
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    done: bool = false,
-    result: Payload = .none,
-    err: ?CallError = null,
+const Command = union(enum) {
+    spawn: struct { behavior: Behavior, opts: SpawnOptions, wait: *Wait(anyerror!Pid) },
+    call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall },
+    enqueue: struct { env: Envelope, wait: *Wait(bool) },
+    deliver_env: struct { env: Envelope },
+    deliver_reply: struct { ref: Ref, payload: Payload, err: ?CallError },
+    stop: struct { pid: Pid, reason: ExitReason },
+    exit_signal: struct { from: Pid, to: Pid, reason: ExitReason },
+    link: struct { a: Pid, b: Pid },
+    unlink: struct { a: Pid, b: Pid },
+    monitor: struct { watcher: Pid, target: Pid, wait: *Wait(Ref) },
+    demonitor: struct { ref: Ref, wait: *Wait(void) },
+    whereis: struct { name: []const u8, wait: *Wait(?Pid) },
+    is_alive: struct { pid: Pid, wait: *Wait(bool) },
+    register_name: struct { pid: Pid, name: []const u8, wait: *Wait(anyerror!void) },
+    unregister_name: struct { name: []const u8, wait: *Wait(void) },
+    cancel_pending: struct { ref: Ref, wait: *Wait(void) },
+    shutdown: struct { wait: *Wait(void) },
+    exit_loop: struct {},
 };
 
 pub const Node = struct {
@@ -149,100 +341,163 @@ pub const Node = struct {
     id: u32,
     name: []const u8,
     cookie: []const u8,
-
-    mu: std.Io.Mutex = .init, // guards procs, names, links, watchers, monitored
-    procs: std.AutoHashMapUnmanaged(u64, *Proc) = .empty,
-    names: std.StringHashMapUnmanaged(u64) = .empty,
-    all: std.ArrayList(*Proc) = .empty,
-
-    next_pid: std.atomic.Value(u64) = .init(1),
-    next_ref: std.atomic.Value(u64) = .init(1),
-
-    pending_mu: std.Io.Mutex = .init,
-    pending: std.AutoHashMapUnmanaged(Ref, *PendingCall) = .empty,
-
+    options: NodeOptions,
     log: log_mod.Logger,
     metrics: metrics_mod.Metrics,
     dist: dist_mod.Manager,
     modules: hotload_mod.Registry,
     shutting_down: std.atomic.Value(bool) = .init(false),
 
+    ingress_mu: std.Io.Mutex = .init,
+    ingress_cond: std.Io.Condition = .init,
+    ingress: std.ArrayList(Command) = .empty,
+    ingress_flag: std.atomic.Value(bool) = .init(false),
+
+    sched_ctx: fiber.Context = undefined,
+    sched_thread: ?std.Thread = null,
+    procs: std.AutoHashMapUnmanaged(u64, *Proc) = .empty,
+    names: std.StringHashMapUnmanaged(u64) = .empty,
+    pending: std.AutoHashMapUnmanaged(Ref, *PendingCall) = .empty,
+    proc_pool: pool.Pool(Proc) = undefined,
+    msg_pool: MsgPool = undefined,
+    stack_mem: []align(16) u8 = &.{},
+    stack_next: []u32 = &.{},
+    stack_free_head: u32 = pool.sentinel_none,
+    buffers: BufferPool = .{},
+    run_head: ?*Proc = null,
+    run_tail: ?*Proc = null,
+    timers: std.ArrayList(*Timer) = .empty,
+    next_pid: u64 = 1,
+    next_ref: std.atomic.Value(u64) = .init(1),
+    stopping: bool = false,
+    exiting: bool = false,
+    shutdown_wait: ?*Wait(void) = null,
+
     pub fn init(alloc: Allocator, io: std.Io, name: []const u8, opts: NodeOptions) !*Node {
-        const self = try alloc.create(Node);
-        errdefer alloc.destroy(self);
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
         const cookie_copy = try alloc.dupe(u8, opts.cookie);
         errdefer alloc.free(cookie_copy);
+        const self = try alloc.create(Node);
+        errdefer alloc.destroy(self);
         self.* = .{
             .alloc = alloc,
             .io = io,
             .id = nodeId(name),
             .name = name_copy,
             .cookie = cookie_copy,
+            .options = opts,
             .log = log_mod.Logger.init(alloc, io, opts.log_level, opts.log_sink),
             .metrics = metrics_mod.Metrics.init(alloc),
             .dist = undefined,
             .modules = hotload_mod.Registry.init(alloc, io),
         };
-        self.dist.init(self, opts.listen) catch |err| {
-            self.log.deinit();
+        errdefer {
+            self.modules.deinit();
             self.metrics.deinit();
-            return err;
-        };
+            self.log.deinit();
+        }
+        self.proc_pool = try pool.Pool(Proc).init(alloc, opts.max_procs);
+        errdefer self.proc_pool.deinit(alloc);
+        self.msg_pool = try MsgPool.init(alloc, opts.envelope_max);
+        errdefer self.msg_pool.deinit(alloc);
+        self.stack_mem = try alloc.alignedAlloc(u8, .@"16", @as(usize, opts.stack_bytes) * opts.max_procs);
+        errdefer alloc.free(self.stack_mem);
+        self.stack_next = try alloc.alloc(u32, opts.max_procs);
+        errdefer alloc.free(self.stack_next);
+        for (0..opts.max_procs) |i| self.stack_next[i] = if (i + 1 < opts.max_procs) @intCast(i + 1) else pool.sentinel_none;
+        self.stack_free_head = if (opts.max_procs == 0) pool.sentinel_none else 0;
+        self.buffers = try BufferPool.init(alloc);
+        errdefer self.buffers.deinit(alloc);
+        try self.procs.ensureTotalCapacity(alloc, opts.max_procs);
+        errdefer self.procs.deinit(alloc);
+        try self.names.ensureTotalCapacity(alloc, opts.max_procs);
+        errdefer self.names.deinit(alloc);
+        try self.pending.ensureTotalCapacity(alloc, opts.max_procs);
+        errdefer self.pending.deinit(alloc);
+        try self.timers.ensureTotalCapacity(alloc, 32);
+        errdefer self.timers.deinit(alloc);
+        try self.dist.init(self, opts.listen);
+        errdefer self.dist.deinit();
         registerGlobal(self);
+        errdefer unregisterGlobal(self.id, self);
+        self.sched_thread = try std.Thread.spawn(.{ .allocator = alloc, .stack_size = 256 * 1024 }, schedulerMain, .{self});
         return self;
     }
 
     pub fn deinit(self: *Node) void {
         self.shutting_down.store(true, .release);
-        const procs_snapshot = self.alloc.dupe(*Proc, self.all.items) catch &[_]*Proc{};
-
-        // Ask every live process to stop, then wait for threads to finish.
-        for (procs_snapshot) |p| {
-            if (p.alive.load(.acquire)) self.stop(p.pid, ExitReason.shutdown);
+        if (self.sched_thread) |t| {
+            var w: Wait(void) = .{};
+            self.post(.{ .shutdown = .{ .wait = &w } });
+            w.wait(self.io);
+            self.dist.deinit();
+            self.post(.{ .exit_loop = .{} });
+            t.join();
+            self.sched_thread = null;
+        } else {
+            self.dist.deinit();
         }
-        for (procs_snapshot) |p| {
-            if (p.thread) |t| {
-                t.join();
-                p.thread = null;
-            }
-        }
-        self.dist.deinit();
-
-        for (procs_snapshot) |p| {
-            for (p.queue.items) |*e| e.deinit(self.alloc);
-            p.queue.deinit(self.alloc);
-            p.links.deinit(self.alloc);
-            p.watchers.deinit(self.alloc);
-            p.monitored.deinit(self.alloc);
-            if (p.name) |n| self.alloc.free(n);
-            p.exit_reason.deinit(self.alloc);
-            p.stop_reason.deinit(self.alloc);
-            self.alloc.destroy(p);
-        }
-        self.alloc.free(procs_snapshot);
-        self.modules.deinit();
-        self.all.deinit(self.alloc);
+        self.ingress.deinit(self.alloc);
+        self.timers.deinit(self.alloc);
+        self.pending.deinit(self.alloc);
         self.names.deinit(self.alloc);
         self.procs.deinit(self.alloc);
-        self.pending.deinit(self.alloc);
-        unregisterGlobal(self.id, self);
-        self.log.deinit();
+        self.buffers.deinit(self.alloc);
+        self.msg_pool.deinit(self.alloc);
+        self.proc_pool.deinit(self.alloc);
+        if (self.stack_next.len > 0) self.alloc.free(self.stack_next);
+        if (self.stack_mem.len > 0) self.alloc.free(self.stack_mem);
+        self.modules.deinit();
         self.metrics.deinit();
+        self.log.deinit();
+        unregisterGlobal(self.id, self);
         self.alloc.free(self.name);
         self.alloc.free(self.cookie);
         self.alloc.destroy(self);
     }
 
-    // ---- process lifecycle -------------------------------------------------
+    fn onScheduler(self: *const Node) bool {
+        return current_scheduler == self;
+    }
+
+    pub fn newRef(self: *Node) Ref {
+        return self.next_ref.fetchAdd(1, .monotonic);
+    }
+
+    fn post(self: *Node, cmd: Command) void {
+        self.ingress_mu.lockUncancelable(self.io);
+        self.ingress.append(self.alloc, cmd) catch {
+            self.ingress_mu.unlock(self.io);
+            return;
+        };
+        self.ingress_flag.store(true, .release);
+        self.ingress_cond.signal(self.io);
+        self.ingress_mu.unlock(self.io);
+    }
 
     pub fn spawn(self: *Node, behavior: Behavior, opts: SpawnOptions) !Pid {
-        const p = try self.alloc.create(Proc);
-        errdefer self.alloc.destroy(p);
-        const id = self.next_pid.fetchAdd(1, .monotonic);
-        const name_copy: ?[]const u8 = if (opts.name) |n| try self.alloc.dupe(u8, n) else null;
-        errdefer if (name_copy) |n| self.alloc.free(n);
+        if (self.onScheduler()) return self.spawnDirect(behavior, opts);
+        var w: Wait(anyerror!Pid) = .{};
+        self.post(.{ .spawn = .{ .behavior = behavior, .opts = opts, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn spawnDirect(self: *Node, behavior: Behavior, opts: SpawnOptions) !Pid {
+        if (self.stopping) return error.ShuttingDown;
+        const p = self.proc_pool.acquire() orelse return error.OutOfMemory;
+        errdefer self.proc_pool.release(p);
+        var name_copy: ?[]const u8 = null;
+        if (opts.name) |n| {
+            if (n.len > p.name_buf.len) return error.NameTooLong;
+            @memcpy(p.name_buf[0..n.len], n);
+            name_copy = p.name_buf[0..n.len];
+            if (self.names.contains(name_copy.?)) return error.NameTaken;
+        }
+        const stack_idx = self.acquireStack() orelse return error.OutOfMemory;
+        errdefer self.releaseStack(stack_idx);
+        const id = self.next_pid;
+        self.next_pid += 1;
         p.* = .{
             .node = self,
             .io = self.io,
@@ -250,428 +505,803 @@ pub const Node = struct {
             .name = name_copy,
             .behavior = behavior,
             .trap_exit = opts.trap_exit,
+            .stack_idx = stack_idx,
         };
-
-        self.mu.lockUncancelable(self.io);
-        if (p.name) |n| {
-            if (self.names.contains(n)) {
-                self.mu.unlock(self.io);
-                return error.NameTaken;
-            }
-        }
+        p.arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        p.fiber_entry = .{ .func = procFiberMain, .arg = p };
+        const top: [*]u8 = @ptrCast(self.stack_mem.ptr + (@as(usize, stack_idx) + 1) * self.options.stack_bytes);
+        p.ctx = fiber.initContext(top, &p.fiber_entry);
         self.procs.put(self.alloc, id, p) catch |err| {
-            self.mu.unlock(self.io);
+            self.releaseStack(stack_idx);
+            p.arena_state.deinit();
             return err;
         };
-        if (p.name) |n| {
+        if (name_copy) |n| {
             self.names.put(self.alloc, n, id) catch |err| {
                 _ = self.procs.remove(id);
-                self.mu.unlock(self.io);
+                p.arena_state.deinit();
                 return err;
             };
         }
-        self.all.append(self.alloc, p) catch |err| {
-            if (p.name) |n| _ = self.names.remove(n);
-            _ = self.procs.remove(id);
-            self.mu.unlock(self.io);
-            return err;
-        };
-        self.mu.unlock(self.io);
-
-        p.thread = std.Thread.spawn(.{ .allocator = self.alloc, .stack_size = 1024 * 1024 }, procMain, .{p}) catch |err| {
-            self.mu.lockUncancelable(self.io);
-            if (p.name) |n| _ = self.names.remove(n);
-            _ = self.procs.remove(id);
-            self.mu.unlock(self.io);
-            // p stays in `all` for deinit cleanup.
-            p.alive.store(false, .release);
-            return err;
-        };
+        p.state = .runnable;
+        self.pushRun(p);
         _ = self.metrics.spawned.fetchAdd(1, .monotonic);
         self.log.debug("spawn {any} name={s}", .{ p.pid, p.name orelse "-" });
         return p.pid;
     }
 
+    fn acquireStack(self: *Node) ?u32 {
+        const idx = self.stack_free_head;
+        if (idx == pool.sentinel_none) return null;
+        self.stack_free_head = self.stack_next[idx];
+        self.stack_next[idx] = pool.sentinel_none;
+        return idx;
+    }
+
+    fn releaseStack(self: *Node, idx: u32) void {
+        self.stack_next[idx] = self.stack_free_head;
+        self.stack_free_head = idx;
+    }
+
     pub fn isAlive(self: *Node, pid: Pid) bool {
+        if (self.onScheduler()) return self.isAliveDirect(pid);
+        var w: Wait(bool) = .{};
+        self.post(.{ .is_alive = .{ .pid = pid, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn isAliveDirect(self: *Node, pid: Pid) bool {
         if (pid.node != self.id) return false;
-        self.mu.lockUncancelable(self.io);
-        const p = self.procs.get(pid.id);
-        self.mu.unlock(self.io);
-        return p != null and p.?.alive.load(.acquire);
+        const p = self.procs.get(pid.id) orelse return false;
+        return p.alive.load(.acquire) and p.state != .finished;
     }
 
     pub fn lookupProc(self: *Node, pid: Pid) ?*Proc {
         if (pid.node != self.id) return null;
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
         return self.procs.get(pid.id);
     }
 
-    // ---- names -------------------------------------------------------------
-
     pub fn whereis(self: *Node, name: []const u8) ?Pid {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        if (self.onScheduler()) return self.whereisDirect(name);
+        var w: Wait(?Pid) = .{};
+        self.post(.{ .whereis = .{ .name = name, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn whereisDirect(self: *Node, name: []const u8) ?Pid {
         if (self.names.get(name)) |id| return .{ .node = self.id, .id = id };
         return null;
     }
 
     pub fn registerName(self: *Node, pid: Pid, name: []const u8) !void {
-        const p = self.lookupProc(pid) orelse return error.NoProcess;
-        const copy = try self.alloc.dupe(u8, name);
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        if (self.names.contains(name) or p.name != null) {
-            self.alloc.free(copy);
-            return error.NameTaken;
-        }
-        try self.names.put(self.alloc, copy, pid.id);
-        p.name = copy;
+        if (self.onScheduler()) return self.registerNameDirect(pid, name);
+        var w: Wait(anyerror!void) = .{};
+        self.post(.{ .register_name = .{ .pid = pid, .name = name, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn registerNameDirect(self: *Node, pid: Pid, name: []const u8) !void {
+        const p = self.procs.get(pid.id) orelse return error.NoProcess;
+        if (self.names.contains(name) or p.name != null) return error.NameTaken;
+        if (name.len > p.name_buf.len) return error.NameTooLong;
+        @memcpy(p.name_buf[0..name.len], name);
+        const key = p.name_buf[0..name.len];
+        try self.names.put(self.alloc, key, pid.id);
+        p.name = key;
     }
 
     pub fn unregisterName(self: *Node, name: []const u8) void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        if (self.onScheduler()) return self.unregisterNameDirect(name);
+        var w: Wait(void) = .{};
+        self.post(.{ .unregister_name = .{ .name = name, .wait = &w } });
+        w.wait(self.io);
+    }
+
+    fn unregisterNameDirect(self: *Node, name: []const u8) void {
         if (self.names.get(name)) |id| {
             if (self.procs.get(id)) |p| {
                 if (p.name) |n| {
-                    if (std.mem.eql(u8, n, name)) {
-                        self.alloc.free(n);
-                        p.name = null;
-                    }
+                    if (std.mem.eql(u8, n, name)) p.name = null;
                 }
             }
             _ = self.names.remove(name);
         }
     }
 
-    // ---- message delivery --------------------------------------------------
+    fn newMsg(self: *Node, kind: MsgKind, from: Pid, to: Pid, ref: Ref, payload: ?[]u8, lease: ?BufferLease) ?*Msg {
+        if (self.msg_pool.acquire()) |m| {
+            m.* = .{ .kind = kind, .from = from, .to = to, .ref = ref, .payload = payload, .lease = lease, .pooled = true };
+            return m;
+        }
+        const m = self.alloc.create(Msg) catch return null;
+        m.* = .{ .kind = kind, .from = from, .to = to, .ref = ref, .payload = payload, .lease = lease, .pooled = false };
+        return m;
+    }
 
-    /// Deliver an envelope locally or via the distribution manager. Always
-    /// consumes `env`. Returns false if the target could not be reached.
+    fn releaseMsg(self: *Node, m: *Msg) void {
+        if (m.payload) |b| {
+            if (m.lease) |l| {
+                self.buffers.release(l);
+            } else if (b.len > 0) self.alloc.free(b);
+        }
+        m.reason.deinit(self.alloc);
+        if (m.pooled) self.msg_pool.release(m) else self.alloc.destroy(m);
+    }
+
+    fn adoptEnvelope(self: *Node, env: *Envelope) ?*Msg {
+        const payload: ?[]u8 = switch (env.payload) { .none => null, .bytes => |b| b };
+        env.payload = .none;
+        const reason = env.reason;
+        env.reason = .{};
+        const m = self.newMsg(env.kind, env.from, env.to, env.ref, payload, null) orelse {
+            if (payload) |b| {
+                if (b.len > 0) self.alloc.free(b);
+            }
+            var r = reason;
+            r.deinit(self.alloc);
+            return null;
+        };
+        m.reason = reason;
+        m.err = env.err;
+        env.kind = .system;
+        env.from = Pid.zero;
+        env.to = Pid.zero;
+        env.ref = 0;
+        env.err = 0;
+        return m;
+    }
+
     pub fn enqueue(self: *Node, to: Pid, env: Envelope) bool {
+        if (self.onScheduler()) return self.enqueueEnvelopeDirect(to, env);
+        var w: Wait(bool) = .{};
+        self.post(.{ .enqueue = .{ .env = env, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn enqueueEnvelopeDirect(self: *Node, to: Pid, env_in: Envelope) bool {
+        var env = env_in;
         if (to.node != self.id) {
             const ok = self.dist.sendEnvelope(to, env);
             if (ok) _ = self.metrics.remote_sent.fetchAdd(1, .monotonic);
             return ok;
         }
-        return self.enqueueLocal(to, env);
-    }
-
-    pub fn enqueueLocal(self: *Node, to: Pid, env: Envelope) bool {
-        var e = env;
-        self.mu.lockUncancelable(self.io);
-        const p = self.procs.get(to.id);
-        self.mu.unlock(self.io);
-        if (p == null) {
-            e.deinit(self.alloc);
-            _ = self.metrics.drops.fetchAdd(1, .monotonic);
-            return false;
-        }
-        const proc = p.?;
-        proc.mu.lockUncancelable(self.io);
-        if (!proc.alive.load(.acquire)) {
-            proc.mu.unlock(self.io);
-            e.deinit(self.alloc);
-            _ = self.metrics.drops.fetchAdd(1, .monotonic);
-            return false;
-        }
-        proc.queue.append(self.alloc, e) catch {
-            proc.mu.unlock(self.io);
-            e.deinit(self.alloc);
+        const msg = self.adoptEnvelope(&env) orelse {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             return false;
         };
-        proc.cond.signal(self.io);
-        proc.mu.unlock(self.io);
+        return self.enqueueMsgLocal(to, msg);
+    }
+
+    pub fn enqueueLocal(self: *Node, to: Pid, env: Envelope) bool {
+        if (self.onScheduler()) {
+            var e = env;
+            if (to.node != self.id) {
+                e.deinit(self.alloc);
+                return false;
+            }
+            const msg = self.adoptEnvelope(&e) orelse {
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+                return false;
+            };
+            return self.enqueueMsgLocal(to, msg);
+        }
+        var w: Wait(bool) = .{};
+        self.post(.{ .enqueue = .{ .env = env, .wait = &w } });
+        return w.wait(self.io);
+    }
+
+    fn enqueueMsgLocal(self: *Node, to: Pid, msg: *Msg) bool {
+        const p = self.procs.get(to.id) orelse {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            self.releaseMsg(msg);
+            return false;
+        };
+        if (!p.alive.load(.acquire) or p.state == .finished or p.mb_count >= self.options.mailbox_max) {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            self.releaseMsg(msg);
+            return false;
+        }
+        msg.next = null;
+        if (p.mb_tail) |t| {
+            t.next = msg;
+        } else {
+            p.mb_head = msg;
+        }
+        p.mb_tail = msg;
+        p.mb_count += 1;
+        if (p.state == .waiting_mailbox) {
+            p.state = .runnable;
+            self.pushRun(p);
+        }
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
         return true;
     }
 
-    /// Deliver an envelope arriving from a remote node.
     pub fn deliverIncoming(self: *Node, env: Envelope) void {
-        var e = env;
-        switch (e.kind) {
+        _ = self.metrics.remote_received.fetchAdd(1, .monotonic);
+        if (self.onScheduler()) {
+            self.deliverEnvDirect(env);
+            return;
+        }
+        self.post(.{ .deliver_env = .{ .env = env } });
+    }
+
+    fn deliverEnvDirect(self: *Node, env_in: Envelope) void {
+        var env = env_in;
+        switch (env.kind) {
             .reply => {
-                const err: ?CallError = if (e.err != 0) error.NoProcess else null;
-                const payload = e.payload;
-                e.payload = .none;
-                const reply_ref = e.ref;
-                e.deinit(self.alloc);
-                self.deliverReply(reply_ref, payload, err);
+                const err: ?CallError = if (env.err != 0) error.NoProcess else null;
+                const payload = env.payload;
+                env.payload = .none;
+                const r = env.ref;
+                env.deinit(self.alloc);
+                self.completePendingByRef(r, payload, err);
             },
             else => {
-                _ = self.enqueueLocal(e.to, e);
+                _ = self.enqueueEnvelopeDirect(env.to, env);
             },
         }
-        _ = self.metrics.remote_received.fetchAdd(1, .monotonic);
     }
 
-    // ---- calls and replies -------------------------------------------------
-
-    pub fn newRef(self: *Node) Ref {
-        return self.next_ref.fetchAdd(1, .monotonic);
+    fn encodeValue(self: *Node, value: anytype) !PayloadBuf {
+        if (self.onScheduler()) return self.encodePooled(value);
+        const bytes = try edf.encode(self.alloc, value);
+        return .{ .bytes = bytes, .lease = null };
     }
 
-    pub const SendTarget = union(enum) {
-        pid: Pid,
-        name: struct { node: u32, name: []const u8 },
-    };
+    fn encodePooled(self: *Node, value: anytype) !PayloadBuf {
+        if (self.buffers.classes.len > 0) {
+            const c = &self.buffers.classes[0];
+            if (c.acquire()) |idx| {
+                const blk = c.block(idx);
+                if (edf.encodeInto(blk, value)) |bytes| {
+                    return .{ .bytes = bytes, .lease = .{ .class = 0, .index = idx } };
+                } else |err| switch (err) {
+                    error.BufferTooSmall => c.release(idx),
+                    else => {
+                        c.release(idx);
+                        return err;
+                    },
+                }
+            }
+        }
+        const size = try edf.encodedSize(value);
+        if (self.buffers.acquireAtLeast(size)) |ab| {
+            const bytes = try edf.encodeInto(ab.buf, value);
+            return .{ .bytes = bytes, .lease = ab.lease };
+        }
+        const buf = try self.alloc.alloc(u8, size);
+        errdefer self.alloc.free(buf);
+        _ = try edf.encodeInto(buf, value);
+        return .{ .bytes = buf, .lease = null };
+    }
 
-    /// Send an EDF-encoded request and wait for the reply. The returned
-    /// payload is owned by the caller.
+    fn releaseReq(self: *Node, bytes: ?[]u8, lease: ?BufferLease) void {
+        if (lease) |l| {
+            self.buffers.release(l);
+        } else if (bytes) |b| {
+            if (b.len > 0) self.alloc.free(b);
+        }
+    }
+
     pub fn callPayload(self: *Node, caller: Pid, to: Pid, req_payload: Payload, timeout_ms: u32) CallError!Payload {
         return self.callPayloadTo(caller, .{ .pid = to }, req_payload, timeout_ms);
     }
 
     pub fn callPayloadTo(self: *Node, caller: Pid, target: SendTarget, req_payload: Payload, timeout_ms: u32) CallError!Payload {
-        const ref = self.newRef();
-        const pending_target: Pid = switch (target) {
-            .pid => |p| p,
-            .name => |n| .{ .node = n.node, .id = 0 },
-        };
-        var slot = PendingCall{ .target = pending_target };
+        const req_bytes: ?[]u8 = switch (req_payload) { .none => null, .bytes => |b| b };
+        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms);
+        if (resp.lease != null) {
+            const bytes = self.alloc.dupe(u8, resp.payload.bytes) catch {
+                resp.release(self);
+                return error.NoProcess;
+            };
+            resp.release(self);
+            return .{ .bytes = bytes };
+        }
+        return resp.payload;
+    }
 
-        self.pending_mu.lockUncancelable(self.io);
+    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+        _ = caller;
+        if (self.onScheduler()) {
+            const p = current_proc orelse {
+                self.releaseReq(req_bytes, req_lease);
+                return error.NoProcess;
+            };
+            if (p.node != self) {
+                self.releaseReq(req_bytes, req_lease);
+                return error.NoProcess;
+            }
+            return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms);
+        }
+        return self.externalCall(target, req_bytes, req_lease, timeout_ms);
+    }
+
+    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease) bool {
+        var heap: []u8 = &.{};
+        if (req_lease != null) {
+            const b = self.alloc.dupe(u8, req_bytes orelse &.{}) catch {
+                self.releaseReq(req_bytes, req_lease);
+                return false;
+            };
+            self.releaseReq(req_bytes, req_lease);
+            heap = b;
+        } else if (req_bytes) |b| {
+            heap = b;
+        }
+        switch (target) {
+            .name => |n| return self.dist.sendNameEnvelope(n.node, n.name, .call, from, ref, .{ .bytes = heap }),
+            .pid => |p| {
+                const env = Envelope{ .kind = .call, .from = from, .to = to_pid orelse p, .ref = ref, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
+                return self.dist.sendEnvelope(to_pid orelse p, env);
+            },
+        }
+    }
+
+    fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+        var local_pid: ?Pid = null;
+        var is_remote = false;
+        var pending_target: Pid = Pid.zero;
+        switch (target) {
+            .pid => |to| {
+                if (to.node == self.id) local_pid = to else is_remote = true;
+                pending_target = to;
+            },
+            .name => |n| {
+                if (n.node == self.id) {
+                    local_pid = self.whereisDirect(n.name) orelse {
+                        self.releaseReq(req_bytes, req_lease);
+                        return error.NoProcess;
+                    };
+                    pending_target = local_pid.?;
+                } else {
+                    is_remote = true;
+                    pending_target = .{ .node = n.node, .id = 0 };
+                }
+            },
+        }
+        const ref = self.newRef();
+        var slot = PendingCall{ .ref = ref, .target = pending_target, .waiter = .{ .fiber = p } };
         self.pending.put(self.alloc, ref, &slot) catch {
-            self.pending_mu.unlock(self.io);
-            var rp = req_payload;
-            rp.deinit(self.alloc);
+            self.releaseReq(req_bytes, req_lease);
             return error.NoProcess;
         };
-        self.pending_mu.unlock(self.io);
+        if (is_remote) {
+            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease)) {
+                _ = self.pending.remove(ref);
+                return error.NoProcess;
+            }
+        } else {
+            const to = local_pid.?;
+            const msg = self.newMsg(.call, p.pid, to, ref, req_bytes, req_lease) orelse {
+                _ = self.pending.remove(ref);
+                self.releaseReq(req_bytes, req_lease);
+                return error.NoProcess;
+            };
+            if (!self.enqueueMsgLocal(to, msg)) {
+                _ = self.pending.remove(ref);
+                return error.NoProcess;
+            }
+        }
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
+        if (timeout_ms != 0) {
+            slot.timer = .{ .deadline_ns = nowNs(self) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms, .ptr = @ptrCast(&slot), .pending = true };
+            self.pushTimer(&slot.timer);
+        }
+        while (!slot.done) {
+            p.state = .waiting_call;
+            fiber.switchContext(&p.ctx, &self.sched_ctx);
+        }
+        if (slot.err) |e| return e;
+        const resp = Response{ .payload = slot.payload, .lease = slot.lease };
+        slot.payload = .none;
+        slot.lease = null;
+        return resp;
+    }
 
-        const sent = switch (target) {
-            .pid => |to| self.enqueue(to, .{ .kind = .call, .from = caller, .to = to, .ref = ref, .payload = req_payload }),
-            .name => |n| blk: {
-                if (n.node == self.id) {
-                    if (self.whereis(n.name)) |to| {
-                        break :blk self.enqueue(to, .{ .kind = .call, .from = caller, .to = to, .ref = ref, .payload = req_payload });
-                    }
-                    var rp = req_payload;
-                    rp.deinit(self.alloc);
-                    break :blk false;
-                }
-                break :blk self.dist.sendNameEnvelope(n.node, n.name, .call, caller, ref, req_payload);
-            },
-        };
-        if (!sent) {
-            self.pending_mu.lockUncancelable(self.io);
-            _ = self.pending.remove(ref);
-            self.pending_mu.unlock(self.io);
+    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+        if (req_lease != null) {
+            self.releaseReq(req_bytes, req_lease);
             return error.NoProcess;
         }
-
-        slot.mu.lockUncancelable(self.io);
+        const ref = self.newRef();
+        var slot = PendingCall{ .ref = ref, .waiter = .external };
+        self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot } });
+        _ = self.metrics.calls.fetchAdd(1, .monotonic);
+        const io = self.io;
+        slot.mu.lockUncancelable(io);
+        var timed_out = false;
         while (!slot.done) {
             if (timeout_ms == 0) {
-                slot.cond.waitUncancelable(self.io, &slot.mu);
+                slot.cond.waitUncancelable(io, &slot.mu);
             } else {
                 const dur: std.Io.Duration = .fromMilliseconds(@intCast(timeout_ms));
-                slot.cond.waitTimeout(self.io, &slot.mu, .{ .duration = .{ .raw = dur, .clock = .awake } }) catch {
-                    break;
+                slot.cond.waitTimeout(io, &slot.mu, .{ .duration = .{ .raw = dur, .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {
+                        timed_out = true;
+                        break;
+                    },
+                    else => {},
                 };
             }
         }
-        slot.mu.unlock(self.io);
-
-        // Deregister. After this returns no reply handler can touch `slot`.
-        self.pending_mu.lockUncancelable(self.io);
-        _ = self.pending.remove(ref);
-        self.pending_mu.unlock(self.io);
-
-        slot.mu.lockUncancelable(self.io);
-        const done = slot.done;
-        const err = slot.err;
-        const result = slot.result;
-        if (done) slot.result = .none;
-        slot.mu.unlock(self.io);
-
-        if (done) {
-            if (err) |e| {
-                var r = result;
-                r.deinit(self.alloc);
-                return e;
+        if (timed_out and !slot.done) {
+            slot.mu.unlock(io);
+            var ack: Wait(void) = .{};
+            self.post(.{ .cancel_pending = .{ .ref = ref, .wait = &ack } });
+            ack.wait(io);
+            slot.mu.lockUncancelable(io);
+            if (!slot.done) {
+                slot.mu.unlock(io);
+                _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
+                return error.Timeout;
             }
-            return result;
         }
-        _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
-        return error.Timeout;
+        const payload = slot.payload;
+        const err = slot.err;
+        slot.mu.unlock(io);
+        if (err) |e| return e;
+        return .{ .payload = payload, .lease = null };
     }
 
-    /// Complete a pending call (local or remote). Takes ownership of `payload`.
-    pub fn deliverReply(self: *Node, ref: Ref, payload: Payload, err: ?CallError) void {
-        var pl = payload;
-        self.pending_mu.lockUncancelable(self.io);
-        if (self.pending.get(ref)) |slot| {
-            slot.mu.lockUncancelable(self.io);
-            const accept = !slot.done;
-            if (accept) {
-                slot.result = pl;
-                slot.err = err;
-                slot.done = true;
+    fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall) void {
+        var to_pid: ?Pid = null;
+        var is_remote = false;
+        switch (target) {
+            .pid => |to| {
+                if (to.node == self.id) to_pid = to else is_remote = true;
+            },
+            .name => |n| {
+                if (n.node == self.id) {
+                    to_pid = self.whereisDirect(n.name) orelse {
+                        self.releaseReq(req_bytes, null);
+                        self.completeSlotError(slot, error.NoProcess);
+                        return;
+                    };
+                } else is_remote = true;
+            },
+        }
+        slot.target = switch (target) {
+            .pid => |to| to,
+            .name => |n| if (n.node == self.id) to_pid orelse Pid.zero else .{ .node = n.node, .id = 0 },
+        };
+        self.pending.put(self.alloc, ref, slot) catch {
+            self.releaseReq(req_bytes, null);
+            self.completeSlotError(slot, error.NoProcess);
+            return;
+        };
+        if (is_remote) {
+            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null)) {
+                _ = self.pending.remove(ref);
+                self.completeSlotError(slot, error.NoProcess);
+                return;
             }
-            slot.mu.unlock(self.io);
-            if (accept) slot.cond.signal(self.io);
-            self.pending_mu.unlock(self.io);
-            if (accept) return;
-            pl.deinit(self.alloc);
             return;
         }
-        self.pending_mu.unlock(self.io);
-        pl.deinit(self.alloc);
+        const to = to_pid orelse {
+            _ = self.pending.remove(ref);
+            self.releaseReq(req_bytes, null);
+            self.completeSlotError(slot, error.NoProcess);
+            return;
+        };
+        const msg = self.newMsg(.call, caller, to, ref, req_bytes, null) orelse {
+            _ = self.pending.remove(ref);
+            self.releaseReq(req_bytes, null);
+            self.completeSlotError(slot, error.NoProcess);
+            return;
+        };
+        if (!self.enqueueMsgLocal(to, msg)) {
+            _ = self.pending.remove(ref);
+            self.completeSlotError(slot, error.NoProcess);
+        }
     }
 
-    /// Encode `value` and reply to a caller's pending call.
+    fn completePendingByRef(self: *Node, ref: Ref, payload: Payload, err: ?CallError) void {
+        const kv = self.pending.fetchRemove(ref) orelse {
+            var pl = payload;
+            pl.deinit(self.alloc);
+            return;
+        };
+        const slot = kv.value;
+        self.detachTimerIfSet(&slot.timer);
+        if (err) |e| {
+            var pl = payload;
+            pl.deinit(self.alloc);
+            self.completeSlotError(slot, e);
+            return;
+        }
+        const bytes: ?[]u8 = switch (payload) { .none => null, .bytes => |b| b };
+        self.completeSlotPayload(slot, bytes, null);
+    }
+
+    fn completePendingByRefBuf(self: *Node, ref: Ref, buf: PayloadBuf) void {
+        const kv = self.pending.fetchRemove(ref) orelse {
+            var b = buf;
+            b.release(self);
+            return;
+        };
+        const slot = kv.value;
+        self.detachTimerIfSet(&slot.timer);
+        self.completeSlotPayload(slot, if (buf.bytes.len > 0) buf.bytes else null, buf.lease);
+    }
+
+    fn completeSlotPayload(self: *Node, slot: *PendingCall, bytes: ?[]u8, lease: ?BufferLease) void {
+        switch (slot.waiter) {
+            .fiber => |p| {
+                slot.done = true;
+                slot.err = null;
+                slot.payload = if (bytes) |b| .{ .bytes = b } else .none;
+                slot.lease = lease;
+                self.wakeProc(p);
+            },
+            .external => {
+                var owned: ?[]u8 = bytes;
+                if (lease) |l| {
+                    if (bytes) |b| owned = self.alloc.dupe(u8, b) catch null;
+                    self.buffers.release(l);
+                }
+                slot.mu.lockUncancelable(self.io);
+                const accept = !slot.done;
+                if (accept) {
+                    slot.done = true;
+                    slot.err = null;
+                    slot.payload = if (owned) |b| .{ .bytes = b } else .none;
+                    slot.lease = null;
+                }
+                slot.mu.unlock(self.io);
+                if (accept) {
+                    slot.cond.signal(self.io);
+                } else {
+                    if (owned) |b| {
+                        if (b.len > 0) self.alloc.free(b);
+                    }
+                }
+            },
+        }
+    }
+
+    fn completeSlotError(self: *Node, slot: *PendingCall, err: CallError) void {
+        switch (slot.waiter) {
+            .fiber => |p| {
+                slot.done = true;
+                slot.err = err;
+                slot.payload = .none;
+                slot.lease = null;
+                self.wakeProc(p);
+            },
+            .external => {
+                slot.mu.lockUncancelable(self.io);
+                const accept = !slot.done;
+                if (accept) {
+                    slot.done = true;
+                    slot.err = err;
+                    slot.payload = .none;
+                }
+                slot.mu.unlock(self.io);
+                if (accept) slot.cond.signal(self.io);
+            },
+        }
+    }
+
+    fn wakeProc(self: *Node, p: *Proc) void {
+        if (p.state == .waiting_call) {
+            p.state = .runnable;
+            self.pushRun(p);
+        }
+    }
+
+    pub fn deliverReply(self: *Node, ref: Ref, payload: Payload, err: ?CallError) void {
+        if (self.onScheduler()) {
+            self.completePendingByRef(ref, payload, err);
+        } else {
+            self.post(.{ .deliver_reply = .{ .ref = ref, .payload = payload, .err = err } });
+        }
+    }
+
     pub fn sendReply(self: *Node, to: Pid, ref: Ref, value: anytype) bool {
-        const bytes = edf.encode(self.alloc, value) catch return false;
-        return self.sendReplyBytes(to, ref, bytes);
-    }
-
-    /// Reply with already EDF-encoded bytes (takes ownership).
-    pub fn sendReplyBytes(self: *Node, to: Pid, ref: Ref, bytes: []u8) bool {
-        if (to.node == self.id) {
-            self.deliverReply(ref, .{ .bytes = bytes }, null);
+        if (!self.onScheduler()) {
+            const bytes = edf.encode(self.alloc, value) catch return false;
+            if (to.node == self.id) {
+                self.post(.{ .deliver_reply = .{ .ref = ref, .payload = .{ .bytes = bytes }, .err = null } });
+                return true;
+            }
+            _ = self.dist.sendReply(to, ref, bytes);
             return true;
         }
-        return self.dist.sendReply(to, ref, bytes);
+        if (to.node != self.id) {
+            const bytes = edf.encode(self.alloc, value) catch return false;
+            _ = self.dist.sendReply(to, ref, bytes);
+            return true;
+        }
+        const buf = self.encodeValue(value) catch return false;
+        _ = self.completePendingByRefBuf(ref, buf);
+        return true;
+    }
+
+    pub fn sendReplyBytes(self: *Node, to: Pid, ref: Ref, bytes: []u8) bool {
+        if (to.node != self.id) {
+            _ = self.dist.sendReply(to, ref, bytes);
+            return true;
+        }
+        if (!self.onScheduler()) {
+            self.post(.{ .deliver_reply = .{ .ref = ref, .payload = .{ .bytes = bytes }, .err = null } });
+            return true;
+        }
+        _ = self.completePendingByRefBuf(ref, .{ .bytes = bytes, .lease = null });
+        return true;
     }
 
     fn failPendingFor(self: *Node, pid: Pid) void {
-        self.pending_mu.lockUncancelable(self.io);
-        var it = self.pending.valueIterator();
-        while (it.next()) |slotp| {
-            const slot = slotp.*;
-            if (!slot.target.eql(pid)) continue;
-            slot.mu.lockUncancelable(self.io);
-            const accept = !slot.done;
-            if (accept) {
-                slot.err = error.NoProcess;
-                slot.done = true;
+        var found = true;
+        while (found) {
+            found = false;
+            var it = self.pending.iterator();
+            while (it.next()) |e| {
+                const slot = e.value_ptr.*;
+                if (!slot.target.eql(pid)) continue;
+                const ref = e.key_ptr.*;
+                _ = self.pending.remove(ref);
+                self.detachTimerIfSet(&slot.timer);
+                self.completeSlotError(slot, error.NoProcess);
+                found = true;
+                break;
             }
-            slot.mu.unlock(self.io);
-            if (accept) slot.cond.signal(self.io);
         }
-        self.pending_mu.unlock(self.io);
     }
 
-    // ---- stop / exit signals ----------------------------------------------
+    fn ownReason(self: *Node, reason: ExitReason) ExitReason {
+        if (reason.msg.len == 0) return reason;
+        var out = reason;
+        out.msg = self.alloc.dupe(u8, reason.msg) catch return reason;
+        out.owned = true;
+        return out;
+    }
 
-    /// Request a graceful stop: the target process breaks out of its loop with
-    /// `reason` and runs its terminate callback.
     pub fn stop(self: *Node, pid: Pid, reason: ExitReason) void {
-        if (pid.node != self.id) {
-            // Remote stop unsupported for now; drop reason.
+        if (pid.node != self.id) return;
+        const owned = self.ownReason(reason);
+        if (!self.onScheduler()) {
+            self.post(.{ .stop = .{ .pid = pid, .reason = owned } });
             return;
         }
-        const owned = reason.dupe(self.alloc) catch reason;
-        if (!self.enqueue(pid, .{ .kind = .stop, .to = pid, .reason = owned })) {
+        self.stopOwned(pid, owned);
+    }
+
+    fn stopOwned(self: *Node, pid: Pid, owned: ExitReason) void {
+        const msg = self.newMsg(.stop, Pid.zero, pid, 0, null, null) orelse {
+            var r = owned;
+            r.deinit(self.alloc);
+            return;
+        };
+        msg.reason = owned;
+        _ = self.enqueueMsgLocal(pid, msg);
+    }
+
+    pub fn exitSignal(self: *Node, from: Pid, to: Pid, reason: ExitReason) void {
+        if (to.node != self.id) return;
+        const owned = self.ownReason(reason);
+        if (!self.onScheduler()) {
+            self.post(.{ .exit_signal = .{ .from = from, .to = to, .reason = owned } });
+            return;
+        }
+        self.exitSignalOwned(from, to, owned);
+    }
+
+    fn exitSignalOwned(self: *Node, from: Pid, to: Pid, owned: ExitReason) void {
+        const p = self.procs.get(to.id) orelse {
+            var r = owned;
+            r.deinit(self.alloc);
+            return;
+        };
+        if (p.trap_exit) {
+            const msg = self.newMsg(.exit, from, to, 0, null, null) orelse {
+                var r = owned;
+                r.deinit(self.alloc);
+                return;
+            };
+            msg.reason = owned;
+            _ = self.enqueueMsgLocal(to, msg);
+        } else if (owned.isAbnormal()) {
+            self.stopOwned(to, owned);
+        } else {
             var r = owned;
             r.deinit(self.alloc);
         }
     }
 
-    /// Make a process crash with the given reason (used by `gen_server:stop`
-    /// with a non-normal reason).
-    pub fn exitSignal(self: *Node, from: Pid, to: Pid, reason: ExitReason) void {
-        if (to.node != self.id) return;
-        self.mu.lockUncancelable(self.io);
-        const p = self.procs.get(to.id);
-        self.mu.unlock(self.io);
-        if (p == null) return;
-        if (p.?.trap_exit) {
-            const owned = reason.dupe(self.alloc) catch reason;
-            if (!self.enqueue(to, .{ .kind = .exit, .from = from, .to = to, .reason = owned })) {
-                var r = owned;
-                r.deinit(self.alloc);
-            }
-        } else if (reason.isAbnormal()) {
-            self.stop(to, reason);
-        }
-    }
-
-    // ---- links and monitors ------------------------------------------------
-
     pub fn link(self: *Node, a: Pid, b: Pid) void {
         if (a.eql(b)) return;
-        self.mu.lockUncancelable(self.io);
+        if (!self.onScheduler()) {
+            self.post(.{ .link = .{ .a = a, .b = b } });
+            return;
+        }
+        self.linkDirect(a, b);
+    }
+
+    fn linkDirect(self: *Node, a: Pid, b: Pid) void {
         const pa = self.procs.get(a.id);
         const pb = self.procs.get(b.id);
         if (pa == null or pb == null or !pa.?.alive.load(.acquire) or !pb.?.alive.load(.acquire)) {
-            self.mu.unlock(self.io);
-            // Erlang: linking to a dead process sends a noproc exit signal.
-            if (pa == null) {
-                self.exitSignal(b, a, ExitReason.crash("noproc"));
-            } else {
-                self.exitSignal(a, b, ExitReason.crash("noproc"));
-            }
+            if (pa == null) self.exitSignal(a, b, ExitReason.crash("noproc")) else self.exitSignal(b, a, ExitReason.crash("noproc"));
             return;
         }
         if (!containsPid(pa.?.links.items, b)) pa.?.links.append(self.alloc, b) catch {};
         if (!containsPid(pb.?.links.items, a)) pb.?.links.append(self.alloc, a) catch {};
-        self.mu.unlock(self.io);
     }
 
     pub fn unlink(self: *Node, a: Pid, b: Pid) void {
-        self.mu.lockUncancelable(self.io);
+        if (!self.onScheduler()) {
+            self.post(.{ .unlink = .{ .a = a, .b = b } });
+            return;
+        }
         if (self.procs.get(a.id)) |pa| removePid(&pa.links, b);
         if (self.procs.get(b.id)) |pb| removePid(&pb.links, a);
-        self.mu.unlock(self.io);
     }
 
     pub fn monitor(self: *Node, watcher: Pid, target: Pid) Ref {
+        if (!self.onScheduler()) {
+            var w: Wait(Ref) = .{};
+            self.post(.{ .monitor = .{ .watcher = watcher, .target = target, .wait = &w } });
+            return w.wait(self.io);
+        }
+        return self.monitorDirect(watcher, target);
+    }
+
+    fn monitorDirect(self: *Node, watcher: Pid, target: Pid) Ref {
         const ref = self.newRef();
         if (target.node != self.id) {
-            // Remote monitors unsupported for now: report DOWN immediately.
-            _ = self.enqueue(watcher, .{ .kind = .down, .from = target, .to = watcher, .ref = ref, .reason = ExitReason.crash("noproc") });
+            self.sendDownNoproc(watcher, target, ref);
             return ref;
         }
-        self.mu.lockUncancelable(self.io);
         const pt = self.procs.get(target.id);
         const pw = self.procs.get(watcher.id);
-        if (pt != null and pw != null and pt.?.alive.load(.acquire)) {
+        if (pt != null and pw != null and pt.?.alive.load(.acquire) and pt.?.state != .finished) {
             pt.?.watchers.append(self.alloc, .{ .pid = watcher, .ref = ref }) catch {};
             pw.?.monitored.append(self.alloc, .{ .pid = target, .ref = ref }) catch {};
-            self.mu.unlock(self.io);
             return ref;
         }
-        self.mu.unlock(self.io);
-        _ = self.enqueue(watcher, .{ .kind = .down, .from = target, .to = watcher, .ref = ref, .reason = ExitReason.crash("noproc") });
+        self.sendDownNoproc(watcher, target, ref);
         return ref;
     }
 
-    pub fn demonitor(self: *Node, ref: Ref) void {
-        self.mu.lockUncancelable(self.io);
-        var it = self.procs.valueIterator();
-        while (it.next()) |pp| {
-            const p = pp.*;
-            removeWatcherByRef(&p.watchers, ref);
-            removeMonitoredByRef(&p.monitored, ref);
-        }
-        self.mu.unlock(self.io);
+    fn sendDownNoproc(self: *Node, watcher: Pid, target: Pid, ref: Ref) void {
+        const msg = self.newMsg(.down, target, watcher, ref, null, null) orelse return;
+        msg.reason = ExitReason.crash("noproc");
+        _ = self.enqueueMsgLocal(watcher, msg);
     }
 
-    // ---- exit processing ---------------------------------------------------
+    pub fn demonitor(self: *Node, ref: Ref) void {
+        if (!self.onScheduler()) {
+            var w: Wait(void) = .{};
+            self.post(.{ .demonitor = .{ .ref = ref, .wait = &w } });
+            w.wait(self.io);
+            return;
+        }
+        self.demonitorDirect(ref);
+    }
+
+    fn demonitorDirect(self: *Node, ref: Ref) void {
+        var it = self.procs.valueIterator();
+        while (it.next()) |pp| {
+            removeWatcherByRef(&pp.*.watchers, ref);
+            removeMonitoredByRef(&pp.*.monitored, ref);
+        }
+    }
 
     fn procExited(self: *Node, p: *Proc) void {
         _ = self.metrics.exited.fetchAdd(1, .monotonic);
         const reason = p.exit_reason;
-
-        self.mu.lockUncancelable(self.io);
         if (p.name) |n| {
             if (self.names.get(n)) |id| {
                 if (id == p.pid.id) _ = self.names.remove(n);
             }
         }
         _ = self.procs.remove(p.pid.id);
-
         const watchers = self.alloc.dupe(Watcher, p.watchers.items) catch &[_]Watcher{};
         defer self.alloc.free(watchers);
         const links = self.alloc.dupe(Pid, p.links.items) catch &[_]Pid{};
         defer self.alloc.free(links);
-
-        // Remove p from other processes' watcher/monitored/link lists.
         for (p.monitored.items) |m| {
             if (self.procs.get(m.pid.id)) |other| removeWatcherByRef(&other.watchers, m.ref);
         }
@@ -681,26 +1311,28 @@ pub const Node = struct {
         p.watchers.clearRetainingCapacity();
         p.monitored.clearRetainingCapacity();
         p.links.clearRetainingCapacity();
-        self.mu.unlock(self.io);
-
-        // DOWN notifications to monitors.
         for (watchers) |w| {
             if (w.pid.node != self.id) continue;
-            const owned = reason.dupe(self.alloc) catch reason;
-            if (!self.enqueue(w.pid, .{ .kind = .down, .from = p.pid, .to = w.pid, .ref = w.ref, .reason = owned })) {
-                var r = owned;
-                r.deinit(self.alloc);
-            }
+            const msg = self.newMsg(.down, p.pid, w.pid, w.ref, null, null) orelse continue;
+            msg.reason = reason.dupe(self.alloc) catch reason;
+            _ = self.enqueueMsgLocal(w.pid, msg);
         }
-        // Exit signals to linked processes.
         for (links) |l| self.exitSignal(p.pid, l, reason);
-        // Fail pending calls targeting p.
         self.failPendingFor(p.pid);
-
+        var wr = p.death_waiters;
+        p.death_waiters = null;
+        while (wr) |req| {
+            const next = req.next;
+            req.linked = false;
+            self.detachTimerIfSet(&req.timer);
+            if (req.proc.state == .waiting_call) {
+                req.proc.state = .runnable;
+                self.pushRun(req.proc);
+            }
+            wr = next;
+        }
         self.log.debug("exit {any} reason={s} name={s}", .{ p.pid, reason.kind.name(), p.name orelse "-" });
     }
-
-    // ---- metrics helpers ---------------------------------------------------
 
     pub fn counter(self: *Node, name: []const u8) void {
         self.metrics.incr(name, 1);
@@ -709,67 +1341,319 @@ pub const Node = struct {
     pub fn snapshot(self: *const Node) metrics_mod.Snapshot {
         return self.metrics.snapshot();
     }
+
+    fn pushRun(self: *Node, p: *Proc) void {
+        if (p.run_queued) return;
+        p.run_queued = true;
+        p.run_next = null;
+        if (self.run_tail) |t| {
+            t.run_next = p;
+        } else {
+            self.run_head = p;
+        }
+        self.run_tail = p;
+    }
+
+    fn popRun(self: *Node) ?*Proc {
+        const p = self.run_head orelse return null;
+        self.run_head = p.run_next;
+        if (self.run_head == null) self.run_tail = null;
+        p.run_next = null;
+        p.run_queued = false;
+        return p;
+    }
+
+    fn resumeProc(self: *Node, p: *Proc) void {
+        current_proc = p;
+        p.state = .running;
+        fiber.switchContext(&self.sched_ctx, &p.ctx);
+        current_proc = null;
+        switch (p.state) {
+            .runnable => self.pushRun(p),
+            .waiting_mailbox, .waiting_call, .terminating, .running => {},
+            .finished => self.finishProc(p),
+        }
+    }
+
+    fn finishProc(self: *Node, p: *Proc) void {
+        p.alive.store(false, .release);
+        while (p.mb_head) |m| {
+            p.mb_head = m.next;
+            self.releaseMsg(m);
+        }
+        p.mb_tail = null;
+        p.mb_count = 0;
+        self.procExited(p);
+        if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, self.alloc);
+        p.exit_reason.deinit(self.alloc);
+        p.stop_reason.deinit(self.alloc);
+        p.links.deinit(self.alloc);
+        p.watchers.deinit(self.alloc);
+        p.monitored.deinit(self.alloc);
+        p.arena_state.deinit();
+        self.releaseStack(p.stack_idx);
+        self.proc_pool.release(p);
+    }
+
+    fn swapTimers(self: *Node, a: usize, b: usize) void {
+        const ta = self.timers.items[a];
+        const tb = self.timers.items[b];
+        self.timers.items[a] = tb;
+        self.timers.items[b] = ta;
+        tb.heap_index = a;
+        ta.heap_index = b;
+    }
+
+    fn pushTimer(self: *Node, t: *Timer) void {
+        t.heap_index = self.timers.items.len;
+        self.timers.append(self.alloc, t) catch {
+            t.heap_index = std.math.maxInt(usize);
+            return;
+        };
+        var i = t.heap_index;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (self.timers.items[parent].deadline_ns <= self.timers.items[i].deadline_ns) break;
+            self.swapTimers(parent, i);
+            i = parent;
+        }
+    }
+
+    fn detachTimerIfSet(self: *Node, t: *Timer) void {
+        if (t.heap_index == std.math.maxInt(usize)) return;
+        self.detachTimer(t);
+    }
+
+    fn detachTimer(self: *Node, t: *Timer) void {
+        const n = self.timers.items.len;
+        const idx = t.heap_index;
+        const last = self.timers.items[n - 1];
+        self.timers.items.len = n - 1;
+        t.heap_index = std.math.maxInt(usize);
+        if (idx == n - 1) return;
+        self.timers.items[idx] = last;
+        last.heap_index = idx;
+        self.siftDown(idx);
+        self.siftUp(idx);
+    }
+
+    fn siftUp(self: *Node, start: usize) void {
+        var i = start;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (self.timers.items[parent].deadline_ns <= self.timers.items[i].deadline_ns) break;
+            self.swapTimers(parent, i);
+            i = parent;
+        }
+    }
+
+    fn siftDown(self: *Node, start: usize) void {
+        var i = start;
+        const n = self.timers.items.len;
+        while (true) {
+            const l = i * 2 + 1;
+            if (l >= n) break;
+            const r = l + 1;
+            var m = l;
+            if (r < n and self.timers.items[r].deadline_ns < self.timers.items[l].deadline_ns) m = r;
+            if (self.timers.items[i].deadline_ns <= self.timers.items[m].deadline_ns) break;
+            self.swapTimers(i, m);
+            i = m;
+        }
+    }
+
+    fn processTimers(self: *Node) void {
+        if (self.timers.items.len == 0) return;
+        const now = nowNs(self);
+        while (self.timers.items.len > 0 and self.timers.items[0].deadline_ns <= now) {
+            const t = self.timers.items[0];
+            self.detachTimer(t);
+            if (t.pending) {
+                const slot: *PendingCall = @ptrCast(@alignCast(t.ptr.?));
+                if (self.pending.fetchRemove(slot.ref)) |kv| {
+                    if (kv.value == slot) {
+                        _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
+                        self.completeSlotError(slot, error.Timeout);
+                    }
+                }
+            } else {
+                const req: *WaitDeadReq = @ptrCast(@alignCast(t.ptr.?));
+                req.timed_out = true;
+                if (req.linked) {
+                    if (self.procs.get(req.target.id)) |tp| removeDeathWaiter(tp, req);
+                    req.linked = false;
+                }
+                if (req.proc.state == .waiting_call) {
+                    req.proc.state = .runnable;
+                    self.pushRun(req.proc);
+                }
+            }
+        }
+    }
+
+    fn processIngress(self: *Node) void {
+        const io = self.io;
+        self.ingress_mu.lockUncancelable(io);
+        var idx: usize = 0;
+        while (idx < self.ingress.items.len) : (idx += 1) {
+            self.handleCommand(self.ingress.items[idx]);
+        }
+        self.ingress.clearRetainingCapacity();
+        self.ingress_flag.store(false, .release);
+        self.ingress_mu.unlock(io);
+    }
+
+    fn handleCommand(self: *Node, cmd: Command) void {
+        const io = self.io;
+        switch (cmd) {
+            .spawn => |c| c.wait.complete(io, self.spawnDirect(c.behavior, c.opts)),
+            .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot),
+            .enqueue => |c| c.wait.complete(io, self.enqueueEnvelopeDirect(c.env.to, c.env)),
+            .deliver_env => |c| self.deliverEnvDirect(c.env),
+            .deliver_reply => |c| self.completePendingByRef(c.ref, c.payload, c.err),
+            .stop => |c| self.stopOwned(c.pid, c.reason),
+            .exit_signal => |c| self.exitSignalOwned(c.from, c.to, c.reason),
+            .link => |c| self.linkDirect(c.a, c.b),
+            .unlink => |c| self.unlink(c.a, c.b),
+            .monitor => |c| c.wait.complete(io, self.monitorDirect(c.watcher, c.target)),
+            .demonitor => |c| {
+                self.demonitorDirect(c.ref);
+                c.wait.complete(io, {});
+            },
+            .whereis => |c| c.wait.complete(io, self.whereisDirect(c.name)),
+            .is_alive => |c| c.wait.complete(io, self.isAliveDirect(c.pid)),
+            .register_name => |c| c.wait.complete(io, self.registerNameDirect(c.pid, c.name)),
+            .unregister_name => |c| {
+                self.unregisterNameDirect(c.name);
+                c.wait.complete(io, {});
+            },
+            .cancel_pending => |c| {
+                _ = self.pending.remove(c.ref);
+                c.wait.complete(io, {});
+            },
+            .shutdown => |c| {
+                self.stopping = true;
+                self.shutting_down.store(true, .release);
+                self.shutdown_wait = c.wait;
+                var it = self.procs.valueIterator();
+                while (it.next()) |pp| {
+                    if (pp.*.alive.load(.acquire)) self.stopOwned(pp.*.pid, ExitReason.shutdown);
+                }
+            },
+            .exit_loop => self.exiting = true,
+        }
+    }
 };
 
-fn procMain(p: *Proc) void {
-    current_proc = p;
-    const node = p.node;
-    const io = p.io;
+fn nowNs(node: *Node) i96 {
+    return std.Io.Timestamp.now(node.io, .awake).nanoseconds;
+}
 
-    p.state = .running;
+fn schedulerMain(node: *Node) void {
+    current_scheduler = node;
+    const io = node.io;
+    while (true) {
+        var worked = false;
+        if (node.ingress_flag.load(.acquire)) {
+            node.processIngress();
+            worked = true;
+        }
+        if (node.exiting) break;
+        node.processTimers();
+        var batch: u32 = 0;
+        while (batch < 64) : (batch += 1) {
+            const p = node.popRun() orelse break;
+            node.resumeProc(p);
+            worked = true;
+            if (node.ingress_flag.load(.acquire)) break;
+        }
+        if (node.shutdown_wait) |w| {
+            if (node.procs.count() == 0) {
+                w.complete(io, {});
+                node.shutdown_wait = null;
+            }
+        }
+        if (worked) continue;
+        node.ingress_mu.lockUncancelable(io);
+        if (node.ingress.items.len == 0 and !node.exiting) {
+            if (node.timers.items.len > 0) {
+                const timeout: std.Io.Timeout = .{ .deadline = std.Io.Timestamp.fromNanoseconds(node.timers.items[0].deadline_ns).withClock(.awake) };
+                node.ingress_cond.waitTimeout(io, &node.ingress_mu, timeout) catch {};
+            } else {
+                node.ingress_cond.waitUncancelable(io, &node.ingress_mu);
+            }
+        }
+        node.ingress_mu.unlock(io);
+    }
+    current_scheduler = null;
+}
+
+fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
+    const p: *Proc = @ptrCast(@alignCast(ctx));
+    const node = p.node;
+    current_proc = p;
     var failed = false;
     p.behavior.vtable.init(p.behavior.ctx, p) catch |err| {
         p.exit_reason.deinit(node.alloc);
         p.exit_reason = reasonFromError(node.alloc, err);
         failed = true;
     };
-
     if (!failed) {
         loop: while (true) {
-            var env: Envelope = undefined;
-            p.mu.lockUncancelable(io);
-            while (p.head >= p.queue.items.len) {
-                p.cond.waitUncancelable(io, &p.mu);
+            var handled: u32 = 0;
+            while (p.mb_head == null) {
+                p.state = .waiting_mailbox;
+                fiber.switchContext(&p.ctx, &node.sched_ctx);
             }
-            env = p.queue.items[p.head];
-            p.head += 1;
-            if (p.head == p.queue.items.len) {
-                p.queue.clearRetainingCapacity();
-                p.head = 0;
-            }
-            p.mu.unlock(io);
+            var msg = p.mb_head.?;
+            p.mb_head = msg.next;
+            if (p.mb_head == null) p.mb_tail = null;
+            p.mb_count -= 1;
+            msg.next = null;
             _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
-            defer env.deinit(node.alloc);
-
-            switch (env.kind) {
+            var env = Envelope{
+                .kind = msg.kind,
+                .from = msg.from,
+                .to = msg.to,
+                .ref = msg.ref,
+                .payload = if (msg.payload) |b| .{ .bytes = b } else .none,
+                .reason = msg.reason,
+                .err = msg.err,
+            };
+            switch (msg.kind) {
                 .exit => {
                     if (p.trap_exit) {
-                        p.behavior.vtable.handle_exit(p.behavior.ctx, p, env.from, env.reason) catch |err| {
+                        p.behavior.vtable.handle_exit(p.behavior.ctx, p, msg.from, msg.reason) catch |err| {
+                            node.releaseMsg(msg);
                             p.exit_reason.deinit(node.alloc);
                             p.exit_reason = reasonFromError(node.alloc, err);
                             break :loop;
                         };
-                    } else if (env.reason.isAbnormal()) {
+                    } else if (msg.reason.isAbnormal()) {
                         p.exit_reason.deinit(node.alloc);
-                        p.exit_reason = env.reason;
-                        env.reason = .{};
+                        p.exit_reason = msg.reason;
+                        msg.reason = .{};
+                        node.releaseMsg(msg);
                         break :loop;
                     }
                 },
                 .stop => {
                     p.exit_reason.deinit(node.alloc);
-                    p.exit_reason = env.reason;
-                    env.reason = .{};
+                    p.exit_reason = msg.reason;
+                    msg.reason = .{};
+                    node.releaseMsg(msg);
                     break :loop;
                 },
                 else => {
                     p.behavior.vtable.handle(p.behavior.ctx, p, &env) catch |err| {
+                        node.releaseMsg(msg);
                         p.exit_reason.deinit(node.alloc);
                         p.exit_reason = reasonFromError(node.alloc, err);
                         break :loop;
                     };
                 },
             }
+            node.releaseMsg(msg);
             if (p.stop_requested) {
                 p.stop_requested = false;
                 p.exit_reason.deinit(node.alloc);
@@ -777,26 +1661,21 @@ fn procMain(p: *Proc) void {
                 p.stop_reason = .{};
                 break :loop;
             }
+            handled += 1;
+            if (handled >= 64) {
+                handled = 0;
+                if (p.mb_head != null) {
+                    p.state = .runnable;
+                    fiber.switchContext(&p.ctx, &node.sched_ctx);
+                }
+            }
         }
     }
-
     p.state = .terminating;
     p.behavior.vtable.terminate(p.behavior.ctx, p, p.exit_reason);
-
-    // Mark dead and drop anything still queued.
-    p.mu.lockUncancelable(io);
-    p.alive.store(false, .release);
-    for (p.queue.items[p.head..]) |*e| e.deinit(node.alloc);
-    p.queue.clearRetainingCapacity();
-    p.head = 0;
-    p.mu.unlock(io);
-
-    node.procExited(p);
-    if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, node.alloc);
-    p.exit_reason.deinit(node.alloc);
-    p.stop_reason.deinit(node.alloc);
-    p.state = .terminated;
-    current_proc = null;
+    p.state = .finished;
+    fiber.switchContext(&p.ctx, &node.sched_ctx);
+    unreachable;
 }
 
 pub fn reasonFromError(alloc: Allocator, err: anyerror) ExitReason {
@@ -805,9 +1684,7 @@ pub fn reasonFromError(alloc: Allocator, err: anyerror) ExitReason {
 }
 
 fn containsPid(list: []const Pid, pid: Pid) bool {
-    for (list) |x| {
-        if (x.eql(pid)) return true;
-    }
+    for (list) |x| if (x.eql(pid)) return true;
     return false;
 }
 
@@ -838,71 +1715,119 @@ fn removeMonitoredByRef(list: *std.ArrayList(Monitored), ref: Ref) void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Free functions for EDF-serialized messaging
-// ---------------------------------------------------------------------------
+fn removeDeathWaiter(p: *Proc, req: *WaitDeadReq) void {
+    var link = &p.death_waiters;
+    while (link.*) |cur| {
+        if (cur == req) {
+            link.* = cur.next;
+            return;
+        }
+        link = &cur.next;
+    }
+}
 
-/// Decode an envelope payload into T using `alloc`.
+pub fn waitDead(node: *Node, pid: Pid, timeout_ms: u64) bool {
+    if (current_proc) |p| {
+        if (p.node == node and node.onScheduler()) return waitDeadFiber(node, p, pid, timeout_ms);
+    }
+    var waited: u64 = 0;
+    while (node.isAlive(pid) and waited < timeout_ms) : (waited += 1) {
+        std.Io.sleep(node.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    return !node.isAlive(pid);
+}
+
+fn waitDeadFiber(node: *Node, p: *Proc, pid: Pid, timeout_ms: u64) bool {
+    if (!node.isAliveDirect(pid)) return true;
+    const deadline: ?i96 = if (timeout_ms == 0) null else nowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    while (true) {
+        if (!node.isAliveDirect(pid)) return true;
+        const target = node.procs.get(pid.id) orelse return true;
+        if (!target.alive.load(.acquire) or target.state == .finished) return true;
+        if (deadline) |d| {
+            if (nowNs(node) >= d) return !node.isAliveDirect(pid);
+        }
+        var req = WaitDeadReq{ .proc = p, .target = pid };
+        req.linked = true;
+        req.next = target.death_waiters;
+        target.death_waiters = &req;
+        if (deadline) |d| {
+            req.timer = .{ .deadline_ns = d, .ptr = @ptrCast(&req), .pending = false };
+            node.pushTimer(&req.timer);
+        }
+        p.state = .waiting_call;
+        fiber.switchContext(&p.ctx, &node.sched_ctx);
+        if (req.timed_out) {
+            if (!node.isAliveDirect(pid)) return true;
+            return false;
+        }
+        if (!node.isAliveDirect(pid)) return true;
+    }
+}
+
 pub fn decodePayload(comptime T: type, alloc: Allocator, payload: *const Payload) !T {
     switch (payload.*) {
         .none => {
             if (T == void) return {};
             return error.InvalidPayload;
         },
-        .bytes => |bytes| return edf.decode(T, alloc, bytes),
+        .bytes => |bytes| return edf.decodeBorrowed(T, alloc, bytes),
     }
 }
 
 fn sendKind(to: Pid, kind: MsgKind, value: anytype) bool {
     const node = lookupNode(to.node) orelse return false;
-    const bytes = edf.encode(node.alloc, value) catch return false;
-    const me = currentPid(node);
-    return node.enqueue(to, .{ .kind = kind, .from = me, .to = to, .payload = .{ .bytes = bytes } });
+    var buf = node.encodeValue(value) catch return false;
+    if (node.onScheduler()) {
+        const msg = node.newMsg(kind, currentPid(node), to, 0, buf.bytes, buf.lease) orelse {
+            buf.release(node);
+            return false;
+        };
+        return node.enqueueMsgLocal(to, msg);
+    }
+    const env = Envelope{ .kind = kind, .from = currentPid(node), .to = to, .payload = if (buf.bytes.len > 0) .{ .bytes = buf.bytes } else .none };
+    return node.enqueue(to, env);
 }
 
-/// Asynchronous `send`: delivered to handle_info.
 pub fn send(to: Pid, value: anytype) bool {
     return sendKind(to, .send, value);
 }
 
-/// Asynchronous `cast`: delivered to handle_cast.
 pub fn cast(to: Pid, value: anytype) bool {
     return sendKind(to, .cast, value);
 }
 
-/// Synchronous `call`: send a request and wait for the reply, decoded into
-/// ReplyT allocated with `alloc`.
 pub fn call(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const node = lookupNode(to.node) orelse return error.NoProcess;
-    const bytes = try edf.encode(node.alloc, req);
-    var reply_payload = try node.callPayload(currentPid(node), to, .{ .bytes = bytes }, timeout_ms);
-    defer reply_payload.deinit(node.alloc);
-    switch (reply_payload) {
+    const buf = try node.encodeValue(req);
+    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms);
+    defer resp.release(node);
+    switch (resp.payload) {
         .none => return error.NoProcess,
         .bytes => |b| return try edf.decode(ReplyT, alloc, b),
     }
 }
 
-/// Reply to the call carried by `env`.
 pub fn reply(env: *const Envelope, value: anytype) bool {
     const node: *Node = if (current_proc) |p| p.node else (lookupNode(env.from.node) orelse return false);
     return node.sendReply(env.from, env.ref, value);
 }
 
-/// send/cast to a registered name on another node through `node`'s dist manager.
 pub fn sendByName(node: *Node, remote_node: u32, name: []const u8, kind: MsgKind, value: anytype) bool {
+    if (remote_node == node.id) {
+        const pid = node.whereis(name) orelse return false;
+        return sendKind(pid, kind, value);
+    }
     const bytes = edf.encode(node.alloc, value) catch return false;
     return node.dist.sendNameEnvelope(remote_node, name, kind, currentPid(node), 0, .{ .bytes = bytes });
 }
 
-/// Synchronous call to a registered name on another node.
 pub fn callByName(node: *Node, remote_node: u32, name: []const u8, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
-    const bytes = try edf.encode(node.alloc, req);
-    var reply_payload = try node.callPayloadTo(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, .{ .bytes = bytes }, timeout_ms);
-    defer reply_payload.deinit(node.alloc);
-    switch (reply_payload) {
+    const buf = try node.encodeValue(req);
+    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms);
+    defer resp.release(node);
+    switch (resp.payload) {
         .none => return error.NoProcess,
         .bytes => |b| return try edf.decode(ReplyT, alloc, b),
     }
 }
-

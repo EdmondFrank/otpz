@@ -180,14 +180,15 @@ test "runtime: call timeout" {
             _ = args;
             return .{};
         }
-        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(u32) {
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(void) {
             _ = state;
             _ = ctx;
             _ = from;
             _ = ref;
             _ = req;
-            sleepMs(200);
-            return .{ .reply = 1 };
+            // Never reply: under the cooperative scheduler a handler that
+            // blocks the scheduler thread would starve the timeout itself.
+            return .noreply;
         }
     };
     const SlowSrv = gen_server.Server(Slow);

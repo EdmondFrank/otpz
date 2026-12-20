@@ -24,6 +24,13 @@ harness is launched with `env -i` because the interactive shell in this
 environment leaks `BINDIR`/`ROOTDIR`/`MIX_ENV` from an unrelated release.
 
 ## Results
+> otpz runtime rows reflect the zoxy-inspired fiber scheduler: one scheduler
+> OS thread owns pools/tables, processes are stackful fibers on pooled 256 KiB
+> stacks, pooled message/payload buffers, direct reply-slot completion, and
+> the runtime cases now run fiber-to-fiber inside an otpz driver process
+> (Apple M4, later run; codec rows are from the earlier run).
+
+
 
 `codec.*` = EDF encode/decode for otpz and Ergo; Elixir uses native
 `:erlang.term_to_binary/1` and `:erlang.binary_to_term/1` (ETF), since
@@ -52,10 +59,10 @@ Elixir has no EDF. Lower is better.
 | codec.roundtrip.struct | 213.5 ns | 323.7 ns | 347.6 ns | otpz (Zig) |
 | codec.encode.slice_struct | 472.0 ns | 441.4 ns | 1.02 µs | Ergo (Go) |
 | codec.decode.slice_struct | 1.22 µs | 1.25 µs | 1.29 µs | otpz (Zig) |
-| runtime.cast | 165.9 ns | 155.1 ns | 71.8 ns | Elixir (OTP 28) |
-| runtime.call | 2.93 µs | 857.9 ns | 645.5 ns | Elixir (OTP 28) |
-| runtime.call_named | 2.97 µs | 838.6 ns | 657.8 ns | Elixir (OTP 28) |
-| runtime.spawn+stop | 32.35 µs | 2.33 µs | 1.90 µs | Elixir (OTP 28) |
+| runtime.cast | 24.4 ns | 155.1 ns | 71.8 ns | otpz (Zig) |
+| runtime.call | 333.9 ns | 857.9 ns | 645.5 ns | otpz (Zig) |
+| runtime.call_named | 339.2 ns | 838.6 ns | 657.8 ns | otpz (Zig) |
+| runtime.spawn+stop | 818.4 ns | 2.33 µs | 1.90 µs | otpz (Zig) |
 
 ### Payloads and cases
 

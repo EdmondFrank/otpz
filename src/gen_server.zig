@@ -226,9 +226,9 @@ pub fn Server(comptime Impl: type) type {
             const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             self.ctx.proc = p;
             self.ctx.node = p.node;
-            var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
+            _ = p.arena_state.reset(.retain_capacity);
+            defer _ = p.arena_state.reset(.retain_capacity);
+            const arena = p.arena_state.allocator();
 
             switch (env.kind) {
                 .call => {
