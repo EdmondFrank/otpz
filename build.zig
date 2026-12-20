@@ -46,6 +46,10 @@ pub fn build(b: *std.Build) void {
         .{ .step = "run-ping-pong", .file = "examples/ping_pong.zig", .exe = "otpz-ping-pong", .desc = "Run the ping-pong gen_server example" },
         .{ .step = "run-supervisor-tree", .file = "examples/supervisor_tree.zig", .exe = "otpz-supervisor-tree", .desc = "Run the nested supervisor tree example" },
         .{ .step = "run-distributed", .file = "examples/distributed.zig", .exe = "otpz-distributed", .desc = "Run the two-node distribution example" },
+        .{ .step = "run-tour-01", .file = "examples/tour/01_first_actor.zig", .exe = "otpz-tour-01", .desc = "Tour 01: first actor (async send, sync call, registered name)" },
+        .{ .step = "run-tour-02", .file = "examples/tour/02_supervision.zig", .exe = "otpz-tour-02", .desc = "Tour 02: supervision, crash restart and restart intensity" },
+        .{ .step = "run-tour-03", .file = "examples/tour/03_application.zig", .exe = "otpz-tour-03", .desc = "Tour 03: application with env, supervisor and results collector" },
+        .{ .step = "run-tour-04", .file = "examples/tour/04_network.zig", .exe = "otpz-tour-04", .desc = "Tour 04: two nodes, remote call/send by name" },
     };
     for (examples) |ex| {
         const mod = b.createModule(.{

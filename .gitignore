@@ -3,3 +3,4 @@
 .zig-cache/
 zig-out/
 bench/compare/out/
+tour03-results.log

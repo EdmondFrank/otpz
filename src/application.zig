@@ -338,7 +338,7 @@ fn startApp(node: *Node, ctrl: *Controller, app: App) !void {
     }
     for (app.env) |e| putEnvLocked(ctrl, e.key, e.value) catch {};
     ctrl.mu.unlock(io);
-    node.log.info("application {s} started (top {any})", .{ app.name, top });
+    node.log.info("application {s} started (top {f})", .{ app.name, top });
 }
 
 /// Start `apps` in order, honouring `deps` between them. Applications already

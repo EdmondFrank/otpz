@@ -113,6 +113,35 @@ zig build run-supervisor-tree # nested supervisors + simple_one_for_one pool
 zig build run-distributed     # two nodes: handshake, call/cast by name, remote pid
 ```
 
+### Guided tour (aligned with ergo-services/examples)
+
+A four-step tour mirroring the [Ergo examples tour](https://github.com/ergo-services/examples/tree/master/tour):
+
+```
+zig build run-tour-01   # first actor: async send, sync call, registered name
+zig build run-tour-02   # supervision: crash restart, name survives, restart intensity
+zig build run-tour-03   # application: env, supervisor, results collector, graceful stop
+zig build run-tour-04   # two nodes: remote call/send by name, immediate failure on disconnect
+```
+
+- `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
+  asynchronously (`handle_info`) and a synchronous `stats` call; cooperative
+  `runtime.sleep` keeps the worker "busy" without blocking other processes.
+- `02_supervision` — a task with `items == 0` fails (`error.DivideByZero`,
+  the Zig equivalent of Ergo's divide-by-zero panic); the supervisor restarts
+  the worker under the same name with fresh state, then exceeds its restart
+  budget (5 restarts in 5 s).
+- `03_application` — the `taskrunner` application (`application.App`) with
+  env config, a supervised results collector that owns `tour03-results.log`
+  for the app's lifetime, worker-crash isolation and `application.stop`.
+- `04_network` — the same app on a `runner` node and a client node calling
+  and sending by registered name over `dist`; after the runner goes away,
+  sends fail immediately and calls return `NoProcess` after microseconds.
+
+`gen_server` behaviours may declare `init_ctx(alloc, ctx, args) !State`
+instead of `init(alloc, args)` to get a process `Context` during start (used
+here to register the process name and to open the results collector's file).
+
 ## Caveats / out of scope
 
 - Messages must be EDF-serializable. Pass typed values to `call`/`send`

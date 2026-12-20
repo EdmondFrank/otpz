@@ -188,6 +188,7 @@ const Timer = struct {
     deadline_ns: i96 = 0,
     ptr: ?*anyopaque = null,
     pending: bool = true,
+    kind: enum { call, wait_dead, sleep } = .call,
     heap_index: usize = std.math.maxInt(usize),
 };
 
@@ -197,7 +198,12 @@ const WaitDeadReq = struct {
     next: ?*WaitDeadReq = null,
     linked: bool = false,
     timed_out: bool = false,
-    timer: Timer = .{ .pending = false },
+    timer: Timer = .{ .pending = false, .kind = .wait_dead },
+};
+
+const SleepReq = struct {
+    proc: *Proc,
+    timer: Timer = .{ .kind = .sleep },
 };
 
 const Msg = struct {
@@ -1468,25 +1474,37 @@ pub const Node = struct {
         while (self.timers.items.len > 0 and self.timers.items[0].deadline_ns <= now) {
             const t = self.timers.items[0];
             self.detachTimer(t);
-            if (t.pending) {
-                const slot: *PendingCall = @ptrCast(@alignCast(t.ptr.?));
-                if (self.pending.fetchRemove(slot.ref)) |kv| {
-                    if (kv.value == slot) {
-                        _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
-                        self.completeSlotError(slot, error.Timeout);
+            switch (t.kind) {
+                .call => {
+                    if (t.pending) {
+                        const slot: *PendingCall = @ptrCast(@alignCast(t.ptr.?));
+                        if (self.pending.fetchRemove(slot.ref)) |kv| {
+                            if (kv.value == slot) {
+                                _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
+                                self.completeSlotError(slot, error.Timeout);
+                            }
+                        }
                     }
-                }
-            } else {
-                const req: *WaitDeadReq = @ptrCast(@alignCast(t.ptr.?));
-                req.timed_out = true;
-                if (req.linked) {
-                    if (self.procs.get(req.target.id)) |tp| removeDeathWaiter(tp, req);
-                    req.linked = false;
-                }
-                if (req.proc.state == .waiting_call) {
-                    req.proc.state = .runnable;
-                    self.pushRun(req.proc);
-                }
+                },
+                .wait_dead => {
+                    const req: *WaitDeadReq = @ptrCast(@alignCast(t.ptr.?));
+                    req.timed_out = true;
+                    if (req.linked) {
+                        if (self.procs.get(req.target.id)) |tp| removeDeathWaiter(tp, req);
+                        req.linked = false;
+                    }
+                    if (req.proc.state == .waiting_call) {
+                        req.proc.state = .runnable;
+                        self.pushRun(req.proc);
+                    }
+                },
+                .sleep => {
+                    const req: *SleepReq = @ptrCast(@alignCast(t.ptr.?));
+                    if (req.proc.state == .waiting_call) {
+                        req.proc.state = .runnable;
+                        self.pushRun(req.proc);
+                    }
+                },
             }
         }
     }
@@ -1726,6 +1744,29 @@ fn removeDeathWaiter(p: *Proc, req: *WaitDeadReq) void {
     }
 }
 
+/// Cooperative sleep for process fibers: suspends the calling process and
+/// resumes it after `ms` milliseconds, letting other processes run meanwhile.
+/// Outside a process (or off the scheduler) it falls back to a blocking sleep.
+pub fn sleep(node: *Node, ms: u64) void {
+    if (ms == 0) return;
+    if (current_proc) |p| {
+        if (p.node == node and node.onScheduler()) {
+            var req = SleepReq{ .proc = p, .timer = .{
+                .deadline_ns = nowNs(node) + @as(i96, @intCast(ms)) * std.time.ns_per_ms,
+                .kind = .sleep,
+            } };
+            req.timer.ptr = @ptrCast(&req);
+            node.pushTimer(&req.timer);
+            if (req.timer.heap_index != std.math.maxInt(usize)) {
+                p.state = .waiting_call;
+                fiber.switchContext(&p.ctx, &node.sched_ctx);
+            }
+            return;
+        }
+    }
+    std.Io.sleep(node.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
 pub fn waitDead(node: *Node, pid: Pid, timeout_ms: u64) bool {
     if (current_proc) |p| {
         if (p.node == node and node.onScheduler()) return waitDeadFiber(node, p, pid, timeout_ms);
@@ -1752,7 +1793,7 @@ fn waitDeadFiber(node: *Node, p: *Proc, pid: Pid, timeout_ms: u64) bool {
         req.next = target.death_waiters;
         target.death_waiters = &req;
         if (deadline) |d| {
-            req.timer = .{ .deadline_ns = d, .ptr = @ptrCast(&req), .pending = false };
+            req.timer = .{ .deadline_ns = d, .ptr = @ptrCast(&req), .pending = false, .kind = .wait_dead };
             node.pushTimer(&req.timer);
         }
         p.state = .waiting_call;

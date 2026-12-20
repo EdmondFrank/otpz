@@ -9,6 +9,8 @@
 //!         pub const Reply = i64;
 //!         pub const Args = void;
 //!         pub fn init(alloc: Allocator, args: Args) !State { ... }
+//!         // Optional: `init_ctx(alloc, ctx, args) !State` receives a Context so
+//!         // the process can register a name or use node facilities at start.
 //!         pub fn handle_call(state: *State, ctx: *Context, from: Pid, ref: Ref, req: Request) !CallAction(Reply) { ... }
 //!         pub fn handle_cast(state: *State, ctx: *Context, msg: Msg) !CastAction { ... }
 //!         pub fn handle_info(state: *State, ctx: *Context, from: Pid, msg: Msg) !CastAction { ... }
@@ -186,7 +188,11 @@ pub fn Server(comptime Impl: type) type {
         fn initFn(ctx_ptr: *anyopaque, p: *Proc) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             self.ctx = .{ .proc = p, .node = p.node };
-            self.state = try Impl.init(self.alloc, self.args);
+            if (@hasDecl(Impl, "init_ctx")) {
+                self.state = try Impl.init_ctx(self.alloc, &self.ctx, self.args);
+            } else {
+                self.state = try Impl.init(self.alloc, self.args);
+            }
         }
 
         fn destroyFn(ctx_ptr: *anyopaque, alloc: Allocator) void {

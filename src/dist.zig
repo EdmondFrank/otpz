@@ -109,6 +109,11 @@ pub const Manager = struct {
         return p;
     }
 
+    /// Whether a live connection to `remote_node` is currently registered.
+    pub fn connected(self: *Manager, remote_node: u32) bool {
+        return self.findPeer(remote_node) != null;
+    }
+
     fn registerPeer(self: *Manager, peer: *Peer) ?*Peer {
         const node = self.node;
         self.mu.lockUncancelable(node.io);
