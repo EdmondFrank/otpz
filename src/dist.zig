@@ -77,13 +77,21 @@ pub const Manager = struct {
         const node = self.node;
         const io = node.io;
         self.accept_running.store(false, .release);
+        // On Linux, closing a listening socket does not unblock a thread stuck
+        // in accept(), so wake the accept loop with a throwaway connection.
+        var wake: ?net.Stream = null;
         if (self.server) |*srv| {
-            srv.deinit(io);
-            self.server = null;
+            const addr = wakeAddress(srv.socket.address);
+            wake = addr.connect(io, .{ .mode = .stream }) catch null;
         }
         if (self.accept_thread) |t| {
             t.join();
             self.accept_thread = null;
+        }
+        if (wake) |s| s.close(io);
+        if (self.server) |*srv| {
+            srv.deinit(io);
+            self.server = null;
         }
         const plist = node.alloc.dupe(*Peer, self.peer_list.items) catch &[_]*Peer{};
         for (plist) |peer| self.peerClosed(peer);
@@ -428,6 +436,21 @@ pub const Manager = struct {
     }
 };
 
+/// Replace a wildcard bind address (0.0.0.0 / ::) with loopback so the
+/// manager can connect to its own listener to wake the accept loop.
+fn wakeAddress(addr: net.IpAddress) net.IpAddress {
+    return switch (addr) {
+        .ip4 => |a| if (std.mem.allEqual(u8, &a.bytes, 0))
+            .{ .ip4 = net.Ip4Address.loopback(a.port) }
+        else
+            addr,
+        .ip6 => |a| if (std.mem.allEqual(u8, &a.bytes, 0))
+            .{ .ip6 = net.Ip6Address.loopback(a.port) }
+        else
+            addr,
+    };
+}
+
 fn acceptLoop(self: *Manager) void {
     const io = self.node.io;
     while (self.accept_running.load(.acquire)) {
@@ -441,6 +464,10 @@ fn acceptLoop(self: *Manager) void {
             }
             break;
         };
+        if (!self.accept_running.load(.acquire)) {
+            stream.close(io);
+            break;
+        }
         const cc = self.node.alloc.create(ConnCtx) catch {
             stream.close(io);
             continue;
