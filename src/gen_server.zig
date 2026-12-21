@@ -133,6 +133,7 @@ pub fn Server(comptime Impl: type) type {
         args: Args = undefined,
         ctx: Context = undefined,
         alloc: Allocator,
+        initialized: bool = false,
 
         const vtable = runtime.Behavior.VTable{
             .init = initFn,
@@ -194,18 +195,21 @@ pub fn Server(comptime Impl: type) type {
             } else {
                 self.state = try Impl.init(self.alloc, self.args);
             }
+            self.initialized = true;
         }
 
         fn destroyFn(ctx_ptr: *anyopaque, alloc: Allocator) void {
             const self: *Self = @ptrCast(@alignCast(ctx_ptr));
-            if (@hasDecl(Impl, "deinit")) Impl.deinit(&self.state, alloc);
+            if (self.initialized and @hasDecl(Impl, "deinit")) Impl.deinit(&self.state, alloc);
             alloc.destroy(self);
         }
 
+        // OTP semantics: terminate/2 is not called when init/1 failed, and the
+        // state is undefined in that case, so neither may touch it.
         fn terminateFn(ctx_ptr: *anyopaque, p: *Proc, reason: ExitReason) void {
             const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             _ = p;
-            if (@hasDecl(Impl, "terminate")) Impl.terminate(&self.state, reason);
+            if (self.initialized and @hasDecl(Impl, "terminate")) Impl.terminate(&self.state, reason);
         }
 
         fn handleExitFn(ctx_ptr: *anyopaque, p: *Proc, from: Pid, reason: ExitReason) anyerror!void {

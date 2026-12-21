@@ -1307,6 +1307,50 @@ test "gen_server: sendMsg -> handle_info, cast -> handle_cast, terminate on stop
     try std.testing.expectEqual(ExitReason.Kind.crash, shared.term_kind);
 }
 
+const FailInit = struct {
+    pub const State = struct { touched: *std.atomic.Value(bool) };
+    pub const Args = *std.atomic.Value(bool);
+    pub const Reply = void;
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        _ = args;
+        return error.InitFailed;
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(Reply) {
+        _ = state;
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        _ = req;
+        return .noreply;
+    }
+
+    pub fn terminate(state: *State, reason: ExitReason) void {
+        _ = reason;
+        state.touched.store(true, .release);
+    }
+
+    pub fn deinit(state: *State, alloc: std.mem.Allocator) void {
+        _ = alloc;
+        state.touched.store(true, .release);
+    }
+};
+const FailInitSrv = gen_server.Server(FailInit);
+
+test "gen_server: failed init skips terminate and deinit" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-init-fail");
+    defer node.deinit();
+
+    var touched = std.atomic.Value(bool).init(false);
+    const pid = try FailInitSrv.start(node, &touched, .{ .name = "fail-init" });
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+    try std.testing.expect(!touched.load(.acquire));
+}
+
 test "gen_server: call fails with NoProcess when target crashes in handler" {
     const ta = std.testing.allocator;
     const node = try makeTestNode(ta, "test-call-crash");
