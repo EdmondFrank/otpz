@@ -170,6 +170,5 @@ pub fn main(init: std.process.Init) !void {
         if (elapsed % 5 == 0) node.log.info("demo heartbeat {d}s: ticks={d}", .{ elapsed, (WorkerSrv.call(node, worker, Worker.Request.stats, 1000) catch 0) });
     }
 
-    server.deinit();
     try application.stop(node, "obs_demo", 3000);
 }

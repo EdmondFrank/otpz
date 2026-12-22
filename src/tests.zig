@@ -3673,3 +3673,18 @@ test "runtime: lazy stack pool, per-spawn stacks and max_procs" {
     waitDead(tiny, a);
     waitDead(tiny, b);
 }
+
+test "observer: Server.start/deinit lifecycle under testing allocator" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-observer-lifecycle");
+    defer node.deinit();
+
+    // Start and stop twice on the same address: listener release, accept
+    // thread join and ring-buffer bookkeeping must all be leak-free and
+    // restartable under std.testing.allocator.
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        const srv = try otp.observer.Server.start(node, .{ .listen = "127.0.0.1:49430" });
+        srv.deinit();
+    }
+}
