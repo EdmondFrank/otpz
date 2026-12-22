@@ -42,7 +42,11 @@ implemented and tested (typed states/events, enter/terminate callbacks,
 state/event timeouts, continue, deferred replies). Phase 2 (`src/supervisor.zig`)
 is implemented and tested: dynamic child specs by id (start/terminate/restart/
 delete), `auto_shutdown`, significant children, enforced `shutdown_ms` kill
-paths, and inspect/observer tree metadata; Phases 3-5 below remain.
+paths, and inspect/observer tree metadata. Phase 3 (`src/application.zig`) is
+implemented and tested: start phases and lifecycle hooks, included applications
+with cycle detection and direct-stop guard, layered env (runtime > config >
+defaults), topological `ensureAllStarted`, failure rollback, and node-shutdown
+hooks in reverse start order; Phases 4-5 below remain.
 
 ## Next milestone design — v0.2.0 Behaviours & supervision
 

@@ -570,6 +570,11 @@ pub const AppInfo = struct {
     top: ?Pid,
     deps: []const []const u8,
     env: []const application.EnvEntry,
+    effective_env: []const application.EnvEntry,
+    included: []const []const u8,
+    included_by: ?[]const u8,
+    phases_completed: u32,
+    phases_total: u32,
     members: u32,
     processes: u32,
 };
@@ -626,6 +631,11 @@ fn collectApps(n: *Node, p: *anyopaque) void {
             .top = s.top,
             .deps = s.deps,
             .env = s.env,
+            .effective_env = s.effective_env,
+            .included = s.included,
+            .included_by = s.included_by,
+            .phases_completed = s.phases_completed,
+            .phases_total = s.phases_total,
             .members = s.members,
             .processes = countSubtree(n, s.top),
         }) catch |err| {

@@ -302,7 +302,7 @@ async function openProcess(pid) {
 async function renderApplications() {
   const apps = await api('/api/applications');
   const rows = apps.map(a => `<tr>
-    <td>${esc(a.name)}</td><td>${esc(a.state)}</td><td>${esc(a.start_type)}</td><td>${esc(a.version)}</td>
+    <td>${esc(a.name)}${a.included_by ? ` <span class="pill">included by ${esc(a.included_by)}</span>` : ''}${a.included && a.included.length ? ` <span class="pill">includes ${a.included.map(esc).join(',')}</span>` : ''}${a.phases_total ? ` <span class="pill">phases ${a.phases_completed}/${a.phases_total}</span>` : ''}</td><td>${esc(a.state)}</td><td>${esc(a.start_type)}</td><td>${esc(a.version)}</td>
     <td>${a.members}</td><td>${a.processes}</td><td>${esc(a.top || '-')}</td>
     <td>${a.top ? `<button class="act tree-btn" data-app="${esc(a.name)}">tree</button>` : ''}</td>
     <td>${can('manage.app_stop') && a.state === 'running' ? `<button class="act stop-btn" data-app="${esc(a.name)}">stop</button>` : ''}</td>

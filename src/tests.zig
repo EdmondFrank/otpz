@@ -954,6 +954,129 @@ test "supervisor: auto_shutdown any_significant and all_significant" {
 
 const application = otp.application;
 
+fn freeAppInfos(alloc: std.mem.Allocator, apps: []application.AppInfo) void {
+    for (apps) |ai| {
+        alloc.free(ai.name);
+        alloc.free(ai.description);
+        alloc.free(ai.version);
+        for (ai.included) |s| alloc.free(s);
+        if (ai.included.len > 0) alloc.free(ai.included);
+        if (ai.included_by) |s| alloc.free(s);
+        for (ai.effective_env) |e| {
+            alloc.free(e.key);
+            alloc.free(e.value);
+        }
+        if (ai.effective_env.len > 0) alloc.free(ai.effective_env);
+    }
+    alloc.free(apps);
+}
+
+fn findEnv(entries: []const application.EnvEntry, key: []const u8) ?[]const u8 {
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.key, key)) return e.value;
+    }
+    return null;
+}
+
+fn expectEvents(log: *const AppLog, expected: []const []const u8) !void {
+    const got = log.items();
+    try std.testing.expectEqual(expected.len, got.len);
+    for (expected, 0..) |e, i| {
+        try std.testing.expectEqualStrings(e, got[i]);
+    }
+}
+
+const AppLog = struct {
+    events: [64][]const u8 = undefined,
+    len: usize = 0,
+    top: ?Pid = null,
+    top_alive_in_prep: bool = false,
+    top_dead_in_stop: bool = false,
+    state_value: i64 = 0,
+
+    fn push(self: *AppLog, ev: []const u8) void {
+        if (self.len < self.events.len) {
+            self.events[self.len] = ev;
+            self.len += 1;
+        }
+    }
+    fn items(self: *const AppLog) []const []const u8 {
+        return self.events[0..self.len];
+    }
+};
+
+const PhaseArgs = struct {
+    log: *AppLog,
+    label: []const u8,
+    fail: bool = false,
+};
+
+fn probePhaseRun(node: *Node, app: *const application.App, args: ?*const anyopaque) anyerror!void {
+    _ = node;
+    _ = app;
+    const pa: *const PhaseArgs = @ptrCast(@alignCast(args.?));
+    pa.log.push(pa.label);
+    if (pa.fail) return error.PhaseFailed;
+}
+
+fn probeHookStart(node: *Node, app: *const application.App, ctx: ?*anyopaque) anyerror!application.StartResult {
+    _ = app;
+    const log: *AppLog = @ptrCast(@alignCast(ctx.?));
+    log.push("start");
+    const top = try CounterSrv.start(node, .{ .start = 7 }, .{});
+    log.top = top;
+    log.state_value = 7;
+    return .{ .top = top, .state = @ptrCast(&log.state_value) };
+}
+
+fn probeHookPrepStop(node: *Node, app: *const application.App, state: ?*anyopaque, ctx: ?*anyopaque) anyerror!void {
+    _ = app;
+    const log: *AppLog = @ptrCast(@alignCast(ctx.?));
+    log.push("prep_stop");
+    if (state) |s| {
+        const v: *i64 = @ptrCast(@alignCast(s));
+        log.state_value = v.*;
+    }
+    if (log.top) |t| log.top_alive_in_prep = node.isAlive(t);
+}
+
+fn probeHookStop(node: *Node, app: *const application.App, state: ?*anyopaque, ctx: ?*anyopaque) anyerror!void {
+    _ = app;
+    const log: *AppLog = @ptrCast(@alignCast(ctx.?));
+    log.push("stop");
+    if (state) |s| {
+        const v: *i64 = @ptrCast(@alignCast(s));
+        log.state_value = v.*;
+    }
+    if (log.top) |t| log.top_dead_in_stop = !node.isAlive(t);
+}
+
+fn hookPrepStopName(node: *Node, app: *const application.App, state: ?*anyopaque, ctx: ?*anyopaque) anyerror!void {
+    _ = node;
+    _ = state;
+    const log: *AppLog = @ptrCast(@alignCast(ctx.?));
+    log.push(app.name);
+}
+
+const ShutdownCtx = struct {
+    prep: AppLog = .{},
+    stop: AppLog = .{},
+};
+
+fn shutdownPrep(node: *Node, app: *const application.App, state: ?*anyopaque, ctx: ?*anyopaque) anyerror!void {
+    _ = node;
+    _ = state;
+    const c: *ShutdownCtx = @ptrCast(@alignCast(ctx.?));
+    c.prep.push(app.name);
+}
+
+fn shutdownStop(node: *Node, app: *const application.App, state: ?*anyopaque, ctx: ?*anyopaque) anyerror!void {
+    _ = node;
+    _ = state;
+    const c: *ShutdownCtx = @ptrCast(@alignCast(ctx.?));
+    c.stop.push(app.name);
+}
+
 test "application: ensure_all_started, deps, env, stop" {
     const ta = std.testing.allocator;
     const node = try makeTestNode(ta, "test-app");
@@ -1002,14 +1125,7 @@ test "application: ensure_all_started, deps, env, stop" {
 
     // which_applications
     const apps = try application.whichApplications(node, ta);
-    defer {
-        for (apps) |ai| {
-            ta.free(ai.name);
-            ta.free(ai.description);
-            ta.free(ai.version);
-        }
-        ta.free(apps);
-    }
+    defer freeAppInfos(ta, apps);
     try std.testing.expectEqual(@as(usize, 2), apps.len);
 
     // Child of worker_app works and is restarted by the app's supervisor.
@@ -1968,14 +2084,7 @@ test "application: temporary death isolated, idempotent start, env and introspec
     try std.testing.expect(application.getEnv(node, "MISSING", ta) == null);
 
     const apps = try application.whichApplications(node, ta);
-    defer {
-        for (apps) |ai| {
-            ta.free(ai.name);
-            ta.free(ai.description);
-            ta.free(ai.version);
-        }
-        ta.free(apps);
-    }
+    defer freeAppInfos(ta, apps);
     try std.testing.expectEqual(@as(usize, 1), apps.len);
     try std.testing.expectEqualStrings("temp_app", apps[0].name);
     try std.testing.expectEqualStrings("temp test", apps[0].description);
@@ -2043,6 +2152,250 @@ test "application: transitive dependencies start in order" {
     try application.stop(node, "db", 3000);
     try application.stop(node, "core", 3000);
     try std.testing.expect(!application.isRunning(node, "core"));
+}
+
+test "application: phases, custom hooks, prep_stop/stop ordering and rollback" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-hooks");
+    defer node.deinit();
+
+    var log: AppLog = .{};
+    var p1_args = PhaseArgs{ .log = &log, .label = "p1" };
+    var p2_args = PhaseArgs{ .log = &log, .label = "p2" };
+    const phases = [_]application.Phase{
+        .{ .name = "p1", .args = &p1_args, .run = probePhaseRun },
+        .{ .name = "p2", .args = &p2_args, .run = probePhaseRun },
+    };
+    const hooks = application.Hooks{
+        .ctx = @ptrCast(&log),
+        .start = probeHookStart,
+        .prep_stop = probeHookPrepStop,
+        .stop = probeHookStop,
+    };
+    const app = application.App{
+        .name = "hook_app",
+        .phases = &phases,
+        .hooks = hooks,
+    };
+    try application.start(node, app);
+    try std.testing.expect(application.isRunning(node, "hook_app"));
+    const top = application.info(node, "hook_app").?.top.?;
+    try std.testing.expect(log.top.?.eql(top));
+    const info = application.info(node, "hook_app").?;
+    try std.testing.expectEqual(@as(u32, 2), info.phases_completed);
+    try std.testing.expectEqual(@as(u32, 2), info.phases_total);
+    try expectEvents(&log, &.{ "start", "p1", "p2" });
+    try application.stop(node, "hook_app", 3000);
+    try std.testing.expect(!application.isRunning(node, "hook_app"));
+    try std.testing.expect(!node.isAlive(top));
+    try expectEvents(&log, &.{ "start", "p1", "p2", "prep_stop", "stop" });
+    try std.testing.expect(log.top_alive_in_prep);
+    try std.testing.expect(log.top_dead_in_stop);
+    try std.testing.expectEqual(@as(i64, 7), log.state_value);
+    try std.testing.expectEqual(application.AppState.loaded, application.info(node, "hook_app").?.state);
+
+    var flog: AppLog = .{};
+    var f1_args = PhaseArgs{ .log = &flog, .label = "f1" };
+    var f2_args = PhaseArgs{ .log = &flog, .label = "f2", .fail = true };
+    var f3_args = PhaseArgs{ .log = &flog, .label = "f3" };
+    const fphases = [_]application.Phase{
+        .{ .name = "f1", .args = &f1_args, .run = probePhaseRun },
+        .{ .name = "f2", .args = &f2_args, .run = probePhaseRun },
+        .{ .name = "f3", .args = &f3_args, .run = probePhaseRun },
+    };
+    const fhooks = application.Hooks{
+        .ctx = @ptrCast(&flog),
+        .start = probeHookStart,
+        .prep_stop = probeHookPrepStop,
+        .stop = probeHookStop,
+    };
+    const fail_app = application.App{
+        .name = "fail_app",
+        .phases = &fphases,
+        .hooks = fhooks,
+    };
+    try std.testing.expectError(error.PhaseFailed, application.start(node, fail_app));
+    try std.testing.expect(!application.isRunning(node, "fail_app"));
+    try std.testing.expectEqual(application.AppState.loaded, application.info(node, "fail_app").?.state);
+    try std.testing.expectEqual(@as(u32, 0), application.info(node, "fail_app").?.phases_completed);
+    if (flog.top) |ftop| try std.testing.expect(!node.isAlive(ftop));
+    try expectEvents(&flog, &.{ "start", "f1", "f2", "prep_stop", "stop" });
+}
+
+test "application: included apps start/stop order, direct stop guard and cycles" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-included");
+    defer node.deinit();
+
+    var start_log: AppLog = .{};
+    var stop_log: AppLog = .{};
+    var inc1_phase_args = PhaseArgs{ .log = &start_log, .label = "inc1" };
+    var inc2_phase_args = PhaseArgs{ .log = &start_log, .label = "inc2" };
+    var parent_phase_args = PhaseArgs{ .log = &start_log, .label = "parent" };
+    const inc1_phases = [_]application.Phase{.{ .name = "p", .args = &inc1_phase_args, .run = probePhaseRun }};
+    const inc2_phases = [_]application.Phase{.{ .name = "p", .args = &inc2_phase_args, .run = probePhaseRun }};
+    const parent_phases = [_]application.Phase{.{ .name = "p", .args = &parent_phase_args, .run = probePhaseRun }};
+    const hooks = application.Hooks{
+        .ctx = @ptrCast(&stop_log),
+        .prep_stop = hookPrepStopName,
+    };
+    const inc1 = application.App{ .name = "inc1", .phases = &inc1_phases, .hooks = hooks };
+    const inc2 = application.App{ .name = "inc2", .phases = &inc2_phases, .hooks = hooks };
+    const parent = application.App{
+        .name = "parent",
+        .included = &.{ "inc1", "inc2" },
+        .phases = &parent_phases,
+        .hooks = hooks,
+    };
+    try application.ensureAllStarted(node, &.{ parent, inc2, inc1 });
+    try std.testing.expect(application.isRunning(node, "parent"));
+    try std.testing.expect(application.isRunning(node, "inc1"));
+    try std.testing.expect(application.isRunning(node, "inc2"));
+    try expectEvents(&start_log, &.{ "inc1", "inc2", "parent" });
+    const pinfo = application.info(node, "parent").?;
+    try std.testing.expectEqual(@as(usize, 2), pinfo.included.len);
+    try std.testing.expectEqualStrings("parent", application.info(node, "inc1").?.included_by.?);
+    try std.testing.expectEqualStrings("parent", application.info(node, "inc2").?.included_by.?);
+
+    try std.testing.expectError(error.IncludedApplication, application.stop(node, "inc1", 2000));
+    try std.testing.expect(application.isRunning(node, "inc1"));
+
+    try application.stop(node, "parent", 3000);
+    try std.testing.expect(!application.isRunning(node, "parent"));
+    try std.testing.expect(!application.isRunning(node, "inc1"));
+    try std.testing.expect(!application.isRunning(node, "inc2"));
+    try expectEvents(&stop_log, &.{ "parent", "inc2", "inc1" });
+    try std.testing.expect(application.info(node, "inc1").?.included_by == null);
+
+    const cyc_a = application.App{ .name = "cyc_a", .included = &.{"cyc_b"} };
+    const cyc_b = application.App{ .name = "cyc_b", .included = &.{"cyc_a"} };
+    try std.testing.expectError(error.CircularDependency, application.ensureAllStarted(node, &.{ cyc_a, cyc_b }));
+    const cyc_self = application.App{ .name = "cyc_self", .included = &.{"cyc_self"} };
+    try std.testing.expectError(error.CircularDependency, application.ensureAllStarted(node, &.{cyc_self}));
+    try std.testing.expect(!application.isRunning(node, "cyc_a"));
+    try std.testing.expect(!application.isRunning(node, "cyc_self"));
+}
+
+test "application: layered env precedence, snapshot effective env and legacy env" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-env");
+    defer node.deinit();
+
+    const app = application.App{
+        .name = "env_app",
+        .env = &.{
+            .{ .key = "A", .value = "default_a" },
+            .{ .key = "B", .value = "default_b" },
+            .{ .key = "C", .value = "default_c" },
+            .{ .key = "ONLY", .value = "yes" },
+        },
+    };
+    try application.loadConfig(node, &.{
+        .{ .app = "env_app", .key = "B", .value = "config_b" },
+        .{ .app = "env_app", .key = "C", .value = "config_c" },
+        .{ .app = "env_app", .key = "A", .value = "config_a" },
+    });
+    try application.setAppEnv(node, "env_app", "C", "runtime_c", .runtime);
+    try application.setAppEnv(node, "env_app", "R", "runtime_r", .runtime);
+
+    const a = application.getAppEnv(node, "env_app", "A", ta).?;
+    defer ta.free(a);
+    try std.testing.expectEqualStrings("config_a", a);
+    const b = application.getAppEnv(node, "env_app", "B", ta).?;
+    defer ta.free(b);
+    try std.testing.expectEqualStrings("config_b", b);
+    const c = application.getAppEnv(node, "env_app", "C", ta).?;
+    defer ta.free(c);
+    try std.testing.expectEqualStrings("runtime_c", c);
+    const rv = application.getAppEnv(node, "env_app", "R", ta).?;
+    defer ta.free(rv);
+    try std.testing.expectEqualStrings("runtime_r", rv);
+    try std.testing.expect(application.getAppEnv(node, "env_app", "MISSING", ta) == null);
+
+    try application.start(node, app);
+    const only = application.getAppEnv(node, "env_app", "ONLY", ta).?;
+    defer ta.free(only);
+    try std.testing.expectEqualStrings("yes", only);
+    const la = application.getEnv(node, "A", ta).?;
+    defer ta.free(la);
+    try std.testing.expectEqualStrings("default_a", la);
+    try application.putEnv(node, "A", "global_a");
+    const la2 = application.getEnv(node, "A", ta).?;
+    defer ta.free(la2);
+    try std.testing.expectEqualStrings("global_a", la2);
+    const ra = application.getAppEnv(node, "env_app", "A", ta).?;
+    defer ta.free(ra);
+    try std.testing.expectEqualStrings("config_a", ra);
+
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    const snaps = try application.snapshot(node, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), snaps.len);
+    const s = snaps[0];
+    try std.testing.expectEqualStrings("env_app", s.name);
+    try std.testing.expectEqual(@as(usize, 0), s.included.len);
+    try std.testing.expect(s.included_by == null);
+    try std.testing.expectEqual(@as(usize, 4), s.env.len);
+    try std.testing.expectEqualStrings("runtime_c", findEnv(s.effective_env, "C").?);
+    try std.testing.expectEqualStrings("config_a", findEnv(s.effective_env, "A").?);
+    try std.testing.expectEqualStrings("runtime_r", findEnv(s.effective_env, "R").?);
+
+    const apps = try application.whichApplications(node, ta);
+    defer freeAppInfos(ta, apps);
+    try std.testing.expectEqual(@as(usize, 1), apps.len);
+    try std.testing.expectEqualStrings("runtime_c", findEnv(apps[0].effective_env, "C").?);
+    try application.stop(node, "env_app", 3000);
+}
+
+test "application: ensureAllStarted topological sort, idempotence and dep cycles" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-topo");
+    defer node.deinit();
+
+    var start_log: AppLog = .{};
+    var core_args = PhaseArgs{ .log = &start_log, .label = "core" };
+    var db_args = PhaseArgs{ .log = &start_log, .label = "db" };
+    var api_args = PhaseArgs{ .log = &start_log, .label = "api" };
+    const core_phases = [_]application.Phase{.{ .name = "p", .args = &core_args, .run = probePhaseRun }};
+    const db_phases = [_]application.Phase{.{ .name = "p", .args = &db_args, .run = probePhaseRun }};
+    const api_phases = [_]application.Phase{.{ .name = "p", .args = &api_args, .run = probePhaseRun }};
+    const core = application.App{ .name = "topo_core", .phases = &core_phases };
+    const db = application.App{ .name = "topo_db", .deps = &.{"topo_core"}, .phases = &db_phases };
+    const api = application.App{ .name = "topo_api", .deps = &.{"topo_db"}, .phases = &api_phases };
+
+    try application.ensureAllStarted(node, &.{ api, db, core });
+    try expectEvents(&start_log, &.{ "core", "db", "api" });
+    const api_top = application.info(node, "topo_api").?.top.?;
+    try application.ensureAllStarted(node, &.{ api, db, core });
+    try std.testing.expectEqual(@as(usize, 3), start_log.len);
+    try std.testing.expect(application.info(node, "topo_api").?.top.?.eql(api_top));
+
+    const da = application.App{ .name = "dep_a", .deps = &.{"dep_b"} };
+    const dbc = application.App{ .name = "dep_b", .deps = &.{"dep_a"} };
+    try std.testing.expectError(error.CircularDependency, application.ensureAllStarted(node, &.{ da, dbc }));
+
+    try application.stop(node, "topo_api", 3000);
+    try application.stop(node, "topo_db", 3000);
+    try application.stop(node, "topo_core", 3000);
+}
+
+test "application: node shutdown runs hooks in reverse start order" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-app-shutdown");
+    var sctx: ShutdownCtx = .{};
+    const hooks = application.Hooks{
+        .ctx = @ptrCast(&sctx),
+        .prep_stop = shutdownPrep,
+        .stop = shutdownStop,
+    };
+    const a = application.App{ .name = "shut_a", .hooks = hooks };
+    const b = application.App{ .name = "shut_b", .hooks = hooks };
+    try application.ensureAllStarted(node, &.{ a, b });
+    try std.testing.expect(application.isRunning(node, "shut_a"));
+    try std.testing.expect(application.isRunning(node, "shut_b"));
+    node.deinit();
+    try expectEvents(&sctx.prep, &.{ "shut_b", "shut_a" });
+    try expectEvents(&sctx.stop, &.{ "shut_b", "shut_a" });
 }
 
 // ---------------------------------------------------------------------------

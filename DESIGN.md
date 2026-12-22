@@ -62,9 +62,16 @@
   waits for death before replying. `auto_shutdown` stops the supervisor with
   reason `shutdown` when significant children terminate without being restarted.
 - **Applications**: a per-node controller process tracks records
-  (loaded/running/stopping), monitors each top supervisor, handles `stop`
-  synchronously via pending stop requests, keeps an env map and derives node
-  shutdown from `permanent`/`transient` app failures.
+  (loaded/starting/running/stopping), monitors each top supervisor, keeps the
+  global env map and per-app layered env (`runtime > config > App.env`
+  defaults), and derives node shutdown from `permanent`/`transient` failures.
+  Starts validate dependency/include graphs (cycles rejected), start included
+  apps in declaration order (as sibling supervisors under the controller),
+  run phases, and roll back started parts on failure. `ensureAllStarted`
+  topologically orders the supplied apps. Stops run `prep_stop` once, stop and
+  wait for the top process, run `stop`, then stop included apps in reverse
+  order; directly stopping an included app while its parent runs is rejected.
+  Node shutdown invokes `prep_stop`/`stop` best-effort in reverse start order.
 - **Events / pub-sub**: `events.Manager` tracks owned event names, local
   subscriber lists and remote consumer nodes. Local delivery fans out to
   subscriber mailboxes; distributed delivery shares one `event_sub` subscription
