@@ -5457,3 +5457,105 @@ test "sys: unsupported hooks, generic custom behaviour and snapshots" {
     node.stop(sup, ExitReason.shutdown);
     waitDead(node, sup);
 }
+test "inspect: sys, dynamic tree and app lifecycle fields in snapshots" {
+    const ta = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+    const node = try makeTestNode(ta, "test-inspect-v2");
+    defer node.deinit();
+
+    // Significant + dynamic children under an auto_shutdown supervisor.
+    var sig_args = Counter.Args{ .start = 1 };
+    var sig = supervisor.ChildSpec.worker(Counter, &sig_args);
+    sig.id = "sig";
+    sig.significant = true;
+    sig.shutdown_ms = 75;
+    const children = [_]supervisor.ChildSpec{sig};
+    const spec = supervisor.Spec{
+        .strategy = .one_for_one,
+        .auto_shutdown = .any_significant,
+        .children = &children,
+    };
+    const sup = try supervisor.Sup.start(node, spec, .{ .name = "insp_sup" });
+    const sig_pid = waitChildPid(node, sup, "sig", null) orelse return error.TestUnexpectedResult;
+
+    var dyn_args = Counter.Args{ .start = 2 };
+    var dyn = supervisor.ChildSpec.worker(Counter, &dyn_args);
+    dyn.id = "dyn";
+    dyn.shutdown_ms = 25;
+    const dyn_pid = try supervisor.startDynamicChild(node, sup, dyn, 1000);
+
+    // App with a start phase and an included application.
+    const phases = [_]application.Phase{.{ .name = "boot" }};
+    const inc_app = application.App{ .name = "insp_inc" };
+    const parent_app = application.App{
+        .name = "insp_parent",
+        .included = &.{"insp_inc"},
+        .phases = &phases,
+    };
+    try application.ensureAllStarted(node, &.{ parent_app, inc_app });
+
+    const apps = try otp.inspect.applications(node, aa);
+    var saw_parent = false;
+    var saw_inc = false;
+    for (apps) |ai| {
+        if (std.mem.eql(u8, ai.name, "insp_parent")) {
+            saw_parent = true;
+            try std.testing.expectEqual(@as(u32, 1), ai.phases_total);
+            try std.testing.expectEqual(@as(u32, 1), ai.phases_completed);
+            try std.testing.expectEqual(@as(usize, 1), ai.included.len);
+            try std.testing.expectEqualStrings("insp_inc", ai.included[0]);
+        }
+        if (std.mem.eql(u8, ai.name, "insp_inc")) {
+            saw_inc = true;
+            try std.testing.expectEqualStrings("insp_parent", ai.included_by.?);
+        }
+    }
+    try std.testing.expect(saw_parent);
+    try std.testing.expect(saw_inc);
+
+    // Tree flags: dynamic child, significant child, auto_shutdown supervisor.
+    const tree = try otp.inspect.tree(node, aa, sup, 50);
+    var saw_dyn = false;
+    var saw_sig = false;
+    var saw_sup = false;
+    for (tree.nodes) |tn| {
+        if (tn.pid.eql(dyn_pid)) {
+            saw_dyn = true;
+            try std.testing.expect(tn.dynamic);
+            try std.testing.expect(!tn.significant);
+            try std.testing.expectEqual(@as(u64, 25), tn.shutdown_ms);
+        }
+        if (tn.pid.eql(sig_pid)) {
+            saw_sig = true;
+            try std.testing.expect(tn.significant);
+            try std.testing.expect(!tn.dynamic);
+            try std.testing.expectEqual(@as(u64, 75), tn.shutdown_ms);
+        }
+        if (tn.pid.eql(sup)) {
+            saw_sup = true;
+            try std.testing.expectEqualStrings("any_significant", tn.auto_shutdown);
+        }
+    }
+    try std.testing.expect(saw_dyn);
+    try std.testing.expect(saw_sig);
+    try std.testing.expect(saw_sup);
+
+    // Process list flags: suspended and tracing.
+    const proc = try CounterSrv.start(node, .{ .start = 5 }, .{ .name = "insp_sysproc" });
+    try sys.trace(node, proc, true, 1000);
+    try sys.@"suspend"(node, proc, 1000);
+    const plist = try otp.inspect.processList(node, aa, .{ .name = "insp_sysproc", .limit = 10 });
+    try std.testing.expectEqual(@as(usize, 1), plist.processes.len);
+    try std.testing.expect(plist.processes[0].suspended);
+    try std.testing.expect(plist.processes[0].tracing);
+    try std.testing.expectEqualStrings("suspended", plist.processes[0].state);
+
+    try sys.@"resume"(node, proc, 1000);
+    node.stop(proc, ExitReason.shutdown);
+    waitDead(node, proc);
+    try application.stop(node, "insp_parent", 3000);
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}

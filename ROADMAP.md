@@ -52,13 +52,22 @@ suspend/resume with control-only fiber wakeups, get/replace state hooks for
 gen_server/gen_statem plus read-only snapshots for supervisors and the
 application controller, lazy bounded trace rings (call/cast/state/suspend/
 resume/terminate), generic runtime dispatch for custom behaviours, and
-inspect/observer suspended+tracing metadata; Phase 5 remains.
+inspect/observer suspended+tracing metadata. Phase 5 (integration & docs) is
+complete: `root.zig` exports `gen_statem` and `sys`; new tour examples
+`06_dynamic_supervisor`, `07_application_lifecycle` and `08_sys` have build
+steps; `examples/supervisor_tree.zig` now uses by-id dynamic children
+(`startDynamicChild`/`terminateChildById`/`restartChild`/`deleteChild`); the
+inspect snapshot test covers suspended/tracing processes, dynamic/significant
+tree flags and app phases/included fields; README/DESIGN/ROADMAP are updated.
+**v0.2.0 Behaviours & supervision is complete** (79 tests passing). Benchmarks
+were refreshed for v0.2.0 with new gen_statem/supervisor/application/sys cases
+and current cross-runtime tables (`bench/compare/RESULTS.md`, 2026-12-22).
 
-## Next milestone design — v0.2.0 Behaviours & supervision
+## Completed milestone design — v0.2.0 Behaviours & supervision
 
-v0.1.0 runtime foundations are complete and the v0.5.0 observer/introspection
-slice is in place. The next milestone is **v0.2.0**, implemented in four
-independently testable phases followed by integration/docs. Order matters:
+v0.2.0 is complete (phases 1–5 landed, 79 tests passing); the design notes
+below are kept as the implementation record. It was implemented in four
+independently testable phases followed by integration/docs. Order mattered:
 `gen_statem` first, then dynamic supervision (included applications and `sys`
 status depend on it), application lifecycle, and finally the `sys` protocol
 (which touches the scheduler).
@@ -241,13 +250,54 @@ pub const ChildSpec = struct { ..., significant: bool = false };
    to be encodable; provide optional custom hooks (`sys_get_state` /
    `sys_set_state`) and keep the default EDF path only for encodable states.
 
+## Next milestone design — v0.3.0 Distribution & clustering
+
+v0.1.0 runtime foundations and v0.2.0 behaviours/supervision are complete.
+The next milestone hardens distribution beyond the current plain-TCP
+hello/deliver/event_* frames.
+
+### Phase 1 — Wire security, framing and limits
+
+- Version the wire header (`[u32 len][u8 ftype][body]`) and document the frame
+  catalogue; add cookie challenge-response (nonce/HMAC, no cleartext cookie),
+  optional TLS, optional frame compression, and configurable frame size / peer
+  / queue limits with clear error frames.
+- Keep `dist.callByName`/`sendByName` and remote pid routing compatible where
+  possible; add bad-cookie and plaintext-regression tests.
+
+### Phase 2 — Remote process operations
+
+- Remote `monitor`/`demonitor` and `link`/`unlink` with DOWN/EXIT propagation
+  and disconnect handling; remote spawn (registered spawnable modules), remote
+  stop and remote application start/stop control frames.
+
+### Phase 3 — Topology and discovery
+
+- Automatic reconnect with backoff, node-up/node-down events and peer liveness;
+  multi-hop routing with static routes and registrar-style discovery;
+  distributed name lookup and process groups.
+- Two-node and three-node mesh tests plus disconnect/reconnect coverage.
+
+### Phase 4 — Codec, integration and docs
+
+- EDF HashMap/map support and a documented wire format; remote-spawn and
+  remote-monitor examples; refresh cross-runtime and distributed pub/sub
+  benchmarks; update README/DESIGN/ROADMAP status.
+
+### Risks
+
+- Wire changes must be versioned before frames grow; reconnect must not
+  duplicate delivery; remote monitors/links depend on v0.1 kill/exit semantics.
+
 ## Cross-cutting tracks
 
 - **CI gates:** `zig fmt --check`, `zig build`, `zig build test`, plus benchmark
   smoke runs; add Linux and aarch64 jobs.
 - **Benchmarks:** extend `bench/compare` with each new feature dimension
-  (preemption fairness, 100k processes, reconnect latency) and keep
-  `bench/compare/RESULTS.md` current.
+  (preemption fairness, 100k processes, reconnect latency); v0.1.0 covered
+  kill/timers/`handle_continue` and the 100k memory profile, v0.2.0 added
+  `gen_statem.cast`, `supervisor.dynamic`, `application.start+stop` and the
+  `sys.*` cases, and `bench/compare/RESULTS.md` was refreshed on 2026-12-22.
 - **Docs:** shrink DESIGN.md "Deliberate simplifications" as gaps close; update
   README caveats per release.
 - **Compatibility:** fiber assembly stays x86_64/aarch64; version the wire
@@ -255,8 +305,7 @@ pub const ChildSpec = struct { ..., significant: bool = false };
 
 ## Sequencing and dependencies
 
-1. **v0.1.0 → v0.2.0** are independent of network work and can proceed in
-   parallel.
+1. **v0.1.0 and v0.2.0** are complete; **v0.3.0** is the next milestone.
 2. **v0.3.0** depends on v0.1 exit semantics (remote links/monitors need
    trap-exit/kill) and a stable mailbox.
 3. **v0.4.0** depends on v0.2 behaviour hooks and v0.3 remote control frames.

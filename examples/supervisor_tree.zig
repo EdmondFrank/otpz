@@ -6,9 +6,10 @@
 //!       ├── inner_a  (gen_server counter)
 //!       └── inner_b  (gen_server counter)
 //!
-//! plus a separate simple_one_for_one pool ("pool_sup") with dynamic workers.
-//! Shows which_children / count_children, strategy-specific restarts and
-//! dynamic child start/terminate.
+//! plus a separate one_for_one supervisor ("pool_sup") with dynamic children
+//! addressed by id (startDynamicChild / terminateChildById / restartChild /
+//! deleteChild). Shows which_children / count_children, strategy-specific
+//! restarts and by-id dynamic child management.
 const std = @import("std");
 const otp = @import("otpz");
 const gen_server = otp.gen_server;
@@ -166,36 +167,48 @@ pub fn main(init: std.process.Init) !void {
         sub_sup, sub_sup2, try WorkerSrv.call(node, inner_a3, get_req, 1000),
     });
 
-    // ---- simple_one_for_one pool -----------------------------------------
-    const a_pool = Worker.Args{ .start = 100 };
-    var pool_tpl = supervisor.ChildSpec.worker(Worker, &a_pool);
-    pool_tpl.id = "pool_worker";
-    const pool_children = [_]supervisor.ChildSpec{pool_tpl};
+    // ---- dynamic children addressed by id ---------------------------------
+    const pool_children = [_]supervisor.ChildSpec{};
     const pool_spec = supervisor.Spec{
-        .strategy = .simple_one_for_one,
+        .strategy = .one_for_one,
         .max_restarts = 5,
         .max_seconds = 5,
         .children = &pool_children,
     };
     const pool = try supervisor.Sup.start(node, pool_spec, .{ .name = "pool_sup" });
-    const d1 = try supervisor.startChild(node, pool, 1000);
-    const d2 = try supervisor.startChild(node, pool, 1000);
+
+    var a_pool1 = Worker.Args{ .start = 100 };
+    var pool_s1 = supervisor.ChildSpec.worker(Worker, &a_pool1);
+    pool_s1.id = "pool_a";
+    const d1 = try supervisor.startDynamicChild(node, pool, pool_s1, 1000);
+    var a_pool2 = Worker.Args{ .start = 200 };
+    var pool_s2 = supervisor.ChildSpec.worker(Worker, &a_pool2);
+    pool_s2.id = "pool_b";
+    pool_s2.shutdown_ms = 100;
+    const d2 = try supervisor.startDynamicChild(node, pool, pool_s2, 1000);
     const pool_counts = try supervisor.countChildren(pool, 1000);
-    std.debug.print("pool: {d} dynamic children active (d1={}, d2={}, value={d})\n", .{
+    std.debug.print("pool: {d} dynamic children active (pool_a={}, pool_b={}, value={d})\n", .{
         pool_counts.active, d1, d2, try WorkerSrv.call(node, d1, get_req, 1000),
     });
 
-    // Crashing a dynamic child replaces it in place.
+    // Crashing a dynamic child restarts it in place under the same id.
     _ = WorkerSrv.call(node, d1, crash_req, 1000) catch {};
     waitDead(node, d1);
-    const d1_new = try waitNewChild(node, alloc, pool, "pool_worker", d1);
-    std.debug.print("pool restart: d1 {}->{}\n", .{ d1, d1_new });
+    const d1_new = try waitNewChild(node, alloc, pool, "pool_a", d1);
+    std.debug.print("pool restart: pool_a {}->{}\n", .{ d1, d1_new });
 
-    // terminateChild removes the slot without restarting it.
-    try supervisor.terminateChild(pool, d2, 1000);
-    waitDead(node, d2);
+    // terminateChildById keeps the slot paused; restartChild reuses its spec.
+    try supervisor.terminateChildById(node, pool, "pool_b", 1000);
+    const d2_new = try supervisor.restartChild(node, pool, "pool_b", 1000);
+    std.debug.print("pool restartChild: pool_b {}->{} value={d}\n", .{
+        d2, d2_new, try WorkerSrv.call(node, d2_new, get_req, 1000),
+    });
+
+    // deleteChild removes an inactive slot for good.
+    try supervisor.terminateChildById(node, pool, "pool_b", 1000);
+    try supervisor.deleteChild(node, pool, "pool_b", 1000);
     const pool_counts2 = try supervisor.countChildren(pool, 1000);
-    std.debug.print("pool after terminateChild: active={d} specs={d}\n", .{
+    std.debug.print("pool after deleteChild: active={d} specs={d}\n", .{
         pool_counts2.active, pool_counts2.specs,
     });
 

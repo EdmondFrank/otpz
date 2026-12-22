@@ -10,8 +10,9 @@
 | `gen_server:call/3`, `cast/2`, `reply/2`     | `Server.call/cast`, `runtime.reply`              |
 | `gen_statem` states/events/timeouts          | `gen_statem.Machine(Impl)` typed `Event`/`Action`, state & event timeouts, `enter`/`terminate` |
 | `link/1`, `monitor/2`, `demonitor/1`         | `Node.link/monitor/demonitor`                    |
-| supervisor strategies, intensity, dynamic    | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor`, `startDynamicChild`/`terminateChildById`/`restartChild`/`deleteChild`, `auto_shutdown` |
-| `application` controller, `ensure_all_started` | `application.ensureAllStarted`, `App`, `Controller` |
+| supervisor strategies, intensity, dynamic    | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor`, `startDynamicChild`/`terminateChildById`/`restartChild`/`deleteChild`, `auto_shutdown`, significant children, enforced `shutdown_ms` |
+| `application` controller, `ensure_all_started` | `application.ensureAllStarted`, `App` (phases, hooks, included, layered env), `Controller` |
+| `sys` debug protocol                         | `sys.getStatus`/`getState`/`replaceState`/`suspend`/`resume`/`trace`/`getLog`, `.system` wire with magic |
 | events (`RegisterEvent`/`SendEvent`/`MonitorEvent`) | `events.registerEvent/sendEvent/monitorEvent`, `gen_server` `EventMsg`/`handle_event` |
 | EDF wire format                              | `edf.zig` (own EDF v1 subset, documented in file) |
 | distribution, node cookie                    | `dist.zig` (TCP, hello/deliver/event_* frames)   |
@@ -37,7 +38,8 @@
   policy, and support selective receive (`runtime.receive`) with timeout and
   payload predicates.
 - **Messages are EDF bytes** everywhere (local and remote). Each process has a
-  FIFO mailbox of `Envelope`s; senders enqueue encoded payloads. Payload and
+  priority-lane mailbox of `Envelope`s (FIFO per lane); senders enqueue encoded
+  payloads. Payload and
   message buffers come from size-class pools, and benchmarks use reusable
   `edf.Buffer` encoders. Event fan-out shares one ref-counted encoded payload
   (`runtime.SharedPayload`) across local subscribers.
@@ -45,9 +47,10 @@
   `Node.pending`. When the callee replies, the slot is completed directly and
   the waiting fiber is made runnable; on timeout the ref is removed and late
   replies are freed. Target death completes pending calls with `NoProcess`.
-- **Memory**: process structs come from a fixed-size pool and fiber stacks are
-  sliced from one reserved allocation, both released in `Node.deinit()`. The
-  node allocator owns dynamic mailboxes, names and event subscriptions.
+- **Memory**: process structs come from a lazy chunked allocator and fiber
+  stacks from a lazy slab pool per size class (recycled on exit), all released
+  in `Node.deinit()`. The node allocator owns dynamic mailboxes, names, trace
+  rings and event subscriptions.
 - **Exit signals**: abnormal reasons stop the target (running `terminate`);
   graceful reasons are ignored unless `trap_exit`, in which case the behaviour
   receives `handle_exit`. Supervisors use monitors, not links.
@@ -108,6 +111,10 @@
   Voyager-inspired UI. Mutating endpoints are gated by `Options.read_only`.
 
 ## Deliberate simplifications
+
+v0.2.0 closed the behaviour/supervision gaps (`gen_statem`, dynamic specs by
+id, `auto_shutdown`/significant children, lifecycle phases/hooks/included apps,
+layered env, and the `sys` protocol). Remaining simplifications:
 
 - No per-process heap/GC (allocator is the node's allocator).
 - Cooperative scheduling on a single thread per node (no work stealing or

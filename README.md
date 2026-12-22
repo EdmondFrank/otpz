@@ -64,6 +64,40 @@ const req: Counter.Request = .{ .add = 5 };
 const n = try CounterSrv.call(node, pid, req, 1000); // 15
 ```
 
+## Behaviours & supervision (v0.2.0)
+
+- **`gen_statem`** — `gen_statem.Machine(Impl)` with `StateName`, `State`, typed
+  `Event` (`call`, `cast`, `info`, `down`, `exit`, `state_timeout`,
+  `event_timeout`, `continue_`) and `Action` (`state`, `reply`,
+  `state_timeout_ms`, `event_timeout_ms`, `continue_`, `stop`); optional
+  `enter`/`terminate`/`handle_continue`/`deinit`. See
+  `examples/tour/05_gen_statem.zig`.
+- **Dynamic supervision** — supervisors address slots by id:
+  `startDynamicChild(node, sup, spec, timeout_ms)`,
+  `terminateChildById`, `restartChild`, `deleteChild` under
+  `one_for_one`/`one_for_all`/`rest_for_one` (`simple_one_for_one` keeps
+  `startChild`/`terminateChild`). `Spec.auto_shutdown`
+  (`never`/`any_significant`/`all_significant`) and `ChildSpec.significant`
+  stop the supervisor with reason `shutdown`; `ChildSpec.shutdown_ms` is
+  enforced (stop, wait, then kill). See `examples/tour/06_dynamic_supervisor.zig`.
+- **Application lifecycle** — `App` adds `phases` (`Phase { name, args, run }`),
+  lifecycle `Hooks` (`start`, `start_phase`, `prep_stop`, `stop`) returning
+  `StartResult { top, state }`, `included` applications (started first, stopped
+  in reverse, direct stop rejected with `error.IncludedApplication`) and a
+  layered env (`runtime > config > App.env`) via `setAppEnv`, `loadConfig` and
+  `getAppEnv`. `ensureAllStarted` topologically sorts the supplied apps and
+  rolls back partially started apps on failure. See
+  `examples/tour/07_application_lifecycle.zig`.
+- **`sys` debug protocol** — over `.system` envelopes: `sys.getStatus`,
+  `sys.getState`, `sys.replaceState`, `sys.@"suspend"`/`sys.@"resume"`,
+  `sys.trace` and `sys.getLog`. `gen_server` state uses EDF or custom
+  `sys_get_state`/`sys_set_state` hooks; `gen_statem` uses
+  `sys.StateSnapshot(State)` (state name + data); supervisors and the
+  application controller expose read-only snapshots. Suspended processes queue
+  normal messages while control messages still run; trace rings are lazily
+  allocated (256 entries) and freed on disable or exit. See
+  `examples/tour/08_sys.zig`.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -99,14 +133,14 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 78 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, sys, dist, hotload, metrics, log, observer, runtime
+zig build test    # 79 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, sys, dist, hotload, metrics, log, inspect, observer, runtime
 zig build run     # examples/demo.zig
 ```
 
 ## Benchmarks
 
 ```
-zig build bench            # EDF encode/decode/parse, runtime cast/call/spawn, metrics
+zig build bench            # EDF codec, runtime, gen_statem, supervisor, application, sys, metrics
 zig build bench-ping       # ping suite aligned with ergo-services/benchmarks/ping
 zig build bench-memusage   # memory usage per process (upstream memusage suite)
 zig build bench-pubsub     # distributed pub/sub: 1 event -> N subscribers
@@ -120,6 +154,10 @@ entry-list maps, process ids). Encode cases use `edf.Buffer`, a reusable
 growable buffer (matching Go Ergo's pooled `lib.TakeBuffer()` methodology), so
 large payloads are not measured through fresh page allocation each iteration;
 `edf.encode` / `edf.encodeInto` remain the one-shot and preallocated APIs.
+`bench/main.zig` also carries the v0.2.0 cases (`gen_statem.cast`,
+`supervisor.dynamic`, `application.start+stop`, `sys.get_status`/`sys.get_state`/
+`sys.suspend+resume`/`sys.trace+log`); current numbers are recorded in
+[`bench/compare/RESULTS.md`](bench/compare/RESULTS.md) (refreshed 2026-12-22).
 
 ### Ping suite (aligned with `ergo-services/benchmarks/ping`)
 
@@ -156,8 +194,8 @@ otpz fibers use lazy slab-pooled stacks (default 64 KiB, per-spawn override
 via `SpawnOptions.stack_bytes`) and a chunked `Proc` allocator, so a large
 `max_procs` has no upfront reservation. A 100k idle-process run with 4 KiB
 stacks (`zig build bench-memusage -- --procs 100000 --stack-bytes 4096`) uses
-~484 MiB resident (~4.96 KiB/process) and spawns/initializes all 100k in
-~350 ms. It also prints a canonical `memusage.per_proc ... B/op ... MiB` line
+~488 MiB resident (~4.98 KiB/process) and spawns/initializes all 100k in
+~338 ms. It also prints a canonical `memusage.per_proc ... B/op ... MiB` line
 used by the cross-runtime comparison.
 
 ### Events / pub/sub and distributed benchmark
@@ -189,20 +227,24 @@ Ergo checkout and `ERL_BIN` / `ELIXIR_BIN` if they are not on `PATH`.
 ```
 zig build run                 # supervised app + crash recovery + hot upgrade + metrics
 zig build run-ping-pong       # ctx.call loop, send/handle_info, monitor/DOWN
-zig build run-supervisor-tree # nested supervisors + simple_one_for_one pool
-zig build run-observer      # embedded observer UI/API (http://127.0.0.1:9911)
+zig build run-supervisor-tree # nested supervisors + dynamic children by id
+zig build run-observer        # embedded observer UI/API (http://127.0.0.1:9911)
 zig build run-distributed     # two nodes: handshake, call/cast by name, remote pid
 ```
 
 ### Guided tour (aligned with ergo-services/examples)
 
-A four-step tour mirroring the [Ergo examples tour](https://github.com/ergo-services/examples/tree/master/tour):
+A tour mirroring the [Ergo examples tour](https://github.com/ergo-services/examples/tree/master/tour), plus three v0.2.0 tours for the new behaviours:
 
 ```
 zig build run-tour-01   # first actor: async send, sync call, registered name
 zig build run-tour-02   # supervision: crash restart, name survives, restart intensity
 zig build run-tour-03   # application: env, supervisor, results collector, graceful stop
 zig build run-tour-04   # two nodes: remote call/send by name, immediate failure on disconnect
+zig build run-tour-05   # gen_statem: states, transitions, state/event timeouts
+zig build run-tour-06   # dynamic children by id, auto_shutdown and significant children
+zig build run-tour-07   # application phases, hooks, included apps, layered env
+zig build run-tour-08   # sys debug protocol: state, trace and suspend/resume
 ```
 
 - `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
@@ -221,6 +263,16 @@ zig build run-tour-04   # two nodes: remote call/send by name, immediate failure
 - `05_gen_statem` — a typed traffic-light state machine with `enter`/
   `terminate` callbacks, `state_timeout` phase changes and an `event_timeout`
   `hurry` command.
+- `06_dynamic_supervisor` — an empty `one_for_one` pool receives workers with
+  `startDynamicChild`, crashes/restarts one in place, terminates/restarts/deletes
+  by id, and shows `auto_shutdown = .any_significant` stopping a supervisor with
+  reason `shutdown` when its significant child is terminated.
+- `07_application_lifecycle` — `ensureAllStarted` starts an included `audit`
+  app before `runner`; phases, `prep_stop`/`stop` hooks, layered env
+  (`runtime > config > App.env`), the included-stop guard and unit stop.
+- `08_sys` — `sys.getStatus`, typed `getState`/`replaceState` for `gen_server`
+  and `gen_statem` (`StateSnapshot`), trace-ring call/cast/state events, and
+  `suspend`/`resume` with normal mailbox work queued until resume.
 
 `gen_server` behaviours may declare `init_ctx(alloc, ctx, args) !State`
 instead of `init(alloc, args)` to get a process `Context` during start (used
@@ -258,7 +310,9 @@ plane under `/api/*`, optional manage plane, loopback by default). Start it with
 `/api/capabilities` advertises supported surfaces.
 Reads are marshalled to the scheduler via `Node.runOnScheduler`, so observer
 threads never race runtime state. The snapshots are also available directly as
-`otp.inspect`. Demo: `zig build run-observer`.
+`otp.inspect`. The UI marks `suspended`/`tracing` processes, application
+phases/included apps and tree badges for dynamic, significant and
+`auto_shutdown` supervisors. Demo: `zig build run-observer`.
 
 ## Roadmap
 

@@ -317,6 +317,131 @@ const KillCtx = struct {
     }
 };
 
+// ---- v0.2.0: gen_statem, dynamic supervisors, applications and sys -------
+
+const BenchMachine = struct {
+    pub const StateName = enum { a, b };
+    pub const State = struct { n: u64 = 0 };
+    pub const Args = void;
+    pub const Request = union(enum) { count };
+    pub const Msg = enum { flip };
+    pub const Reply = u64;
+    pub const initial_state: StateName = .a;
+
+    pub fn init(alloc: Allocator, args: Args) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_event(state: StateName, data: *State, ctx: *otp.gen_statem.Context, event: otp.gen_statem.Event(@This())) !otp.gen_statem.Action(StateName, Reply) {
+        _ = ctx;
+        switch (event) {
+            .call => |c| switch (c.request) {
+                .count => return .{ .reply = data.n },
+            },
+            .cast => |m| switch (m) {
+                .flip => {
+                    data.n += 1;
+                    return .{ .state = if (state == .a) .b else .a };
+                },
+            },
+            .info, .down, .exit, .state_timeout, .event_timeout, .continue_ => return .{},
+        }
+        return .{};
+    }
+};
+const BenchMachineSrv = otp.gen_statem.Machine(BenchMachine);
+
+const GenStatemCastCtx = struct {
+    node: *Node,
+    pid: Pid,
+    const batch: u64 = 128;
+
+    fn run(c: *const @This()) anyerror!void {
+        var i: usize = 0;
+        while (i < batch) : (i += 1) {
+            if (!BenchMachineSrv.cast(c.node, c.pid, BenchMachine.Msg.flip)) return error.CastFailed;
+        }
+        _ = try BenchMachineSrv.call(c.node, c.pid, BenchMachine.Request.count, 5000);
+    }
+};
+
+const DynSupCtx = struct {
+    node: *Node,
+    sup: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        var spec = otp.supervisor.ChildSpec.worker(Sink, null);
+        spec.id = "dyn";
+        spec.shutdown_ms = 100;
+        _ = try otp.supervisor.startDynamicChild(c.node, c.sup, spec, 5000);
+        try otp.supervisor.terminateChildById(c.node, c.sup, "dyn", 5000);
+        try otp.supervisor.deleteChild(c.node, c.sup, "dyn", 5000);
+    }
+};
+
+const bench_app = otp.application.App{ .name = "bench_app" };
+
+const AppCycleCtx = struct {
+    node: *Node,
+
+    fn run(c: *const @This()) anyerror!void {
+        try otp.application.start(c.node, bench_app);
+        try otp.application.stop(c.node, bench_app.name, 5000);
+    }
+};
+
+const SysStatusCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        var arena_state = std.heap.ArenaAllocator.init(c.node.alloc);
+        defer arena_state.deinit();
+        const status = try otp.sys.getStatus(c.node, c.pid, 5000, arena_state.allocator());
+        _ = status;
+    }
+};
+
+const SysStateCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        var arena_state = std.heap.ArenaAllocator.init(c.node.alloc);
+        defer arena_state.deinit();
+        const state = try otp.sys.getState(c.node, c.pid, Sink.State, 5000, arena_state.allocator());
+        _ = state;
+    }
+};
+
+const SysSuspendCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        try otp.sys.@"suspend"(c.node, c.pid, 5000);
+        try otp.sys.@"resume"(c.node, c.pid, 5000);
+    }
+};
+
+const SysTraceCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        try otp.sys.trace(c.node, c.pid, true, 5000);
+        if (!SinkSrv.cast(c.node, c.pid, Sink.Msg.noop)) return error.CastFailed;
+        _ = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+        var arena_state = std.heap.ArenaAllocator.init(c.node.alloc);
+        defer arena_state.deinit();
+        const events = try otp.sys.getLog(c.node, c.pid, 5000, arena_state.allocator());
+        _ = events;
+        try otp.sys.trace(c.node, c.pid, false, 5000);
+    }
+};
+
 /// Runs the runtime benchmarks inside a process fiber so timings reflect
 /// fiber-to-fiber messaging (pooled payloads, direct slot completion).
 const RuntimeDriver = struct {
@@ -377,6 +502,43 @@ const RuntimeDriver = struct {
         const kill_ctx = KillCtx{ .node = node };
         bench.run("runtime.kill+wait", &kill_ctx, KillCtx.run, 1) catch |err| {
             std.debug.print("runtime.kill+wait failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const machine = node.whereis("bench_machine") orelse return .{ .reply = 1 };
+        const statem_ctx = GenStatemCastCtx{ .node = node, .pid = machine };
+        bench.run("gen_statem.cast", &statem_ctx, GenStatemCastCtx.run, GenStatemCastCtx.batch) catch |err| {
+            std.debug.print("gen_statem.cast failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const dyn_sup = node.whereis("bench_sup") orelse return .{ .reply = 1 };
+        const dyn_ctx = DynSupCtx{ .node = node, .sup = dyn_sup };
+        bench.run("supervisor.dynamic", &dyn_ctx, DynSupCtx.run, 1) catch |err| {
+            std.debug.print("supervisor.dynamic failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const app_ctx = AppCycleCtx{ .node = node };
+        bench.run("application.start+stop", &app_ctx, AppCycleCtx.run, 1) catch |err| {
+            std.debug.print("application.start+stop failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const status_ctx = SysStatusCtx{ .node = node, .pid = sink };
+        bench.run("sys.get_status", &status_ctx, SysStatusCtx.run, 1) catch |err| {
+            std.debug.print("sys.get_status failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const state_ctx = SysStateCtx{ .node = node, .pid = sink };
+        bench.run("sys.get_state", &state_ctx, SysStateCtx.run, 1) catch |err| {
+            std.debug.print("sys.get_state failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const suspend_ctx = SysSuspendCtx{ .node = node, .pid = sink };
+        bench.run("sys.suspend+resume", &suspend_ctx, SysSuspendCtx.run, 1) catch |err| {
+            std.debug.print("sys.suspend+resume failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const trace_ctx = SysTraceCtx{ .node = node, .pid = sink };
+        bench.run("sys.trace+log", &trace_ctx, SysTraceCtx.run, 1) catch |err| {
+            std.debug.print("sys.trace+log failed: {s}\n", .{@errorName(err)});
             fails += 1;
         };
         return .{ .reply = fails };
@@ -611,6 +773,10 @@ pub fn main(init: std.process.Init) !void {
     const node = try Node.init(alloc, io, "bench@127.0.0.1", .{ .log_sink = .none, .log_level = .err });
     defer node.deinit();
     _ = try SinkSrv.start(node, {}, .{ .name = "sink" });
+    _ = try BenchMachineSrv.start(node, {}, .{ .name = "bench_machine" });
+    const no_children = [_]otp.supervisor.ChildSpec{};
+    const bench_sup_spec = otp.supervisor.Spec{ .strategy = .one_for_one, .children = &no_children };
+    _ = try otp.supervisor.Sup.start(node, bench_sup_spec, .{ .name = "bench_sup" });
     const driver = try RuntimeDriverSrv.start(node, .{ .bench = &bench, .node = node }, .{});
     const fails = try RuntimeDriverSrv.call(node, driver, {}, 300_000);
     if (fails != 0) return error.BenchmarkFailed;
