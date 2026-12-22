@@ -22,13 +22,19 @@
 
 - **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and
   a run queue of processes. A process is a stackful fiber (`fiber.zig`, saved
-  callee-saved registers and stack pointer, aarch64/x86_64) running on a fixed
-  stack from a pool. `Node.init` reserves `max_procs * stack_bytes` up front
-  (default 256 KiB per stack; benchmarks use 4 KiB stacks) and recycles stacks
-  when processes exit. A fiber yields on receive, call wait or when its
-  scheduler time slice is exhausted. Timers live in a per-node min-heap;
-  external threads and the distribution layer post commands through a bounded
-  ingress queue and wait on condition variables.
+  callee-saved registers and stack pointer, aarch64/x86_64) running on a
+  lazily allocated slab-pooled stack (default 64 KiB; `SpawnOptions.stack_bytes`
+  selects a larger/smaller stack). Stacks are recycled on exit and slabs grow
+  on demand; `Proc` structs use a lazy chunked allocator so a large
+  `max_procs` (default 262,144) has no upfront cost. Fibers yield on receive,
+  call wait, when the reduction budget (`NodeOptions.reduction_budget`, default
+  4000) is exhausted, or explicitly via `runtime.yield`/`bumpReductions`.
+  Timers live in a per-node min-heap; external threads and the distribution
+  layer post commands through a bounded ingress queue and wait on condition
+  variables. Mailboxes have four priority lanes (`max > high > normal > low`,
+  FIFO per lane), a configurable bound with `drop_new`/`drop_oldest` overflow
+  policy, and support selective receive (`runtime.receive`) with timeout and
+  payload predicates.
 - **Messages are EDF bytes** everywhere (local and remote). Each process has a
   FIFO mailbox of `Envelope`s; senders enqueue encoded payloads. Payload and
   message buffers come from size-class pools, and benchmarks use reusable
@@ -77,11 +83,12 @@
 
 ## Deliberate simplifications
 
-- No selective receive, no priorities, no per-process heap/GC (allocator is the
-  node's allocator).
+- No per-process heap/GC (allocator is the node's allocator).
 - Cooperative scheduling on a single thread per node (no work stealing or
-  parallel process execution); fixed-size preallocated fiber stacks rather than
-  growable stacks.
+  parallel process execution). Preemption is reduction-budget based; a tight
+  loop that never calls runtime functions must call `runtime.bumpReductions` or
+  `runtime.yield` to stay cooperative. Stacks are pooled by size (lazy slabs)
+  rather than growing mid-execution.
 - No native `std.HashMap` EDF encoding (maps are encoded as entry lists).
 - Remote monitors/links and remote stop are not implemented.
 - `gen_server` sends decode failures silently (no reply → caller times out)

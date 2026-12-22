@@ -117,6 +117,25 @@ pub const MsgKind = enum(u8) {
     event = 8,
 };
 
+/// Mailbox delivery priority. Messages are delivered highest priority first
+/// (`max`, `high`, `normal`, `low`), FIFO within each priority.
+pub const MessagePriority = enum(u8) {
+    low = 0,
+    normal = 1,
+    high = 2,
+    max = 3,
+
+    pub const count: usize = 4;
+
+    pub fn idx(self: MessagePriority) usize {
+        return @backingInt(self);
+    }
+
+    pub fn name(self: MessagePriority) []const u8 {
+        return @tagName(self);
+    }
+};
+
 /// Event identity: `node` is the 32-bit id of the node that owns/registered
 /// the event and `name` is the registered event name.
 pub const Event = struct {
@@ -144,6 +163,7 @@ pub const Envelope = struct {
     from: Pid = Pid.zero,
     to: Pid = Pid.zero,
     ref: Ref = 0,
+    priority: MessagePriority = .normal,
     payload: Payload = .none,
     reason: ExitReason = .{},
     err: u8 = 0,

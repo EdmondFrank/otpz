@@ -90,6 +90,23 @@ pub const Context = struct {
         _ = self;
         return runtime.cast(to, msg);
     }
+    pub fn sendPriority(self: *Context, to: Pid, msg: anytype, priority: runtime.MessagePriority) bool {
+        _ = self;
+        return runtime.sendPriority(to, msg, priority);
+    }
+    pub fn castPriority(self: *Context, to: Pid, msg: anytype, priority: runtime.MessagePriority) bool {
+        _ = self;
+        return runtime.castPriority(to, msg, priority);
+    }
+    pub fn callPriority(self: *Context, to: Pid, req: anytype, comptime R: type, timeout_ms: u32, priority: runtime.MessagePriority) !R {
+        return runtime.callPriority(to, req, R, timeout_ms, self.node.alloc, priority);
+    }
+    pub fn setSendPriority(self: *Context, priority: runtime.MessagePriority) void {
+        self.proc.send_priority = priority;
+    }
+    pub fn sendPriorityDefault(self: *Context) runtime.MessagePriority {
+        return self.proc.send_priority;
+    }
     /// Synchronous call. The decoded reply is allocated with `ctx.alloc()`;
     /// release owned data with `edf.deinit(ReplyT, ctx.alloc(), value)`.
     pub fn call(self: *Context, to: Pid, req: anytype, comptime R: type, timeout_ms: u32) !R {
@@ -293,6 +310,7 @@ pub fn Server(comptime Impl: type) type {
                         if (@hasDecl(Impl, "handle_continue")) {
                             self.ctx.proc = p;
                             self.ctx.node = p.node;
+                            runtime.bumpReductions(p.node, 1);
                             act = try Impl.handle_continue(&self.state, &self.ctx);
                         } else {
                             runtime.clearProcTimeout(p);

@@ -183,3 +183,13 @@ runs scale to 10,000 processes and document the stack size.
 - Memory numbers are OS-specific resident-set deltas and depend on allocator
   and runtime heap retention; treat them as relative footprint indicators, not
   exact per-process heap sizes.
+
+### v0.1.0 increment 2 (preemption, priorities, selective receive, lazy stacks)
+
+- Lazy slab stack pool + chunked Proc allocator; `bench-memusage --procs 100000 --stack-bytes 4096`:
+  `memusage.per_proc 100000 ops 5080.0 B/op 486.42 MiB`; node init virtual +3.08 MiB;
+  spawn/init 100000 processes in 349.76 ms; resident +484.48 MiB (4.96 KiB/proc).
+- Local benchmark suite holds after reduction-budget accounting (`zig build bench`):
+  `runtime.cast` 28.8 ns/op, `runtime.call` 346.4 ns/op, `runtime.spawn+stop` 846.0 ns/op,
+  `runtime.send_after+cancel` 70.3 ns/op, `runtime.send_timer.fire` 1.75 us/op,
+  `gen_server.continue` 30.9 ns/op, `runtime.kill+wait` 851.7 ns/op.

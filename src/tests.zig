@@ -3199,3 +3199,477 @@ test "observer: kill endpoint kills trap_exit process and read-only rejects kill
     defer ta.free(gone);
     try std.testing.expect(std.mem.startsWith(u8, gone, "HTTP/1.1 404"));
 }
+
+// ---------------------------------------------------------------------------
+// v0.1.0 increment 2: reductions, priorities, selective receive, stacks
+// ---------------------------------------------------------------------------
+
+var inc2_progress = std.atomic.Value(u32).init(0);
+var inc2_hold_entered = std.atomic.Value(bool).init(false);
+
+const Inc2BlastRec = struct {
+    pub const State = struct { count: u32 = 0 };
+    pub const Request = void;
+    pub const Reply = void;
+    pub const Msg = u32;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ state, ctx, from, ref, req };
+        return .{ .reply = {} };
+    }
+
+    pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = .{ state, ctx, from, msg };
+        state.count += 1;
+        _ = inc2_progress.fetchAdd(1, .monotonic);
+        return .ok;
+    }
+};
+const Inc2BlastRecSrv = gen_server.Server(Inc2BlastRec);
+
+const Inc2Blaster = struct {
+    pub const State = struct { saw_progress: bool = false };
+    pub const Request = struct { to: Pid, n: u32 };
+    pub const Reply = bool;
+    pub const Msg = void;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ ctx, from, ref };
+        state.saw_progress = false;
+        var i: u32 = 0;
+        while (i < req.n) : (i += 1) {
+            _ = runtime.send(req.to, i);
+            if (inc2_progress.load(.monotonic) > 0) state.saw_progress = true;
+        }
+        return .{ .reply = state.saw_progress };
+    }
+};
+const Inc2BlasterSrv = gen_server.Server(Inc2Blaster);
+
+const Inc2Spinner = struct {
+    pub const State = struct { saw_progress: bool = false };
+    pub const Request = struct { to: Pid, n: u32 };
+    pub const Reply = bool;
+    pub const Msg = void;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ from, ref };
+        state.saw_progress = false;
+        var i: u32 = 0;
+        while (i < req.n) : (i += 1) {
+            _ = runtime.send(req.to, i);
+            runtime.bumpReductions(ctx.node, 8);
+            if (inc2_progress.load(.monotonic) > 0) state.saw_progress = true;
+        }
+        return .{ .reply = state.saw_progress };
+    }
+};
+const Inc2SpinnerSrv = gen_server.Server(Inc2Spinner);
+
+test "runtime: reduction budget preempts busy senders" {
+    const ta = std.testing.allocator;
+    inc2_progress.store(0, .monotonic);
+    const node = try Node.init(ta, std.testing.io, "test-reductions", .{ .log_sink = .none, .log_level = .err, .reduction_budget = 8 });
+    defer node.deinit();
+    const rec = try Inc2BlastRecSrv.spawn(node, {}, .{});
+    const blaster = try Inc2BlasterSrv.spawn(node, {}, .{});
+    try std.testing.expect(try Inc2BlasterSrv.call(node, blaster, .{ .to = rec, .n = 200 }, 2000));
+
+    const node0 = try Node.init(ta, std.testing.io, "test-reductions-off", .{ .log_sink = .none, .log_level = .err, .reduction_budget = 0 });
+    defer node0.deinit();
+    inc2_progress.store(0, .monotonic);
+    const rec0 = try Inc2BlastRecSrv.spawn(node0, {}, .{});
+    const blaster0 = try Inc2BlasterSrv.spawn(node0, {}, .{});
+    try std.testing.expect(!try Inc2BlasterSrv.call(node0, blaster0, .{ .to = rec0, .n = 50 }, 2000));
+
+    // Explicit bumpReductions from a user loop stays cooperative.
+    const node1 = try Node.init(ta, std.testing.io, "test-reductions-bump", .{ .log_sink = .none, .log_level = .err, .reduction_budget = 16 });
+    defer node1.deinit();
+    inc2_progress.store(0, .monotonic);
+    const rec1 = try Inc2BlastRecSrv.spawn(node1, {}, .{});
+    const spinner = try Inc2SpinnerSrv.spawn(node1, {}, .{});
+    try std.testing.expect(try Inc2SpinnerSrv.call(node1, spinner, .{ .to = rec1, .n = 100 }, 2000));
+}
+
+const Inc2Recorder = struct {
+    pub const State = struct { order: u64 = 0, count: u32 = 0 };
+    pub const Request = union(enum) { hold, get_order, reset };
+    pub const Reply = u64;
+    pub const Msg = u8;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ from, ref };
+        switch (req) {
+            .hold => {
+                inc2_hold_entered.store(true, .release);
+                runtime.sleep(ctx.node, 200);
+                inc2_hold_entered.store(false, .release);
+                return .{ .reply = 0 };
+            },
+            .get_order => return .{ .reply = state.order },
+            .reset => {
+                state.order = 0;
+                state.count = 0;
+                return .{ .reply = 0 };
+            },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        _ = state;
+        if (msg == 0) {
+            inc2_hold_entered.store(true, .release);
+            runtime.sleep(ctx.node, 200);
+            inc2_hold_entered.store(false, .release);
+        }
+        return .ok;
+    }
+
+    pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = .{ ctx, from };
+        if (state.count < 16) {
+            const shift: u6 = @intCast(state.count * 4);
+            state.order |= @as(u64, msg & 0x0f) << shift;
+            state.count += 1;
+        }
+        return .ok;
+    }
+};
+const Inc2RecorderSrv = gen_server.Server(Inc2Recorder);
+
+fn inc2_start_hold(node: *Node, pid: Pid) void {
+    inc2_hold_entered.store(false, .release);
+    _ = Inc2RecorderSrv.cast(node, pid, @as(u8, 0));
+    var spins: usize = 0;
+    while (!inc2_hold_entered.load(.acquire) and spins < 2000) : (spins += 1) sleepMs(1);
+    std.debug.assert(inc2_hold_entered.load(.acquire));
+}
+
+fn inc2_wait_hold_end() void {
+    var spins: usize = 0;
+    while (inc2_hold_entered.load(.acquire) and spins < 2000) : (spins += 1) sleepMs(1);
+    std.debug.assert(!inc2_hold_entered.load(.acquire));
+}
+
+fn inc2_expect_packed(bits: u64, tags: []const u8) !void {
+    for (tags, 0..) |tag, i| {
+        const got: u8 = @intCast((bits >> @intCast(i * 4)) & 0x0f);
+        try std.testing.expectEqual(tag, got);
+    }
+}
+
+test "runtime: mailbox priorities are delivered max->low, FIFO per lane" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-priority");
+    defer node.deinit();
+    const rec = try Inc2RecorderSrv.spawn(node, {}, .{});
+    inc2_start_hold(node, rec);
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 1), .low));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 2), .normal));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 3), .high));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 4), .max));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 5), .low));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 6), .normal));
+    inc2_wait_hold_end();
+    sleepMs(30);
+    const order = try Inc2RecorderSrv.call(node, rec, .get_order, 1000);
+    try inc2_expect_packed(order, &.{ 4, 3, 2, 6, 1, 5 });
+}
+
+const Inc2HighSender = struct {
+    pub const State = struct {};
+    pub const Request = struct { to: Pid, tag: u8 };
+    pub const Reply = void;
+    pub const Msg = u8;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ state, ctx, from, ref };
+        _ = runtime.send(req.to, req.tag);
+        return .{ .reply = {} };
+    }
+};
+const Inc2HighSenderSrv = gen_server.Server(Inc2HighSender);
+
+test "runtime: SpawnOptions.send_priority sets default send priority" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-send-prio");
+    defer node.deinit();
+    const rec = try Inc2RecorderSrv.spawn(node, {}, .{});
+    const sender = try Inc2HighSenderSrv.spawn(node, {}, .{ .send_priority = .high });
+    inc2_start_hold(node, rec);
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 1), .normal));
+    try Inc2HighSenderSrv.call(node, sender, .{ .to = rec, .tag = 9 }, 1000);
+    inc2_wait_hold_end();
+    sleepMs(30);
+    const order = try Inc2RecorderSrv.call(node, rec, .get_order, 1000);
+    try inc2_expect_packed(order, &.{ 9, 1 });
+}
+
+test "runtime: mailbox overflow policies and per-process bounds" {
+    const ta = std.testing.allocator;
+    const node = try Node.init(ta, std.testing.io, "test-overflow", .{ .log_sink = .none, .log_level = .err, .mailbox_max = 2, .mailbox_overflow = .drop_oldest });
+    defer node.deinit();
+    const rec = try Inc2RecorderSrv.spawn(node, {}, .{});
+    inc2_start_hold(node, rec);
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 1), .normal));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 2), .normal));
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 3), .high)); // evicts low/normal head (1)
+    try std.testing.expect(runtime.sendPriority(rec, @as(u8, 4), .high)); // evicts remaining lowest (2)
+    try std.testing.expectEqual(@as(u64, 2), node.snapshot().drops);
+    inc2_wait_hold_end();
+    sleepMs(30);
+    const order = try Inc2RecorderSrv.call(node, rec, .get_order, 1000);
+    try inc2_expect_packed(order, &.{ 3, 4 });
+
+    // drop_new keeps the old messages and reports failure.
+    const node2 = try Node.init(ta, std.testing.io, "test-overflow-drop", .{ .log_sink = .none, .log_level = .err, .mailbox_max = 1, .mailbox_overflow = .drop_new });
+    defer node2.deinit();
+    const rec2 = try Inc2RecorderSrv.spawn(node2, {}, .{});
+    inc2_start_hold(node2, rec2);
+    try std.testing.expect(runtime.sendPriority(rec2, @as(u8, 7), .normal));
+    try std.testing.expect(!runtime.sendPriority(rec2, @as(u8, 8), .normal));
+    try std.testing.expectEqual(@as(u64, 1), node2.snapshot().drops);
+    inc2_wait_hold_end();
+    sleepMs(30);
+    const packed2 = try Inc2RecorderSrv.call(node2, rec2, .get_order, 1000);
+    try inc2_expect_packed(packed2, &.{7});
+
+    // Per-process bound override and unbounded (0) mailboxes.
+    const node3 = try makeTestNode(ta, "test-overflow-perproc");
+    defer node3.deinit();
+    const bounded = try Inc2RecorderSrv.spawn(node3, {}, .{ .mailbox_max = 1 });
+    inc2_start_hold(node3, bounded);
+    try std.testing.expect(runtime.sendPriority(bounded, @as(u8, 1), .normal));
+    try std.testing.expect(!runtime.sendPriority(bounded, @as(u8, 2), .normal));
+    inc2_wait_hold_end();
+    const node4 = try Node.init(ta, std.testing.io, "test-overflow-unbounded", .{ .log_sink = .none, .log_level = .err, .mailbox_max = 0 });
+    defer node4.deinit();
+    const big = try Inc2RecorderSrv.spawn(node4, {}, .{});
+    inc2_start_hold(node4, big);
+    for (0..6) |i| try std.testing.expect(runtime.sendPriority(big, @as(u8, @intCast(i + 1)), .normal));
+    inc2_wait_hold_end();
+    sleepMs(30);
+    const packed4 = try Inc2RecorderSrv.call(node4, big, .get_order, 1000);
+    try inc2_expect_packed(packed4, &.{ 1, 2, 3, 4, 5, 6 });
+}
+
+const Inc2SelectStatus = struct {
+    matched: u8 = 255,
+    payload: u64 = 0,
+    skipped: u32 = 0,
+    timeouts: u32 = 0,
+    infos: u32 = 0,
+};
+
+const Inc2SelectMsg = union(enum) {
+    trigger: struct { timeout_ms: i32, want: u64 = 0, use_match: bool = false, delay_ms: i32 = 0 },
+    note,
+    ping: u64,
+};
+
+fn inc2_match_ping(view: *const runtime.MessageView, ctx: ?*anyopaque) bool {
+    const want_ptr: *const u64 = @ptrCast(@alignCast(ctx.?));
+    const want = want_ptr.*;
+    const msg = otp.edf.decodeBorrowed(Inc2SelectMsg, std.heap.page_allocator, view.payload) catch return false;
+    return switch (msg) {
+        .ping => |v| v == want,
+        else => false,
+    };
+}
+
+const Inc2Selector = struct {
+    pub const State = struct { status: Inc2SelectStatus = .{} };
+    pub const Request = union(enum) { status };
+    pub const Reply = Inc2SelectStatus;
+    pub const Msg = Inc2SelectMsg;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = .{ alloc, args };
+        return .{};
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ ctx, from, ref };
+        switch (req) {
+            .status => return .{ .reply = state.status },
+        }
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        switch (msg) {
+            .trigger => |t| {
+                if (t.delay_ms > 0) runtime.sleep(ctx.node, @intCast(t.delay_ms));
+                const timeout: ?u32 = if (t.timeout_ms < 0) null else @intCast(t.timeout_ms);
+                var want = t.want;
+                var sel = runtime.ReceiveSelector{ .kind = .send };
+                if (t.use_match) {
+                    sel.kind = null;
+                    sel.match = inc2_match_ping;
+                    sel.match_ctx = @ptrCast(&want);
+                }
+                const got = runtime.receive(ctx.node, sel, timeout) catch |err| return err;
+                if (got) |g_| {
+                    var g = g_;
+                    defer g.deinit();
+                    state.status.matched = @backingInt(g.env.kind);
+                    const m = runtime.decodePayload(Inc2SelectMsg, ctx.alloc(), &g.env.payload) catch Inc2SelectMsg{ .note = {} };
+                    switch (m) {
+                        .ping => |v| state.status.payload = v,
+                        else => {},
+                    }
+                } else {
+                    state.status.timeouts += 1;
+                }
+            },
+            .note => state.status.skipped += 1,
+            .ping => {},
+        }
+        return .ok;
+    }
+
+    pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+        _ = .{ ctx, from, msg };
+        state.status.infos += 1;
+        return .ok;
+    }
+};
+const Inc2SelectorSrv = gen_server.Server(Inc2Selector);
+
+fn inc2_wait_status(node: *Node, pid: Pid, want_payload: u64) !Inc2SelectStatus {
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        const st = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+        if (st.matched != 255 and st.payload == want_payload) return st;
+        sleepMs(5);
+    }
+    return error.StatusTimeout;
+}
+
+test "gen_server: selective receive skips, polls, times out and matches predicates" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-select");
+    defer node.deinit();
+    const pid = try Inc2SelectorSrv.spawn(node, {}, .{});
+
+    // Skip a cast note, wait for a later send.
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = 500 } }));
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .note));
+    sleepMs(20);
+    try std.testing.expect(runtime.send(pid, Inc2SelectMsg{ .ping = 42 }));
+    const st = try inc2_wait_status(node, pid, 42);
+    try std.testing.expectEqual(@as(u8, @backingInt(otp.types.MsgKind.send)), st.matched);
+    sleepMs(10);
+    const st2 = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+    try std.testing.expectEqual(@as(u32, 1), st2.skipped);
+    try std.testing.expectEqual(@as(u32, 0), st2.timeouts);
+
+    // Poll (0) returns immediately when nothing matches.
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = 0 } }));
+    sleepMs(20);
+    const polled = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+    try std.testing.expectEqual(@as(u32, 1), polled.timeouts);
+
+    // Timed receive returns null after the timeout.
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = 25 } }));
+    sleepMs(100);
+    const timed = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+    try std.testing.expectEqual(@as(u32, 2), timed.timeouts);
+
+    // Payload predicate matches the second ping and leaves the first queued.
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = 500, .want = 9, .use_match = true } }));
+    sleepMs(10);
+    try std.testing.expect(runtime.send(pid, Inc2SelectMsg{ .ping = 7 }));
+    try std.testing.expect(runtime.send(pid, Inc2SelectMsg{ .ping = 9 }));
+    const matched = try inc2_wait_status(node, pid, 9);
+    try std.testing.expectEqual(@as(u8, @backingInt(otp.types.MsgKind.send)), matched.matched);
+    sleepMs(20);
+    const final = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+    try std.testing.expectEqual(@as(u32, 1), final.infos); // ping 7 was preserved
+}
+
+test "gen_server: selective receive respects priority and kill interrupts it" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-select-prio");
+    defer node.deinit();
+    const pid = try Inc2SelectorSrv.spawn(node, {}, .{});
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = 500, .delay_ms = 60 } }));
+    sleepMs(10);
+    try std.testing.expect(runtime.sendPriority(pid, Inc2SelectMsg{ .ping = 1 }, .normal));
+    try std.testing.expect(runtime.sendPriority(pid, Inc2SelectMsg{ .ping = 2 }, .low));
+    try std.testing.expect(runtime.sendPriority(pid, Inc2SelectMsg{ .ping = 3 }, .max));
+    const st = try inc2_wait_status(node, pid, 3);
+    try std.testing.expectEqual(@as(u8, @backingInt(otp.types.MsgKind.send)), st.matched);
+    sleepMs(20);
+    const after = try Inc2SelectorSrv.call(node, pid, .status, 1000);
+    try std.testing.expectEqual(@as(u32, 2), after.infos);
+
+    // Killing a process blocked in selective receive wakes and stops it.
+    try std.testing.expect(Inc2SelectorSrv.cast(node, pid, .{ .trigger = .{ .timeout_ms = -1 } }));
+    sleepMs(30);
+    node.kill(pid);
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+}
+
+test "runtime: lazy stack pool, per-spawn stacks and max_procs" {
+    const ta = std.testing.allocator;
+    const node = try Node.init(ta, std.testing.io, "test-stackpool", .{ .log_sink = .none, .log_level = .err, .max_procs = 200_000, .stack_bytes = 4096 });
+    defer node.deinit();
+    try std.testing.expectEqual(@as(u32, 0), node.stackStats().slabs);
+    try std.testing.expectEqual(@as(u64, 0), node.stackStats().allocated_bytes);
+
+    var pids: [8]Pid = undefined;
+    for (&pids) |*pp| pp.* = try CounterSrv.start(node, .{ .start = 0 }, .{});
+    const s1 = node.stackStats();
+    try std.testing.expect(s1.slabs >= 1);
+    try std.testing.expectEqual(@as(u64, 8), s1.acquisitions);
+    const slab_bytes = s1.allocated_bytes;
+    const large = try CounterSrv.start(node, .{ .start = 0 }, .{ .stack_bytes = 8192 });
+    try std.testing.expectEqual(@as(u64, 1), node.stackStats().large_acquisitions);
+    try std.testing.expect(node.stackStats().allocated_bytes >= slab_bytes + 8192);
+
+    for (pids) |pid| node.kill(pid);
+    node.kill(large);
+    for (pids) |pid| waitDead(node, pid);
+    waitDead(node, large);
+    try std.testing.expectEqual(slab_bytes, node.stackStats().allocated_bytes);
+    const again = try CounterSrv.start(node, .{ .start = 0 }, .{});
+    try std.testing.expect(node.stackStats().reuses >= 1);
+    node.kill(again);
+    waitDead(node, again);
+
+    const tiny = try Node.init(ta, std.testing.io, "test-maxprocs", .{ .log_sink = .none, .log_level = .err, .max_procs = 2, .stack_bytes = 4096 });
+    defer tiny.deinit();
+    const a = try CounterSrv.start(tiny, .{ .start = 0 }, .{});
+    const b = try CounterSrv.start(tiny, .{ .start = 0 }, .{});
+    try std.testing.expectError(error.OutOfMemory, CounterSrv.start(tiny, .{ .start = 0 }, .{}));
+    tiny.kill(a);
+    tiny.kill(b);
+    waitDead(tiny, a);
+    waitDead(tiny, b);
+}

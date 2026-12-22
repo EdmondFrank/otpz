@@ -25,8 +25,16 @@ exposition remain. From v0.1.0, untrappable `Node.kill`, the timer API
 `handle_continue`/`handle_timeout`/timeout return actions have landed, with
 dedicated tests and benchmark cases (`runtime.send_after+cancel`,
 `runtime.send_timer.fire`, `gen_server.continue`, `runtime.kill+wait`);
-scheduler reduction budgets, mailbox priorities/selective receive, and stack
-pooling remain.
+cooperative reduction budgets (`NodeOptions.reduction_budget`,
+`runtime.bumpReductions`), priority mailboxes (`types.MessagePriority`,
+`runtime.sendPriority`/`castPriority`, `SpawnOptions.send_priority`),
+selective receive with timeout (`runtime.receive`), bounded mailboxes with
+`drop_new`/`drop_oldest` overflow policy (`mailbox_max = 0` is unbounded),
+and a lazy slab stack pool plus chunked `Proc` allocator with a higher default
+`max_procs` (262,144) and per-spawn stack sizes have landed, including a
+100k idle-process `bench-memusage --procs 100000 --stack-bytes 4096` run.
+v0.1.0 runtime foundations are complete; tracing, profilers and Prometheus
+exposition remain for v0.5.0.
 
 ## Cross-cutting tracks
 

@@ -94,7 +94,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 36 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log
+zig build test    # 57 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
 zig build run     # examples/demo.zig
 ```
 
@@ -147,12 +147,13 @@ plus a canonical `ping.* ... ops ... ns/op ... ops/s` line.
 spawn plus static sizes (`@sizeOf(Proc)`, `@sizeOf(IdleSrv)`). Defaults:
 10,000 processes, 16 KiB fiber stacks.
 
-otpz fibers use fixed preallocated stacks (`max_procs * stack_bytes` reserved
-at `Node.init`), unlike Go's growable ~2-4 KiB goroutines, so the upstream
-1M-process run is not practical (1M x 256 KiB = 256 GiB). Use `--procs` /
-`--stack-bytes` to scale. It also prints a canonical
-`memusage.per_proc ... B/op ... MiB` line used by the cross-runtime comparison
-(10,000 idle actors, resident delta per process).
+otpz fibers use lazy slab-pooled stacks (default 64 KiB, per-spawn override
+via `SpawnOptions.stack_bytes`) and a chunked `Proc` allocator, so a large
+`max_procs` has no upfront reservation. A 100k idle-process run with 4 KiB
+stacks (`zig build bench-memusage -- --procs 100000 --stack-bytes 4096`) uses
+~484 MiB resident (~4.96 KiB/process) and spawns/initializes all 100k in
+~350 ms. It also prints a canonical `memusage.per_proc ... B/op ... MiB` line
+used by the cross-runtime comparison.
 
 ### Events / pub/sub and distributed benchmark
 
@@ -226,8 +227,10 @@ here to register the process name and to open the results collector's file).
   (`anytype` parameters do not coerce enum literals — use `const r: Req = .get;`).
 - Monitors/links across nodes, remote process spawning, and remote stop are not
   implemented; they report `NoProcess`/DOWN immediately.
-- A process is killed by an abnormal exit signal via a graceful stop (terminate
-  still runs); brutal kill without terminate is not modelled.
+- Preemption is cooperative and reduction-based: a CPU-bound loop that never
+  calls runtime functions should call `runtime.bumpReductions`/`runtime.yield`.
+  Fiber stacks are pooled lazily by size and do not grow mid-execution; pass
+  `SpawnOptions.stack_bytes` when a process needs a larger stack.
 - Hot code loading is in-process (two-version module registry, Erlang-style);
   loading new native code from a shared library is left as an extension point.
 

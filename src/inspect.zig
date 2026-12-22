@@ -70,6 +70,10 @@ pub const NodeInfo = struct {
     max_procs: u32,
     stack_bytes: u32,
     mailbox_max: u32,
+    mailbox_overflow: []const u8,
+    reduction_budget: u32,
+    stack_slabs: u32,
+    stack_bytes_allocated: u64,
     listen: []const u8,
     procs_total: u32,
     procs_alive: u32,
@@ -90,6 +94,7 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     var runnable: u32 = 0;
     var running: u32 = 0;
     var waiting_mailbox: u32 = 0;
+    var waiting_select: u32 = 0;
     var waiting_call: u32 = 0;
     var terminating: u32 = 0;
     var total: u32 = 0;
@@ -106,16 +111,19 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
             running += 1;
         } else if (std.mem.eql(u8, st, "waiting_mailbox")) {
             waiting_mailbox += 1;
+        } else if (std.mem.eql(u8, st, "waiting_select")) {
+            waiting_select += 1;
         } else if (std.mem.eql(u8, st, "waiting_call")) {
             waiting_call += 1;
         } else if (std.mem.eql(u8, st, "terminating")) {
             terminating += 1;
         }
     }
-    var states: [5]StateCount = .{
+    var states: [6]StateCount = .{
         .{ .name = "runnable", .count = runnable },
         .{ .name = "running", .count = running },
         .{ .name = "waiting_mailbox", .count = waiting_mailbox },
+        .{ .name = "waiting_select", .count = waiting_select },
         .{ .name = "waiting_call", .count = waiting_call },
         .{ .name = "terminating", .count = terminating },
     };
@@ -136,6 +144,10 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         .max_procs = n.options.max_procs,
         .stack_bytes = n.options.stack_bytes,
         .mailbox_max = n.options.mailbox_max,
+        .mailbox_overflow = @tagName(n.options.mailbox_overflow),
+        .reduction_budget = n.options.reduction_budget,
+        .stack_slabs = n.stackStats().slabs,
+        .stack_bytes_allocated = n.stackStats().allocated_bytes,
         .listen = if (n.options.listen) |l| (a.dupe(u8, l) catch l) else "",
         .procs_total = total,
         .procs_alive = alive,
@@ -176,6 +188,8 @@ pub const ProcessShort = struct {
     state: []const u8,
     mailbox: u32,
     mailbox_max: u32,
+    mailbox_queues: [4]u32,
+    priority: []const u8,
     trap_exit: bool,
     parent: Pid,
     messages_in: u64,
@@ -223,6 +237,8 @@ fn shortOf(n: *Node, proc: *Proc, a: Allocator) !ProcessShort {
         .state = proc.stateName(),
         .mailbox = proc.mb_count,
         .mailbox_max = n.options.mailbox_max,
+        .mailbox_queues = proc.mb_counts,
+        .priority = proc.send_priority.name(),
         .trap_exit = proc.trap_exit,
         .parent = proc.parent,
         .messages_in = proc.messages_in,

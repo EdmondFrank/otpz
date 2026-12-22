@@ -26,7 +26,16 @@ pub const ExitReason = types.ExitReason;
 pub const Envelope = types.Envelope;
 pub const Payload = types.Payload;
 pub const MsgKind = types.MsgKind;
+pub const MessagePriority = types.MessagePriority;
 pub const Atom = types.Atom;
+
+/// What happens when a full mailbox receives another message.
+pub const MailboxOverflow = enum {
+    /// Reject the new message (sender sees `false`, `drops` increments).
+    drop_new,
+    /// Evict the head of the lowest-priority non-empty lane, then enqueue.
+    drop_oldest,
+};
 
 pub const BehaviorKind = enum {
     actor,
@@ -60,7 +69,7 @@ pub const Behavior = struct {
 pub const Watcher = struct { pid: Pid, ref: Ref };
 pub const Monitored = struct { pid: Pid, ref: Ref };
 
-const ProcState = enum { runnable, running, waiting_mailbox, waiting_call, terminating, finished };
+const ProcState = enum { runnable, running, waiting_mailbox, waiting_select, waiting_call, terminating, finished };
 
 threadlocal var current_proc: ?*Proc = null;
 threadlocal var current_scheduler: ?*Node = null;
@@ -210,7 +219,7 @@ const Timer = struct {
     deadline_ns: i96 = 0,
     ptr: ?*anyopaque = null,
     pending: bool = true,
-    kind: enum { call, wait_dead, sleep, proc_timeout, send_timer } = .call,
+    kind: enum { call, wait_dead, sleep, select, proc_timeout, send_timer } = .call,
     heap_index: usize = std.math.maxInt(usize),
 };
 
@@ -251,6 +260,12 @@ const SleepReq = struct {
     timer: Timer = .{ .kind = .sleep },
 };
 
+const SelectReq = struct {
+    proc: *Proc,
+    timed_out: bool = false,
+    timer: Timer = .{ .kind = .select, .pending = false },
+};
+
 /// Ref-counted immutable payload shared by local event fan-out deliveries.
 pub const SharedPayload = struct {
     refs: std.atomic.Value(u32),
@@ -282,6 +297,7 @@ const Msg = struct {
     from: Pid = Pid.zero,
     to: Pid = Pid.zero,
     ref: Ref = 0,
+    priority: MessagePriority = .normal,
     reason: ExitReason = .{},
     err: u8 = 0,
     payload: ?[]u8 = null,
@@ -359,11 +375,17 @@ pub const Proc = struct {
     run_queued: bool = false,
     ctx: fiber.Context = undefined,
     fiber_entry: fiber.Entry = undefined,
-    stack_idx: u32 = 0,
+    stack: []align(16) u8 = &.{},
     arena_state: std.heap.ArenaAllocator = undefined,
-    mb_head: ?*Msg = null,
-    mb_tail: ?*Msg = null,
+    mb_heads: [MessagePriority.count]?*Msg = @splat(null),
+    mb_tails: [MessagePriority.count]?*Msg = @splat(null),
+    mb_counts: [MessagePriority.count]u32 = @splat(0),
     mb_count: u32 = 0,
+    send_priority: MessagePriority = .normal,
+    mailbox_max: ?u32 = null,
+    reductions: u32 = 0,
+    pool_idx: u32 = 0,
+    pool_free_next: u32 = 0,
     stop_requested: bool = false,
     stop_reason: ExitReason = .{},
     exit_reason: ExitReason = .{},
@@ -385,6 +407,7 @@ pub const Proc = struct {
             .runnable => "runnable",
             .running => "running",
             .waiting_mailbox => "waiting_mailbox",
+            .waiting_select => "waiting_select",
             .waiting_call => "waiting_call",
             .terminating => "terminating",
             .finished => "finished",
@@ -397,15 +420,25 @@ pub const NodeOptions = struct {
     log_level: log_mod.Level = .info,
     log_sink: log_mod.Sink = .stderr,
     listen: ?[]const u8 = null,
-    max_procs: u32 = 256,
-    stack_bytes: u32 = 256 * 1024,
+    max_procs: u32 = 262_144,
+    stack_bytes: u32 = 64 * 1024,
     mailbox_max: u32 = 4096,
+    mailbox_overflow: MailboxOverflow = .drop_new,
     envelope_max: u32 = 4096,
+    /// Reductions (messages sent/received/calls/timer ops) a process may spend
+    /// before the scheduler requeues it. 0 disables reduction accounting.
+    reduction_budget: u32 = 4000,
 };
 
 pub const SpawnOptions = struct {
     name: ?[]const u8 = null,
     trap_exit: bool = false,
+    /// Default priority for messages sent by this process.
+    send_priority: MessagePriority = .normal,
+    /// Per-process mailbox bound override; null uses the node default.
+    mailbox_max: ?u32 = null,
+    /// Optional larger (or smaller) fiber stack than the node default.
+    stack_bytes: ?u32 = null,
 };
 
 pub const SendTarget = union(enum) {
@@ -413,9 +446,55 @@ pub const SendTarget = union(enum) {
     name: struct { node: u32, name: []const u8 },
 };
 
+/// Borrowed view of a mailbox message passed to a selective-receive predicate.
+pub const MessageView = struct {
+    kind: MsgKind,
+    from: Pid,
+    to: Pid,
+    ref: Ref,
+    priority: MessagePriority,
+    err: u8,
+    payload: []const u8,
+    reason: ExitReason,
+};
+
+/// Filter for `receive`. All specified fields must match; `match` runs last.
+pub const ReceiveSelector = struct {
+    kind: ?MsgKind = null,
+    from: ?Pid = null,
+    ref: ?Ref = null,
+    priority: ?MessagePriority = null,
+    match: ?*const fn (*const MessageView, ?*anyopaque) bool = null,
+    match_ctx: ?*anyopaque = null,
+};
+
+pub const ReceiveError = error{ NotOnScheduler, NotInProcess, ProcessStopped };
+
+/// An envelope removed from the mailbox by `receive`. `env.payload` stays
+/// valid until `deinit` is called.
+pub const Received = struct {
+    node: *Node,
+    env: Envelope,
+    priority: MessagePriority,
+    raw: *anyopaque,
+
+    pub fn deinit(self: *Received) void {
+        const m: *Msg = @ptrCast(@alignCast(self.raw));
+        self.node.releaseMsg(m);
+        self.* = undefined;
+    }
+
+    pub fn payloadBytes(self: *const Received) []const u8 {
+        return switch (self.env.payload) {
+            .none => &.{},
+            .bytes => |b| b,
+        };
+    }
+};
+
 const Command = union(enum) {
     spawn: struct { behavior: Behavior, opts: SpawnOptions, wait: *Wait(anyerror!Pid) },
-    call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall },
+    call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall, priority: MessagePriority = .normal },
     enqueue: struct { env: Envelope, wait: *Wait(bool) },
     deliver_env: struct { env: Envelope },
     deliver_reply: struct { ref: Ref, payload: Payload, err: ?CallError },
@@ -449,6 +528,150 @@ const Command = union(enum) {
     exit_loop: struct {},
 };
 
+/// Lazy slab pool for base-sized fiber stacks. Slabs are allocated on demand
+/// and stacks are recycled LIFO when processes exit.
+const StackPool = struct {
+    alloc: Allocator,
+    base_bytes: u32,
+    slab_stacks: u32,
+    slabs: std.ArrayList([]align(16) u8) = .empty,
+    free: std.ArrayList([]align(16) u8) = .empty,
+    slab_count: u32 = 0,
+    allocated_bytes: u64 = 0,
+    acquisitions: u64 = 0,
+    reuses: u64 = 0,
+    large_acquisitions: u64 = 0,
+
+    fn init(alloc: Allocator, base_bytes: u32) StackPool {
+        const target_slab: usize = 2 * 1024 * 1024;
+        var per = target_slab / @max(@as(usize, base_bytes), 1);
+        if (per < 1) per = 1;
+        if (per > 512) per = 512;
+        return .{ .alloc = alloc, .base_bytes = base_bytes, .slab_stacks = @intCast(per) };
+    }
+
+    fn acquire(self: *StackPool, requested: ?u32) ![]align(16) u8 {
+        const wanted: u32 = requested orelse self.base_bytes;
+        if (wanted == self.base_bytes) {
+            if (self.free.pop()) |s| {
+                self.reuses += 1;
+                self.acquisitions += 1;
+                return s;
+            }
+            if (self.free.capacity == 0) try self.free.ensureTotalCapacity(self.alloc, self.slab_stacks * 2);
+            const slab = try self.alloc.alignedAlloc(u8, .@"16", @as(usize, self.base_bytes) * self.slab_stacks);
+            errdefer self.alloc.free(slab);
+            try self.slabs.append(self.alloc, slab);
+            self.slab_count += 1;
+            self.allocated_bytes += slab.len;
+            var i: usize = 0;
+            while (i + 1 < self.slab_stacks) : (i += 1) {
+                try self.free.append(self.alloc, @alignCast(slab[i * self.base_bytes .. (i + 1) * self.base_bytes]));
+            }
+            self.acquisitions += 1;
+            const last = self.slab_stacks - 1;
+            return @alignCast(slab[last * self.base_bytes .. (last + 1) * self.base_bytes]);
+        }
+        const stack = try self.alloc.alignedAlloc(u8, .@"16", wanted);
+        self.large_acquisitions += 1;
+        self.acquisitions += 1;
+        self.allocated_bytes += wanted;
+        return stack;
+    }
+
+    fn release(self: *StackPool, stack: []align(16) u8) void {
+        if (stack.len == 0) return;
+        if (stack.len == self.base_bytes) {
+            self.free.append(self.alloc, stack) catch {};
+            return;
+        }
+        if (self.allocated_bytes >= stack.len) self.allocated_bytes -= stack.len;
+        self.alloc.free(stack);
+    }
+
+    fn deinit(self: *StackPool) void {
+        for (self.slabs.items) |slab| self.alloc.free(slab);
+        self.slabs.deinit(self.alloc);
+        self.free.deinit(self.alloc);
+    }
+};
+
+/// Lazy chunked allocator for Proc structs so a large `max_procs` carries no
+/// upfront allocation cost.
+const ProcPool = struct {
+    alloc: Allocator,
+    max: u32,
+    chunk_size: u32 = 1024,
+    chunks: std.ArrayList([]Proc) = .empty,
+    created: u32 = 0,
+    free_head: u32 = pool.sentinel_none,
+    in_use: u32 = 0,
+    peak: u32 = 0,
+
+    fn init(alloc: Allocator, max: u32) ProcPool {
+        return .{ .alloc = alloc, .max = max };
+    }
+
+    fn locate(self: *const ProcPool, idx: u32) *Proc {
+        const ci: usize = idx / self.chunk_size;
+        const off: usize = idx % self.chunk_size;
+        return &self.chunks.items[ci][off];
+    }
+
+    fn addChunk(self: *ProcPool) !void {
+        const remaining = self.max - self.created;
+        const n: u32 = @min(self.chunk_size, remaining);
+        if (n == 0) return error.OutOfMemory;
+        const chunk = try self.alloc.alloc(Proc, n);
+        errdefer self.alloc.free(chunk);
+        try self.chunks.append(self.alloc, chunk);
+        const chunk_base = self.created;
+        self.created += n;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const idx = chunk_base + i;
+            chunk[i].pool_free_next = self.free_head;
+            self.free_head = idx;
+        }
+    }
+
+    fn acquire(self: *ProcPool) ?*Proc {
+        if (self.free_head == pool.sentinel_none) {
+            if (self.created >= self.max) return null;
+            self.addChunk() catch return null;
+        }
+        const idx = self.free_head;
+        const p = self.locate(idx);
+        self.free_head = p.pool_free_next;
+        p.pool_idx = idx;
+        p.pool_free_next = 0;
+        self.in_use += 1;
+        if (self.in_use > self.peak) self.peak = self.in_use;
+        return p;
+    }
+
+    fn release(self: *ProcPool, p: *Proc) void {
+        p.pool_free_next = self.free_head;
+        self.free_head = p.pool_idx;
+        self.in_use -= 1;
+    }
+
+    fn deinit(self: *ProcPool) void {
+        for (self.chunks.items) |chunk| self.alloc.free(chunk);
+        self.chunks.deinit(self.alloc);
+    }
+};
+
+pub const StackStats = struct {
+    slabs: u32,
+    slab_stacks: u32,
+    allocated_bytes: u64,
+    free_stacks: u32,
+    acquisitions: u64,
+    reuses: u64,
+    large_acquisitions: u64,
+};
+
 pub const Node = struct {
     alloc: Allocator,
     io: std.Io,
@@ -474,11 +697,9 @@ pub const Node = struct {
     procs: std.AutoHashMapUnmanaged(u64, *Proc) = .empty,
     names: std.StringHashMapUnmanaged(u64) = .empty,
     pending: std.AutoHashMapUnmanaged(Ref, *PendingCall) = .empty,
-    proc_pool: pool.Pool(Proc) = undefined,
+    proc_pool: ProcPool = undefined,
     msg_pool: MsgPool = undefined,
-    stack_mem: []align(16) u8 = &.{},
-    stack_next: []u32 = &.{},
-    stack_free_head: u32 = pool.sentinel_none,
+    stack_pool: StackPool = undefined,
     buffers: BufferPool = .{},
     run_head: ?*Proc = null,
     run_tail: ?*Proc = null,
@@ -492,6 +713,7 @@ pub const Node = struct {
     shutdown_wait: ?*Wait(void) = null,
 
     pub fn init(alloc: Allocator, io: std.Io, name: []const u8, opts: NodeOptions) !*Node {
+        if (opts.stack_bytes < 1024 or opts.stack_bytes % 16 != 0) return error.InvalidArgument;
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
         const cookie_copy = try alloc.dupe(u8, opts.cookie);
@@ -516,23 +738,20 @@ pub const Node = struct {
             self.metrics.deinit();
             self.log.deinit();
         }
-        self.proc_pool = try pool.Pool(Proc).init(alloc, opts.max_procs);
-        errdefer self.proc_pool.deinit(alloc);
+        self.proc_pool = ProcPool.init(alloc, opts.max_procs);
+        errdefer self.proc_pool.deinit();
         self.msg_pool = try MsgPool.init(alloc, opts.envelope_max);
         errdefer self.msg_pool.deinit(alloc);
-        self.stack_mem = try alloc.alignedAlloc(u8, .@"16", @as(usize, opts.stack_bytes) * opts.max_procs);
-        errdefer alloc.free(self.stack_mem);
-        self.stack_next = try alloc.alloc(u32, opts.max_procs);
-        errdefer alloc.free(self.stack_next);
-        for (0..opts.max_procs) |i| self.stack_next[i] = if (i + 1 < opts.max_procs) @intCast(i + 1) else pool.sentinel_none;
-        self.stack_free_head = if (opts.max_procs == 0) pool.sentinel_none else 0;
+        self.stack_pool = StackPool.init(alloc, opts.stack_bytes);
+        errdefer self.stack_pool.deinit();
         self.buffers = try BufferPool.init(alloc);
         errdefer self.buffers.deinit(alloc);
-        try self.procs.ensureTotalCapacity(alloc, opts.max_procs);
+        const initial_cap: u32 = @min(opts.max_procs, 256);
+        try self.procs.ensureTotalCapacity(alloc, initial_cap);
         errdefer self.procs.deinit(alloc);
-        try self.names.ensureTotalCapacity(alloc, opts.max_procs);
+        try self.names.ensureTotalCapacity(alloc, initial_cap);
         errdefer self.names.deinit(alloc);
-        try self.pending.ensureTotalCapacity(alloc, opts.max_procs);
+        try self.pending.ensureTotalCapacity(alloc, initial_cap);
         errdefer self.pending.deinit(alloc);
         try self.timers.ensureTotalCapacity(alloc, 32);
         errdefer self.timers.deinit(alloc);
@@ -575,9 +794,8 @@ pub const Node = struct {
         self.procs.deinit(self.alloc);
         self.buffers.deinit(self.alloc);
         self.msg_pool.deinit(self.alloc);
-        self.proc_pool.deinit(self.alloc);
-        if (self.stack_next.len > 0) self.alloc.free(self.stack_next);
-        if (self.stack_mem.len > 0) self.alloc.free(self.stack_mem);
+        self.proc_pool.deinit();
+        self.stack_pool.deinit();
         self.modules.deinit();
         self.metrics.deinit();
         self.log.deinit();
@@ -830,10 +1048,14 @@ pub const Node = struct {
             name_copy = p.name_buf[0..n.len];
             if (self.names.contains(name_copy.?)) return error.NameTaken;
         }
-        const stack_idx = self.acquireStack() orelse return error.OutOfMemory;
-        errdefer self.releaseStack(stack_idx);
+        if (opts.stack_bytes) |sb| {
+            if (sb < 1024 or sb % 16 != 0) return error.InvalidArgument;
+        }
+        const stack = try self.stack_pool.acquire(opts.stack_bytes);
+        errdefer self.stack_pool.release(stack);
         const id = self.next_pid;
         self.next_pid += 1;
+        const pool_idx = p.pool_idx;
         p.* = .{
             .node = self,
             .io = self.io,
@@ -841,16 +1063,18 @@ pub const Node = struct {
             .name = name_copy,
             .behavior = behavior,
             .trap_exit = opts.trap_exit,
-            .stack_idx = stack_idx,
+            .stack = stack,
+            .send_priority = opts.send_priority,
+            .mailbox_max = opts.mailbox_max,
+            .pool_idx = pool_idx,
             .parent = if (current_proc) |cp| (if (cp.node == self) cp.pid else Pid.zero) else Pid.zero,
             .created_ns = nowNs(self),
         };
         p.arena_state = std.heap.ArenaAllocator.init(self.alloc);
         p.fiber_entry = .{ .func = procFiberMain, .arg = p };
-        const top: [*]u8 = @ptrCast(self.stack_mem.ptr + (@as(usize, stack_idx) + 1) * self.options.stack_bytes);
+        const top: [*]u8 = stack.ptr + stack.len;
         p.ctx = fiber.initContext(top, &p.fiber_entry);
         self.procs.put(self.alloc, id, p) catch |err| {
-            self.releaseStack(stack_idx);
             p.arena_state.deinit();
             return err;
         };
@@ -868,17 +1092,16 @@ pub const Node = struct {
         return p.pid;
     }
 
-    fn acquireStack(self: *Node) ?u32 {
-        const idx = self.stack_free_head;
-        if (idx == pool.sentinel_none) return null;
-        self.stack_free_head = self.stack_next[idx];
-        self.stack_next[idx] = pool.sentinel_none;
-        return idx;
-    }
-
-    fn releaseStack(self: *Node, idx: u32) void {
-        self.stack_next[idx] = self.stack_free_head;
-        self.stack_free_head = idx;
+    pub fn stackStats(self: *const Node) StackStats {
+        return .{
+            .slabs = self.stack_pool.slab_count,
+            .slab_stacks = self.stack_pool.slab_stacks,
+            .allocated_bytes = self.stack_pool.allocated_bytes,
+            .free_stacks = @intCast(self.stack_pool.free.items.len),
+            .acquisitions = self.stack_pool.acquisitions,
+            .reuses = self.stack_pool.reuses,
+            .large_acquisitions = self.stack_pool.large_acquisitions,
+        };
     }
 
     pub fn isAlive(self: *Node, pid: Pid) bool {
@@ -1034,6 +1257,178 @@ pub const Node = struct {
         return m;
     }
 
+    fn mailboxLimit(self: *Node, p: *const Proc) u32 {
+        return p.mailbox_max orelse self.options.mailbox_max;
+    }
+
+    fn mbPopHead(p: *Proc) ?*Msg {
+        var i: usize = MessagePriority.count;
+        while (i > 0) {
+            i -= 1;
+            if (p.mb_heads[i]) |m| {
+                p.mb_heads[i] = m.next;
+                if (p.mb_heads[i] == null) p.mb_tails[i] = null;
+                p.mb_counts[i] -= 1;
+                p.mb_count -= 1;
+                m.next = null;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    fn mbPopLowest(p: *Proc) ?*Msg {
+        var i: usize = 0;
+        while (i < MessagePriority.count) : (i += 1) {
+            if (p.mb_heads[i]) |m| {
+                p.mb_heads[i] = m.next;
+                if (p.mb_heads[i] == null) p.mb_tails[i] = null;
+                p.mb_counts[i] -= 1;
+                p.mb_count -= 1;
+                m.next = null;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    fn mbPushTail(p: *Proc, msg: *Msg) void {
+        const lane = msg.priority.idx();
+        msg.next = null;
+        if (p.mb_tails[lane]) |t| {
+            t.next = msg;
+        } else {
+            p.mb_heads[lane] = msg;
+        }
+        p.mb_tails[lane] = msg;
+        p.mb_counts[lane] += 1;
+        p.mb_count += 1;
+    }
+
+    fn mbPushHead(p: *Proc, msg: *Msg) void {
+        const lane = msg.priority.idx();
+        msg.next = p.mb_heads[lane];
+        p.mb_heads[lane] = msg;
+        if (p.mb_tails[lane] == null) p.mb_tails[lane] = msg;
+        p.mb_counts[lane] += 1;
+        p.mb_count += 1;
+    }
+
+    fn mbWake(self: *Node, p: *Proc) void {
+        if (p.state == .waiting_mailbox or p.state == .waiting_select) {
+            p.state = .runnable;
+            self.pushRun(p);
+        }
+    }
+
+    fn admitMsg(self: *Node, p: *Proc) bool {
+        const limit = self.mailboxLimit(p);
+        if (limit == 0 or p.mb_count < limit) return true;
+        switch (self.options.mailbox_overflow) {
+            .drop_new => {
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+                return false;
+            },
+            .drop_oldest => {
+                if (mbPopLowest(p)) |old| self.releaseMsg(old);
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+                return true;
+            },
+        }
+    }
+
+    const SelectOutcome = union(enum) { msg: *Msg, stop: *Msg, none };
+
+    fn unlinkMsg(p: *Proc, lane: usize, prev: ?*Msg, m: *Msg) void {
+        if (prev) |pv| {
+            pv.next = m.next;
+        } else {
+            p.mb_heads[lane] = m.next;
+        }
+        if (p.mb_heads[lane] == null) p.mb_tails[lane] = null;
+        p.mb_counts[lane] -= 1;
+        p.mb_count -= 1;
+        m.next = null;
+    }
+
+    fn selectorMatches(msg: *const Msg, sel: ReceiveSelector) bool {
+        if (sel.kind) |k| if (msg.kind != k) return false;
+        if (sel.from) |f| if (!msg.from.eql(f)) return false;
+        if (sel.ref) |r| if (msg.ref != r) return false;
+        if (sel.priority) |pr| if (msg.priority != pr) return false;
+        if (sel.match) |f| {
+            const view = MessageView{
+                .kind = msg.kind,
+                .from = msg.from,
+                .to = msg.to,
+                .ref = msg.ref,
+                .priority = msg.priority,
+                .err = msg.err,
+                .payload = if (msg.shared) |sp| sp.bytes else (msg.payload orelse &.{}),
+                .reason = msg.reason,
+            };
+            if (!f(&view, sel.match_ctx)) return false;
+        }
+        return true;
+    }
+
+    fn findControl(p: *Proc) ?*Msg {
+        var lane: usize = MessagePriority.count;
+        while (lane > 0) {
+            lane -= 1;
+            var prev: ?*Msg = null;
+            var cur = p.mb_heads[lane];
+            while (cur) |m| {
+                const is_stop = m.kind == .stop or (m.kind == .exit and m.reason.isAbnormal() and !p.trap_exit);
+                if (is_stop) {
+                    unlinkMsg(p, lane, prev, m);
+                    return m;
+                }
+                prev = m;
+                cur = m.next;
+            }
+        }
+        return null;
+    }
+
+    fn findMatching(p: *Proc, sel: ReceiveSelector) ?*Msg {
+        var lane: usize = MessagePriority.count;
+        while (lane > 0) {
+            lane -= 1;
+            const lane_prio: MessagePriority = @fromBackingInt(@intCast(@as(u8, @intCast(lane))));
+            if (sel.priority) |pr| if (pr != lane_prio) continue;
+            var prev: ?*Msg = null;
+            var cur = p.mb_heads[lane];
+            while (cur) |m| {
+                if (selectorMatches(m, sel)) {
+                    unlinkMsg(p, lane, prev, m);
+                    return m;
+                }
+                prev = m;
+                cur = m.next;
+            }
+        }
+        return null;
+    }
+
+    fn applyControlStop(self: *Node, p: *Proc, m: *Msg) void {
+        p.stop_reason.deinit(self.alloc);
+        p.stop_reason = m.reason;
+        m.reason = .{};
+        p.stop_requested = true;
+        self.releaseMsg(m);
+    }
+
+    fn pushMsgLocal(self: *Node, p: *Proc, msg: *Msg) bool {
+        if (!self.admitMsg(p)) {
+            self.releaseMsg(msg);
+            return false;
+        }
+        mbPushTail(p, msg);
+        self.mbWake(p);
+        return true;
+    }
+
     fn releaseMsg(self: *Node, m: *Msg) void {
         if (m.shared) |sp| {
             sp.release();
@@ -1063,11 +1458,13 @@ pub const Node = struct {
             return null;
         };
         m.reason = reason;
+        m.priority = env.priority;
         m.err = env.err;
         env.kind = .system;
         env.from = Pid.zero;
         env.to = Pid.zero;
         env.ref = 0;
+        env.priority = .normal;
         env.err = 0;
         return m;
     }
@@ -1117,23 +1514,12 @@ pub const Node = struct {
             self.releaseMsg(msg);
             return false;
         };
-        if (!p.alive.load(.acquire) or p.state == .finished or p.mb_count >= self.options.mailbox_max) {
+        if (!p.alive.load(.acquire) or p.state == .finished) {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             self.releaseMsg(msg);
             return false;
         }
-        msg.next = null;
-        if (p.mb_tail) |t| {
-            t.next = msg;
-        } else {
-            p.mb_head = msg;
-        }
-        p.mb_tail = msg;
-        p.mb_count += 1;
-        if (p.state == .waiting_mailbox) {
-            p.state = .runnable;
-            self.pushRun(p);
-        }
+        if (!self.pushMsgLocal(p, msg)) return false;
         self.noteMessageOut(msg.from);
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
         return true;
@@ -1153,28 +1539,20 @@ pub const Node = struct {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             return false;
         };
-        if (!p.alive.load(.acquire) or p.state == .finished or p.mb_count >= self.options.mailbox_max) {
+        if (!p.alive.load(.acquire) or p.state == .finished) {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             return false;
         }
+        if (!self.admitMsg(p)) return false;
         const msg = self.newMsg(.event, from, to, 0, null, null) orelse {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             return false;
         };
         shared.retain();
         msg.shared = shared;
-        msg.next = null;
-        if (p.mb_tail) |t| {
-            t.next = msg;
-        } else {
-            p.mb_head = msg;
-        }
-        p.mb_tail = msg;
-        p.mb_count += 1;
-        if (p.state == .waiting_mailbox) {
-            p.state = .runnable;
-            self.pushRun(p);
-        }
+        msg.priority = .normal;
+        mbPushTail(p, msg);
+        self.mbWake(p);
         self.noteMessageOut(from);
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
         return true;
@@ -1256,7 +1634,7 @@ pub const Node = struct {
             .none => null,
             .bytes => |b| b,
         };
-        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms);
+        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms, .normal);
         if (resp.lease != null) {
             const bytes = self.alloc.dupe(u8, resp.payload.bytes) catch {
                 resp.release(self);
@@ -1268,7 +1646,7 @@ pub const Node = struct {
         return resp.payload;
     }
 
-    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
         _ = caller;
         if (self.onScheduler()) {
             const p = current_proc orelse {
@@ -1279,12 +1657,12 @@ pub const Node = struct {
                 self.releaseReq(req_bytes, req_lease);
                 return error.NoProcess;
             }
-            return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms);
+            return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms, priority);
         }
-        return self.externalCall(target, req_bytes, req_lease, timeout_ms);
+        return self.externalCall(target, req_bytes, req_lease, timeout_ms, priority);
     }
 
-    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease) bool {
+    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, priority: MessagePriority) bool {
         var heap: []u8 = &.{};
         if (req_lease != null) {
             const b = self.alloc.dupe(u8, req_bytes orelse &.{}) catch {
@@ -1299,13 +1677,13 @@ pub const Node = struct {
         switch (target) {
             .name => |n| return self.dist.sendNameEnvelope(n.node, n.name, .call, from, ref, .{ .bytes = heap }),
             .pid => |p| {
-                const env = Envelope{ .kind = .call, .from = from, .to = to_pid orelse p, .ref = ref, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
+                const env = Envelope{ .kind = .call, .from = from, .to = to_pid orelse p, .ref = ref, .priority = priority, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
                 return self.dist.sendEnvelope(to_pid orelse p, env);
             },
         }
     }
 
-    fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+    fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
         var local_pid: ?Pid = null;
         var is_remote = false;
         var pending_target: Pid = Pid.zero;
@@ -1334,7 +1712,7 @@ pub const Node = struct {
             return error.NoProcess;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease)) {
+            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease, priority)) {
                 _ = self.pending.remove(ref);
                 return error.NoProcess;
             }
@@ -1345,6 +1723,7 @@ pub const Node = struct {
                 self.releaseReq(req_bytes, req_lease);
                 return error.NoProcess;
             };
+            msg.priority = priority;
             if (!self.enqueueMsgLocal(to, msg)) {
                 _ = self.pending.remove(ref);
                 return error.NoProcess;
@@ -1366,14 +1745,14 @@ pub const Node = struct {
         return resp;
     }
 
-    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32) CallError!Response {
+    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
         if (req_lease != null) {
             self.releaseReq(req_bytes, req_lease);
             return error.NoProcess;
         }
         const ref = self.newRef();
         var slot = PendingCall{ .ref = ref, .waiter = .external };
-        self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot } });
+        self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot, .priority = priority } });
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
         const io = self.io;
         slot.mu.lockUncancelable(io);
@@ -1411,7 +1790,7 @@ pub const Node = struct {
         return .{ .payload = payload, .lease = null };
     }
 
-    fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall) void {
+    fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall, priority: MessagePriority) void {
         var to_pid: ?Pid = null;
         var is_remote = false;
         switch (target) {
@@ -1438,7 +1817,7 @@ pub const Node = struct {
             return;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null)) {
+            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null, priority)) {
                 _ = self.pending.remove(ref);
                 self.completeSlotError(slot, error.NoProcess);
                 return;
@@ -1457,6 +1836,7 @@ pub const Node = struct {
             self.completeSlotError(slot, error.NoProcess);
             return;
         };
+        msg.priority = priority;
         if (!self.enqueueMsgLocal(to, msg)) {
             _ = self.pending.remove(ref);
             self.completeSlotError(slot, error.NoProcess);
@@ -1663,14 +2043,9 @@ pub const Node = struct {
         if (!p.alive.load(.acquire) or p.state == .finished) return;
         const msg = self.newMsg(.stop, Pid.zero, pid, 0, null, null) orelse return;
         msg.reason = .{ .kind = .killed };
-        msg.next = p.mb_head;
-        p.mb_head = msg;
-        if (p.mb_tail == null) p.mb_tail = msg;
-        p.mb_count += 1;
-        if (p.state == .waiting_mailbox) {
-            p.state = .runnable;
-            self.pushRun(p);
-        }
+        msg.priority = .max;
+        Node.mbPushHead(p, msg);
+        self.mbWake(p);
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
     }
 
@@ -1866,18 +2241,22 @@ pub const Node = struct {
         current_proc = null;
         switch (p.state) {
             .runnable => self.pushRun(p),
-            .waiting_mailbox, .waiting_call, .terminating, .running => {},
+            .waiting_mailbox, .waiting_select, .waiting_call, .terminating, .running => {},
             .finished => self.finishProc(p),
         }
     }
 
     fn finishProc(self: *Node, p: *Proc) void {
         p.alive.store(false, .release);
-        while (p.mb_head) |m| {
-            p.mb_head = m.next;
-            self.releaseMsg(m);
+        var lane: usize = 0;
+        while (lane < MessagePriority.count) : (lane += 1) {
+            while (p.mb_heads[lane]) |m| {
+                p.mb_heads[lane] = m.next;
+                self.releaseMsg(m);
+            }
+            p.mb_tails[lane] = null;
+            p.mb_counts[lane] = 0;
         }
-        p.mb_tail = null;
         p.mb_count = 0;
         self.detachTimerIfSet(&p.timeout_timer);
         self.events.onProcExit(self, p);
@@ -1889,7 +2268,7 @@ pub const Node = struct {
         p.watchers.deinit(self.alloc);
         p.monitored.deinit(self.alloc);
         p.arena_state.deinit();
-        self.releaseStack(p.stack_idx);
+        self.stack_pool.release(p.stack);
         self.proc_pool.release(p);
     }
 
@@ -1997,6 +2376,14 @@ pub const Node = struct {
                         self.pushRun(req.proc);
                     }
                 },
+                .select => {
+                    const req: *SelectReq = @ptrCast(@alignCast(t.ptr.?));
+                    req.timed_out = true;
+                    if (req.proc.state == .waiting_select) {
+                        req.proc.state = .runnable;
+                        self.pushRun(req.proc);
+                    }
+                },
                 .send_timer => {
                     const st: *SendTimer = @ptrCast(@alignCast(t.ptr.?));
                     self.fireSendTimer(st);
@@ -2037,7 +2424,7 @@ pub const Node = struct {
         const io = self.io;
         switch (cmd) {
             .spawn => |c| c.wait.complete(io, self.spawnDirect(c.behavior, c.opts)),
-            .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot),
+            .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot, c.priority),
             .enqueue => |c| c.wait.complete(io, self.enqueueEnvelopeDirect(c.env.to, c.env)),
             .deliver_env => |c| self.deliverEnvDirect(c.env),
             .deliver_reply => |c| self.completePendingByRef(c.ref, c.payload, c.err),
@@ -2147,6 +2534,18 @@ fn schedulerMain(node: *Node) void {
     current_scheduler = null;
 }
 
+fn failProc(p: *Proc, err: anyerror) void {
+    const node = p.node;
+    p.exit_reason.deinit(node.alloc);
+    if (p.stop_requested) {
+        p.stop_requested = false;
+        p.exit_reason = p.stop_reason;
+        p.stop_reason = .{};
+    } else {
+        p.exit_reason = reasonFromError(node.alloc, err);
+    }
+}
+
 fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
     const p: *Proc = @ptrCast(@alignCast(ctx));
     const node = p.node;
@@ -2159,14 +2558,12 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
     };
     if (!failed) {
         loop: while (true) {
-            var handled: u32 = 0;
-            while (p.mb_head == null) {
+            while (p.mb_count == 0) {
                 if (p.timeout_fired) {
                     p.timeout_fired = false;
                     if (p.behavior.vtable.handle_timeout) |hook| {
                         hook(p.behavior.ctx, p) catch |err| {
-                            p.exit_reason.deinit(node.alloc);
-                            p.exit_reason = reasonFromError(node.alloc, err);
+                            failProc(p, err);
                             break :loop;
                         };
                         if (p.stop_requested) {
@@ -2185,11 +2582,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
             // A message cancels any pending idle timeout.
             node.detachTimerIfSet(&p.timeout_timer);
             p.timeout_fired = false;
-            var msg = p.mb_head.?;
-            p.mb_head = msg.next;
-            if (p.mb_head == null) p.mb_tail = null;
-            p.mb_count -= 1;
-            msg.next = null;
+            var msg = Node.mbPopHead(p).?;
             p.messages_in += 1;
             _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
             const env_payload: Payload = if (msg.shared) |sp|
@@ -2203,6 +2596,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
                 .from = msg.from,
                 .to = msg.to,
                 .ref = msg.ref,
+                .priority = msg.priority,
                 .payload = env_payload,
                 .reason = msg.reason,
                 .err = msg.err,
@@ -2212,14 +2606,14 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
                     if (p.trap_exit) {
                         p.behavior.vtable.handle_exit(p.behavior.ctx, p, msg.from, msg.reason) catch |err| {
                             node.releaseMsg(msg);
-                            p.exit_reason.deinit(node.alloc);
-                            p.exit_reason = reasonFromError(node.alloc, err);
+                            failProc(p, err);
                             break :loop;
                         };
                     } else if (msg.reason.isAbnormal()) {
                         p.exit_reason.deinit(node.alloc);
                         p.exit_reason = msg.reason;
                         msg.reason = .{};
+                        p.stop_requested = false;
                         node.releaseMsg(msg);
                         break :loop;
                     }
@@ -2234,8 +2628,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
                 else => {
                     p.behavior.vtable.handle(p.behavior.ctx, p, &env) catch |err| {
                         node.releaseMsg(msg);
-                        p.exit_reason.deinit(node.alloc);
-                        p.exit_reason = reasonFromError(node.alloc, err);
+                        failProc(p, err);
                         break :loop;
                     };
                 },
@@ -2248,10 +2641,13 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
                 p.stop_reason = .{};
                 break :loop;
             }
-            handled += 1;
-            if (handled >= 64) {
-                handled = 0;
-                if (p.mb_head != null) {
+            // Reduction-budget preemption: after enough work, requeue the
+            // fiber behind other runnable processes.
+            p.reductions += 1;
+            const budget = node.options.reduction_budget;
+            if (budget > 0 and p.reductions >= budget) {
+                p.reductions = 0;
+                if (p.mb_count > 0) {
                     p.state = .runnable;
                     fiber.switchContext(&p.ctx, &node.sched_ctx);
                 }
@@ -2345,9 +2741,84 @@ pub fn clearProcTimeout(p: *Proc) void {
 pub fn yield(node: *Node) void {
     if (current_proc) |p| {
         if (p.node == node and node.onScheduler()) {
+            p.reductions = 0;
             p.state = .runnable;
             fiber.switchContext(&p.ctx, &node.sched_ctx);
         }
+    }
+}
+
+/// Charge `n` reductions to the current fiber and yield to the scheduler when
+/// the node's reduction budget is exhausted. Long CPU-bound loops in user code
+/// can call this to stay cooperative. No-op outside a process fiber.
+pub fn bumpReductions(node: *Node, n: u32) void {
+    if (!node.onScheduler()) return;
+    const p = current_proc orelse return;
+    if (p.node != node) return;
+    const budget = node.options.reduction_budget;
+    if (budget == 0) return;
+    p.reductions +|= n;
+    if (p.reductions >= budget) {
+        p.reductions = 0;
+        p.state = .runnable;
+        fiber.switchContext(&p.ctx, &node.sched_ctx);
+    }
+}
+
+/// Selectively receive the first message matching `selector`, leaving
+/// non-matching messages in the mailbox in order. `timeout_ms == null` waits
+/// indefinitely; `0` polls once. Returns null on timeout. A `.stop` or
+/// untrapped abnormal `.exit` control message interrupts with
+/// `error.ProcessStopped`.
+pub fn receive(node: *Node, selector: ReceiveSelector, timeout_ms: ?u32) ReceiveError!?Received {
+    if (!node.onScheduler()) return error.NotOnScheduler;
+    const p = current_proc orelse return error.NotInProcess;
+    if (p.node != node) return error.NotInProcess;
+    while (true) {
+        if (Node.findControl(p)) |m| {
+            node.applyControlStop(p, m);
+            return error.ProcessStopped;
+        }
+        if (Node.findMatching(p, selector)) |m| {
+            p.messages_in += 1;
+            _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
+            const payload: Payload = if (m.shared) |sp|
+                (if (sp.bytes.len > 0) .{ .bytes = sp.bytes } else .none)
+            else if (m.payload) |b|
+                .{ .bytes = b }
+            else
+                .none;
+            const env = Envelope{
+                .kind = m.kind,
+                .from = m.from,
+                .to = m.to,
+                .ref = m.ref,
+                .priority = m.priority,
+                .payload = payload,
+                .reason = m.reason,
+                .err = m.err,
+            };
+            bumpReductions(node, 1);
+            return Received{ .node = node, .env = env, .priority = m.priority, .raw = @ptrCast(m) };
+        }
+        if (timeout_ms) |ms| {
+            if (ms == 0) return null;
+        }
+        var req = SelectReq{ .proc = p };
+        if (timeout_ms) |ms| {
+            req.timer = .{
+                .deadline_ns = nowNs(node) + @as(i96, @intCast(ms)) * std.time.ns_per_ms,
+                .ptr = @ptrCast(&req),
+                .pending = true,
+                .kind = .select,
+            };
+            node.pushTimer(&req.timer);
+            if (req.timer.heap_index == std.math.maxInt(usize)) return null;
+        }
+        p.state = .waiting_select;
+        fiber.switchContext(&p.ctx, &node.sched_ctx);
+        node.detachTimerIfSet(&req.timer);
+        if (req.timed_out) return null;
     }
 }
 
@@ -2423,18 +2894,33 @@ pub fn decodePayload(comptime T: type, alloc: Allocator, payload: *const Payload
     }
 }
 
-fn sendKind(to: Pid, kind: MsgKind, value: anytype) bool {
+fn sendKindPrio(to: Pid, kind: MsgKind, value: anytype, priority: ?MessagePriority) bool {
     const node = lookupNode(to.node) orelse return false;
+    const prio: MessagePriority = priority orelse blk: {
+        if (current_proc) |p| {
+            if (p.node == node) break :blk p.send_priority;
+        }
+        break :blk .normal;
+    };
     var buf = node.encodeValue(value) catch return false;
-    if (node.onScheduler()) {
-        const msg = node.newMsg(kind, currentPid(node), to, 0, buf.bytes, buf.lease) orelse {
-            buf.release(node);
-            return false;
-        };
-        return node.enqueueMsgLocal(to, msg);
-    }
-    const env = Envelope{ .kind = kind, .from = currentPid(node), .to = to, .payload = if (buf.bytes.len > 0) .{ .bytes = buf.bytes } else .none };
-    return node.enqueue(to, env);
+    const ok = blk: {
+        if (node.onScheduler()) {
+            const msg = node.newMsg(kind, currentPid(node), to, 0, buf.bytes, buf.lease) orelse {
+                buf.release(node);
+                break :blk false;
+            };
+            msg.priority = prio;
+            break :blk node.enqueueMsgLocal(to, msg);
+        }
+        const env = Envelope{ .kind = kind, .from = currentPid(node), .to = to, .priority = prio, .payload = if (buf.bytes.len > 0) .{ .bytes = buf.bytes } else .none };
+        break :blk node.enqueue(to, env);
+    };
+    if (ok and node.onScheduler()) bumpReductions(node, 1);
+    return ok;
+}
+
+fn sendKind(to: Pid, kind: MsgKind, value: anytype) bool {
+    return sendKindPrio(to, kind, value, null);
 }
 
 pub fn send(to: Pid, value: anytype) bool {
@@ -2445,10 +2931,33 @@ pub fn cast(to: Pid, value: anytype) bool {
     return sendKind(to, .cast, value);
 }
 
+/// Asynchronous send with an explicit mailbox priority.
+pub fn sendPriority(to: Pid, value: anytype, priority: MessagePriority) bool {
+    return sendKindPrio(to, .send, value, priority);
+}
+
+/// Asynchronous cast with an explicit mailbox priority.
+pub fn castPriority(to: Pid, value: anytype, priority: MessagePriority) bool {
+    return sendKindPrio(to, .cast, value, priority);
+}
+
+fn currentSendPriority(node: *Node) MessagePriority {
+    if (current_proc) |p| {
+        if (p.node == node) return p.send_priority;
+    }
+    return .normal;
+}
+
 pub fn call(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const node = lookupNode(to.node) orelse return error.NoProcess;
+    return callPriority(to, req, ReplyT, timeout_ms, alloc, currentSendPriority(node));
+}
+
+/// Synchronous call with an explicit mailbox priority.
+pub fn callPriority(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator, priority: MessagePriority) !ReplyT {
+    const node = lookupNode(to.node) orelse return error.NoProcess;
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms);
+    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, priority);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,
@@ -2472,7 +2981,7 @@ pub fn sendByName(node: *Node, remote_node: u32, name: []const u8, kind: MsgKind
 
 pub fn callByName(node: *Node, remote_node: u32, name: []const u8, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms);
+    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms, currentSendPriority(node));
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,
