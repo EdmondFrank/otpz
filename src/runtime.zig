@@ -384,6 +384,7 @@ pub const Proc = struct {
     send_priority: MessagePriority = .normal,
     mailbox_max: ?u32 = null,
     reductions: u32 = 0,
+    total_reductions: u64 = 0,
     pool_idx: u32 = 0,
     pool_free_next: u32 = 0,
     stop_requested: bool = false,
@@ -671,6 +672,24 @@ pub const StackStats = struct {
     reuses: u64,
     large_acquisitions: u64,
 };
+
+pub const ProcStats = struct {
+    created: u32,
+    in_use: u32,
+    peak: u32,
+    chunks: u32,
+    max: u32,
+};
+
+/// Estimated memory attributed to a process: the proc struct itself, its fiber
+/// stack, arena capacity and mailbox envelope overhead. Message payloads are
+/// not included.
+pub fn procMemoryEstimate(p: *const Proc) u64 {
+    const arena_bytes: u64 = p.arena_state.queryCapacity();
+    return @sizeOf(Proc) + @as(u64, p.stack.len) + arena_bytes +
+        @as(u64, p.mb_count) * @sizeOf(Msg) +
+        @as(u64, p.links.items.len) * @sizeOf(Pid);
+}
 
 pub const Node = struct {
     alloc: Allocator,
@@ -1101,6 +1120,16 @@ pub const Node = struct {
             .acquisitions = self.stack_pool.acquisitions,
             .reuses = self.stack_pool.reuses,
             .large_acquisitions = self.stack_pool.large_acquisitions,
+        };
+    }
+
+    pub fn procStats(self: *const Node) ProcStats {
+        return .{
+            .created = self.proc_pool.created,
+            .in_use = self.proc_pool.in_use,
+            .peak = self.proc_pool.peak,
+            .chunks = @intCast(self.proc_pool.chunks.items.len),
+            .max = self.proc_pool.max,
         };
     }
 
@@ -2643,6 +2672,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
             }
             // Reduction-budget preemption: after enough work, requeue the
             // fiber behind other runnable processes.
+            p.total_reductions +|= 1;
             p.reductions += 1;
             const budget = node.options.reduction_budget;
             if (budget > 0 and p.reductions >= budget) {
@@ -2755,6 +2785,7 @@ pub fn bumpReductions(node: *Node, n: u32) void {
     if (!node.onScheduler()) return;
     const p = current_proc orelse return;
     if (p.node != node) return;
+    p.total_reductions +|= n;
     const budget = node.options.reduction_budget;
     if (budget == 0) return;
     p.reductions +|= n;

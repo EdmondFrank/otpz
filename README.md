@@ -94,7 +94,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 57 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
+zig build test    # 59 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
 zig build run     # examples/demo.zig
 ```
 
@@ -240,11 +240,14 @@ here to register the process name and to open the results collector's file).
 a JSON API and a built-in single-page UI (modelled on Ergo's observer: read
 plane under `/api/*`, optional manage plane, loopback by default). Start it with
 `otp.observer.Server.start(node, .{ .listen = "127.0.0.1:9911" })` and call
-`deinit()` to stop. Endpoints: `/api/node`, `/api/processes`,
-`/api/process?pid=...`, `/api/applications`, `/api/tree?app=...`, `/api/events`,
-`/api/network`, `/api/modules`, `/api/metrics`, `/api/logs`; manage endpoints
-(`POST /api/process/kill`, `/api/process/exit`, `PUT /api/log-level`,
-`POST /api/applications/stop`) are refused when `Options.read_only = true`.
+`deinit()` to stop. Endpoints: `/api/node`, `/api/overview`, `/api/processes`
+(supports `sort`, `order`, `offset`, `min_mailbox`, `min_reductions`,
+`min_memory`), `/api/process?pid=...`, `/api/applications`, `/api/tree?app=...`,
+`/api/events`, `/api/registry`, `/api/network`, `/api/modules`, `/api/metrics`,
+`/api/logs`; manage endpoints (`POST /api/process/kill`, `/api/process/exit`,
+`PUT /api/log-level`, `/api/applications/stop`) are refused when
+`Options.read_only = true`. Responses carry `schema_version` and
+`/api/capabilities` advertises supported surfaces.
 Reads are marshalled to the scheduler via `Node.runOnScheduler`, so observer
 threads never race runtime state. The snapshots are also available directly as
 `otp.inspect`. Demo: `zig build run-observer`.

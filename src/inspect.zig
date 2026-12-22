@@ -13,6 +13,9 @@ const dist = @import("dist.zig");
 const hotload = @import("hotload.zig");
 const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
+const builtin = @import("builtin");
+
+pub const schema_version: u32 = 1;
 
 const Allocator = std.mem.Allocator;
 const Node = runtime.Node;
@@ -63,6 +66,7 @@ pub const StateCount = struct {
 };
 
 pub const NodeInfo = struct {
+    schema_version: u32,
     name: []const u8,
     id: u32,
     uptime_ms: u64,
@@ -74,6 +78,28 @@ pub const NodeInfo = struct {
     reduction_budget: u32,
     stack_slabs: u32,
     stack_bytes_allocated: u64,
+    stack_free: u32,
+    stack_acquisitions: u64,
+    stack_reuses: u64,
+    stack_large_acquisitions: u64,
+    proc_pool_created: u32,
+    proc_pool_in_use: u32,
+    proc_pool_peak: u32,
+    proc_pool_chunks: u32,
+    proc_pool_max: u32,
+    timers_pending: u32,
+    send_timers: u32,
+    named_timers: u32,
+    pending_calls: u32,
+    mailbox_messages: u64,
+    memory_estimate_bytes: u64,
+    total_reductions: u64,
+    total_links: u64,
+    total_watchers: u64,
+    total_monitored: u64,
+    os: []const u8,
+    arch: []const u8,
+    cpu_count: u32,
     listen: []const u8,
     procs_total: u32,
     procs_alive: u32,
@@ -99,11 +125,23 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     var terminating: u32 = 0;
     var total: u32 = 0;
     var alive: u32 = 0;
+    var mailbox_messages: u64 = 0;
+    var memory_estimate_bytes: u64 = 0;
+    var total_reductions: u64 = 0;
+    var total_links: u64 = 0;
+    var total_watchers: u64 = 0;
+    var total_monitored: u64 = 0;
     var it = n.procs.valueIterator();
     while (it.next()) |pp| {
         const proc = pp.*;
         total += 1;
         if (proc.alive.load(.acquire)) alive += 1;
+        mailbox_messages += @as(u64, proc.mb_count);
+        if (proc.state != .finished) memory_estimate_bytes +|= runtime.procMemoryEstimate(proc);
+        total_reductions +|= proc.total_reductions;
+        total_links += @as(u64, proc.links.items.len);
+        total_watchers += @as(u64, proc.watchers.items.len);
+        total_monitored += @as(u64, proc.monitored.items.len);
         const st = proc.stateName();
         if (std.mem.eql(u8, st, "runnable")) {
             runnable += 1;
@@ -136,7 +174,12 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     if (hotload.whichModules(n, a)) |mods| {
         module_count = @intCast(mods.len);
     } else |_| {}
+    const ss = n.stackStats();
+    const ps = n.procStats();
+    const cpu_raw: usize = std.Thread.getCpuCount() catch 0;
+    const cpu_count_u32: u32 = @intCast(@min(cpu_raw, @as(usize, std.math.maxInt(u32))));
     c.out = .{
+        .schema_version = schema_version,
         .name = a.dupe(u8, n.name) catch n.name,
         .id = n.id,
         .uptime_ms = uptimeMs(n, n.created_ns),
@@ -146,8 +189,30 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         .mailbox_max = n.options.mailbox_max,
         .mailbox_overflow = @tagName(n.options.mailbox_overflow),
         .reduction_budget = n.options.reduction_budget,
-        .stack_slabs = n.stackStats().slabs,
-        .stack_bytes_allocated = n.stackStats().allocated_bytes,
+        .stack_slabs = ss.slabs,
+        .stack_bytes_allocated = ss.allocated_bytes,
+        .stack_free = ss.free_stacks,
+        .stack_acquisitions = ss.acquisitions,
+        .stack_reuses = ss.reuses,
+        .stack_large_acquisitions = ss.large_acquisitions,
+        .proc_pool_created = ps.created,
+        .proc_pool_in_use = ps.in_use,
+        .proc_pool_peak = ps.peak,
+        .proc_pool_chunks = ps.chunks,
+        .proc_pool_max = ps.max,
+        .timers_pending = @intCast(n.timers.items.len),
+        .send_timers = @intCast(n.send_timers.count()),
+        .named_timers = @intCast(n.named_timers.count()),
+        .pending_calls = @intCast(n.pending.count()),
+        .mailbox_messages = mailbox_messages,
+        .memory_estimate_bytes = memory_estimate_bytes,
+        .total_reductions = total_reductions,
+        .total_links = total_links,
+        .total_watchers = total_watchers,
+        .total_monitored = total_monitored,
+        .os = @tagName(builtin.os.tag),
+        .arch = @tagName(builtin.cpu.arch),
+        .cpu_count = cpu_count_u32,
         .listen = if (n.options.listen) |l| (a.dupe(u8, l) catch l) else "",
         .procs_total = total,
         .procs_alive = alive,
@@ -171,12 +236,53 @@ pub fn nodeInfo(node: *Node, alloc: Allocator) !NodeInfo {
 // Processes
 // ---------------------------------------------------------------------------
 
+pub const ProcessSort = enum {
+    pid,
+    name,
+    state,
+    mailbox,
+    reductions,
+    memory,
+    uptime,
+    messages_in,
+    messages_out,
+
+    pub fn parse(text: []const u8) ?ProcessSort {
+        if (std.mem.eql(u8, text, "pid")) return .pid;
+        if (std.mem.eql(u8, text, "name")) return .name;
+        if (std.mem.eql(u8, text, "state")) return .state;
+        if (std.mem.eql(u8, text, "mailbox")) return .mailbox;
+        if (std.mem.eql(u8, text, "reductions")) return .reductions;
+        if (std.mem.eql(u8, text, "memory")) return .memory;
+        if (std.mem.eql(u8, text, "uptime")) return .uptime;
+        if (std.mem.eql(u8, text, "messages_in")) return .messages_in;
+        if (std.mem.eql(u8, text, "messages_out")) return .messages_out;
+        return null;
+    }
+};
+
+pub const SortOrder = enum {
+    asc,
+    desc,
+
+    pub fn parse(text: []const u8) ?SortOrder {
+        if (std.mem.eql(u8, text, "asc")) return .asc;
+        if (std.mem.eql(u8, text, "desc")) return .desc;
+        return null;
+    }
+};
+
 pub const Filter = struct {
     name: ?[]const u8 = null,
     behavior: ?[]const u8 = null,
     state: ?[]const u8 = null,
     min_mailbox: u32 = 0,
+    min_reductions: u64 = 0,
+    min_memory: u64 = 0,
     start_id: u64 = 0,
+    sort: ProcessSort = .pid,
+    order: SortOrder = .asc,
+    offset: u32 = 0,
     limit: u32 = 500,
 };
 
@@ -195,12 +301,25 @@ pub const ProcessShort = struct {
     messages_in: u64,
     messages_out: u64,
     uptime_ms: u64,
+    total_reductions: u64,
+    current_reductions: u32,
+    stack_bytes: u32,
+    arena_bytes: u64,
+    memory_bytes: u64,
+    links: u32,
+    watchers: u32,
+    monitored: u32,
+    has_timeout: bool,
+    stop_requested: bool,
 };
 
 pub const ProcessList = struct {
     processes: []const ProcessShort,
     matched: u32,
     truncated: bool,
+    offset: u32 = 0,
+    sort: []const u8 = "pid",
+    order: []const u8 = "asc",
 };
 
 pub const WatcherInfo = struct { pid: Pid, ref: types.Ref };
@@ -211,6 +330,11 @@ pub const ProcessInfo = struct {
     watchers: []const WatcherInfo,
     monitored: []const WatcherInfo,
     events: []const []const u8,
+    children: []const Pid,
+    exit_kind: []const u8,
+    exit_msg: []const u8,
+    stop_kind: []const u8,
+    stop_msg: []const u8,
 };
 
 fn matchesFilter(proc: *Proc, f: Filter) bool {
@@ -225,6 +349,8 @@ fn matchesFilter(proc: *Proc, f: Filter) bool {
         if (!eqlIgnoreCase(proc.stateName(), needle)) return false;
     }
     if (f.min_mailbox > 0 and proc.mb_count < f.min_mailbox) return false;
+    if (f.min_reductions > 0 and proc.total_reductions < f.min_reductions) return false;
+    if (f.min_memory > 0 and runtime.procMemoryEstimate(proc) < f.min_memory) return false;
     return true;
 }
 
@@ -236,7 +362,7 @@ fn shortOf(n: *Node, proc: *Proc, a: Allocator) !ProcessShort {
         .kind = proc.behavior.kind.name(),
         .state = proc.stateName(),
         .mailbox = proc.mb_count,
-        .mailbox_max = n.options.mailbox_max,
+        .mailbox_max = proc.mailbox_max orelse n.options.mailbox_max,
         .mailbox_queues = proc.mb_counts,
         .priority = proc.send_priority.name(),
         .trap_exit = proc.trap_exit,
@@ -244,12 +370,49 @@ fn shortOf(n: *Node, proc: *Proc, a: Allocator) !ProcessShort {
         .messages_in = proc.messages_in,
         .messages_out = proc.messages_out,
         .uptime_ms = uptimeMs(n, proc.created_ns),
+        .total_reductions = proc.total_reductions,
+        .current_reductions = proc.reductions,
+        .stack_bytes = @intCast(proc.stack.len),
+        .arena_bytes = @intCast(proc.arena_state.queryCapacity()),
+        .memory_bytes = runtime.procMemoryEstimate(proc),
+        .links = @intCast(proc.links.items.len),
+        .watchers = @intCast(proc.watchers.items.len),
+        .monitored = @intCast(proc.monitored.items.len),
+        .has_timeout = proc.timeout_timer.pending,
+        .stop_requested = proc.stop_requested,
     };
 }
 
-fn lessProcShort(_: void, a: ProcessShort, b: ProcessShort) bool {
-    return a.pid.id < b.pid.id;
+fn cmpInt(comptime T: type, x: T, y: T) std.math.Order {
+    if (x < y) return .lt;
+    if (x > y) return .gt;
+    return .eq;
 }
+
+const ProcSortCtx = struct {
+    sort: ProcessSort,
+    order: SortOrder,
+
+    fn primary(self: ProcSortCtx, a: ProcessShort, b: ProcessShort) std.math.Order {
+        return switch (self.sort) {
+            .pid => cmpInt(u64, a.pid.id, b.pid.id),
+            .name => std.mem.order(u8, a.name, b.name),
+            .state => std.mem.order(u8, a.state, b.state),
+            .mailbox => cmpInt(u32, a.mailbox, b.mailbox),
+            .reductions => cmpInt(u64, a.total_reductions, b.total_reductions),
+            .memory => cmpInt(u64, a.memory_bytes, b.memory_bytes),
+            .uptime => cmpInt(u64, a.uptime_ms, b.uptime_ms),
+            .messages_in => cmpInt(u64, a.messages_in, b.messages_in),
+            .messages_out => cmpInt(u64, a.messages_out, b.messages_out),
+        };
+    }
+
+    fn lessThan(self: ProcSortCtx, a: ProcessShort, b: ProcessShort) bool {
+        const p = self.primary(a, b);
+        if (p == .eq) return a.pid.id < b.pid.id;
+        return if (self.order == .asc) p == .lt else p == .gt;
+    }
+};
 
 const ListCtx = struct {
     alloc: Allocator,
@@ -278,19 +441,24 @@ fn collectProcessList(n: *Node, p: *anyopaque) void {
             return;
         };
     }
-    std.mem.sort(ProcessShort, all.items, {}, lessProcShort);
+    const sort_ctx = ProcSortCtx{ .sort = c.filter.sort, .order = c.filter.order };
+    std.mem.sort(ProcessShort, all.items, sort_ctx, ProcSortCtx.lessThan);
     const matched = all.items.len;
+    const offset = @min(@as(usize, c.filter.offset), matched);
     const limit: usize = if (c.filter.limit == 0) 500 else c.filter.limit;
-    const take = @min(matched, limit);
+    const take = @min(matched - offset, limit);
     const slice = a.alloc(ProcessShort, take) catch |err| {
         c.err = err;
         return;
     };
-    @memcpy(slice, all.items[0..take]);
+    @memcpy(slice, all.items[offset .. offset + take]);
     c.out = .{
         .processes = slice,
         .matched = @intCast(matched),
-        .truncated = matched > take,
+        .truncated = offset + take < matched,
+        .offset = @intCast(offset),
+        .sort = @tagName(c.filter.sort),
+        .order = @tagName(c.filter.order),
     };
 }
 
@@ -337,12 +505,47 @@ fn collectProcessInfo(n: *Node, p: *anyopaque) void {
         c.err = err;
         return;
     };
+    var child_list: std.ArrayList(Pid) = .empty;
+    defer child_list.deinit(a);
+    var cit = n.procs.valueIterator();
+    while (cit.next()) |pp| {
+        const other = pp.*;
+        if (other.state == .finished) continue;
+        if (other.parent.eql(c.pid)) {
+            child_list.append(a, other.pid) catch |err| {
+                c.err = err;
+                return;
+            };
+        }
+    }
+    std.mem.sort(Pid, child_list.items, {}, struct {
+        fn lt(_: void, x: Pid, y: Pid) bool {
+            return x.id < y.id;
+        }
+    }.lt);
+    const children = a.dupe(Pid, child_list.items) catch |err| {
+        c.err = err;
+        return;
+    };
+    const exit_msg = a.dupe(u8, proc.exit_reason.msg) catch |err| {
+        c.err = err;
+        return;
+    };
+    const stop_msg = a.dupe(u8, proc.stop_reason.msg) catch |err| {
+        c.err = err;
+        return;
+    };
     c.out = .{
         .info = short,
         .links = links,
         .watchers = watched,
         .monitored = monitoring,
         .events = subs,
+        .children = children,
+        .exit_kind = proc.exit_reason.kind.name(),
+        .exit_msg = exit_msg,
+        .stop_kind = proc.stop_reason.kind.name(),
+        .stop_msg = stop_msg,
     };
 }
 
@@ -451,7 +654,29 @@ pub const TreeNode = struct {
     state: []const u8,
     mailbox: u32,
     parent: Pid,
+    memory_bytes: u64,
+    total_reductions: u64,
+    links: u32,
+    watchers: u32,
+    monitored: u32,
 };
+
+fn treeNodeOf(proc: *Proc, a: Allocator) !TreeNode {
+    return .{
+        .pid = proc.pid,
+        .name = try a.dupe(u8, proc.name orelse ""),
+        .behavior = try a.dupe(u8, proc.behavior.name),
+        .kind = proc.behavior.kind.name(),
+        .state = proc.stateName(),
+        .mailbox = proc.mb_count,
+        .parent = proc.parent,
+        .memory_bytes = runtime.procMemoryEstimate(proc),
+        .total_reductions = proc.total_reductions,
+        .links = @intCast(proc.links.items.len),
+        .watchers = @intCast(proc.watchers.items.len),
+        .monitored = @intCast(proc.monitored.items.len),
+    };
+}
 
 pub const Tree = struct {
     root: Pid,
@@ -482,14 +707,9 @@ fn collectTree(n: *Node, p: *anyopaque) void {
         const proc = pp.*;
         if (proc.state == .finished) continue;
         if (proc.pid.eql(c.root)) {
-            nodes.append(a, .{
-                .pid = proc.pid,
-                .name = a.dupe(u8, proc.name orelse "") catch "",
-                .behavior = a.dupe(u8, proc.behavior.name) catch "",
-                .kind = proc.behavior.kind.name(),
-                .state = proc.stateName(),
-                .mailbox = proc.mb_count,
-                .parent = proc.parent,
+            nodes.append(a, treeNodeOf(proc, a) catch |err| {
+                c.err = err;
+                return;
             }) catch |err| {
                 c.err = err;
                 return;
@@ -526,14 +746,9 @@ fn collectTree(n: *Node, p: *anyopaque) void {
                 break;
             }
             in_tree.put(a, proc.pid.id, {}) catch {};
-            nodes.append(a, .{
-                .pid = proc.pid,
-                .name = a.dupe(u8, proc.name orelse "") catch "",
-                .behavior = a.dupe(u8, proc.behavior.name) catch "",
-                .kind = proc.behavior.kind.name(),
-                .state = proc.stateName(),
-                .mailbox = proc.mb_count,
-                .parent = proc.parent,
+            nodes.append(a, treeNodeOf(proc, a) catch |err| {
+                c.err = err;
+                return;
             }) catch |err| {
                 c.err = err;
                 return;
@@ -666,6 +881,85 @@ pub fn metricsInfo(node: *Node, alloc: Allocator) !MetricsInfo {
 
 pub fn logs(node: *Node, alloc: Allocator, min_level: log_mod.Level, limit: usize) ![]log_mod.Entry {
     return node.log.snapshot(alloc, min_level, limit);
+}
+
+// ---------------------------------------------------------------------------
+// Registry tables
+// ---------------------------------------------------------------------------
+
+pub const NameEntry = struct {
+    name: []const u8,
+    pid: Pid,
+};
+
+pub const RegistryInfo = struct {
+    schema_version: u32,
+    names: []const NameEntry,
+    events_owned: []const events.Info,
+    modules: []const hotload.ModuleInfo,
+    peers: []const dist.Manager.ConnectionInfo,
+};
+
+const RegistryCtx = struct {
+    alloc: Allocator,
+    out: RegistryInfo = undefined,
+    err: ?anyerror = null,
+};
+
+fn collectRegistry(n: *Node, p: *anyopaque) void {
+    const c: *RegistryCtx = @ptrCast(@alignCast(p));
+    const a = c.alloc;
+    var names: std.ArrayList(NameEntry) = .empty;
+    defer names.deinit(a);
+    var it = n.names.iterator();
+    while (it.next()) |entry| {
+        const name = a.dupe(u8, entry.key_ptr.*) catch |err| {
+            c.err = err;
+            return;
+        };
+        names.append(a, .{
+            .name = name,
+            .pid = .{ .node = n.id, .id = entry.value_ptr.* },
+        }) catch |err| {
+            c.err = err;
+            return;
+        };
+    }
+    std.mem.sort(NameEntry, names.items, {}, struct {
+        fn lt(_: void, x: NameEntry, y: NameEntry) bool {
+            return std.mem.order(u8, x.name, y.name) == .lt;
+        }
+    }.lt);
+    const name_slice = names.toOwnedSlice(a) catch |err| {
+        c.err = err;
+        return;
+    };
+    const ev_snap = events.snapshot(n, a) catch |err| {
+        c.err = err;
+        return;
+    };
+    const mods = hotload.whichModules(n, a) catch |err| {
+        c.err = err;
+        return;
+    };
+    const peers = n.dist.snapshot(a) catch |err| {
+        c.err = err;
+        return;
+    };
+    c.out = .{
+        .schema_version = schema_version,
+        .names = name_slice,
+        .events_owned = ev_snap.owned,
+        .modules = mods,
+        .peers = peers,
+    };
+}
+
+pub fn registry(node: *Node, alloc: Allocator) !RegistryInfo {
+    var ctx = RegistryCtx{ .alloc = alloc };
+    node.runOnScheduler(collectRegistry, &ctx);
+    if (ctx.err) |e| return e;
+    return ctx.out;
 }
 
 // ---------------------------------------------------------------------------

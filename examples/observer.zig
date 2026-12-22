@@ -166,8 +166,12 @@ pub fn main(init: std.process.Init) !void {
     var elapsed: u64 = 0;
     while (seconds == 0 or elapsed < seconds) : (elapsed += 1) {
         sleepMs(io, 1000);
-        _ = runtime.cast(worker, Worker.Msg.tick);
-        if (elapsed % 5 == 0) node.log.info("demo heartbeat {d}s: ticks={d}", .{ elapsed, (WorkerSrv.call(node, worker, Worker.Request.stats, 1000) catch 0) });
+        const tick_msg: Worker.Msg = .tick;
+        _ = runtime.cast(worker, tick_msg);
+        if (elapsed % 5 == 0) {
+            const stats_req: Worker.Request = .stats;
+            node.log.info("demo heartbeat {d}s: ticks={d}", .{ elapsed, (WorkerSrv.call(node, worker, stats_req, 1000) catch 0) });
+        }
     }
 
     try application.stop(node, "obs_demo", 3000);

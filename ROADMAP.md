@@ -19,7 +19,10 @@ v3.3, ordered by dependency and risk.
 
 Status: the node/process introspection API and embedded observer (JSON API,
 single-page UI, read/manage planes) landed in `src/inspect.zig` and
-`src/observer.zig`; tracing, heap/goroutine-style profilers and Prometheus
+`src/observer.zig`. Inspect now exposes schema-versioned node runtime stats,
+process ranking/filtering/pagination by reductions, estimated memory and
+mailbox depth, relation/child detail, `/api/overview`, `/api/registry` and a
+Voyager-inspired UI; tracing, heap/goroutine-style profilers and Prometheus
 exposition remain. From v0.1.0, untrappable `Node.kill`, the timer API
 (`sendAfter`/`sendEvery`/named timers via `Node.startTimer`), and gen_server
 `handle_continue`/`handle_timeout`/timeout return actions have landed, with

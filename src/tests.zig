@@ -2109,6 +2109,115 @@ test "inspect: node, processes, tree, metrics, logs" {
     try std.testing.expectEqualStrings("inspect.ev", evs.owned[0].name);
 }
 
+test "inspect: sorting, pagination, reductions, memory and registry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+    const node = try makeTestNode(std.testing.allocator, "inspect_rank_test@127.0.0.1");
+    defer node.deinit();
+
+    const pa = try CounterSrv.spawn(node, .{ .start = 1 }, .{ .name = "sort_a" });
+    const pb = try CounterSrv.spawn(node, .{ .start = 1 }, .{ .name = "sort_b" });
+    _ = try CounterSrv.call(node, pa, .{ .add = 3 }, 1000);
+    _ = try CounterSrv.call(node, pa, .{ .add = 1 }, 1000);
+
+    const info = try otp.inspect.nodeInfo(node, aa);
+    try std.testing.expectEqual(otp.inspect.schema_version, info.schema_version);
+    try std.testing.expect(info.proc_pool_in_use >= 2);
+    try std.testing.expect(info.memory_estimate_bytes > 0);
+    try std.testing.expect(info.total_reductions >= 1);
+    try std.testing.expect(info.os.len > 0);
+    try std.testing.expect(info.arch.len > 0);
+
+    const by_name = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .sort = .name,
+        .order = .desc,
+        .limit = 10,
+    });
+    try std.testing.expectEqual(@as(usize, 2), by_name.processes.len);
+    try std.testing.expectEqualStrings("sort_b", by_name.processes[0].name);
+    try std.testing.expectEqualStrings("sort_a", by_name.processes[1].name);
+    try std.testing.expectEqualStrings("name", by_name.sort);
+    try std.testing.expectEqualStrings("desc", by_name.order);
+
+    const first_page = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .sort = .name,
+        .order = .asc,
+        .offset = 0,
+        .limit = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 1), first_page.processes.len);
+    try std.testing.expectEqualStrings("sort_a", first_page.processes[0].name);
+    try std.testing.expectEqual(@as(u32, 2), first_page.matched);
+    try std.testing.expect(first_page.truncated);
+
+    const second_page = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .sort = .name,
+        .order = .asc,
+        .offset = 1,
+        .limit = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 1), second_page.processes.len);
+    try std.testing.expectEqualStrings("sort_b", second_page.processes[0].name);
+    try std.testing.expectEqual(@as(u32, 1), second_page.offset);
+    try std.testing.expect(!second_page.truncated);
+
+    const by_red = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .sort = .reductions,
+        .order = .desc,
+        .limit = 10,
+    });
+    try std.testing.expectEqual(@as(usize, 2), by_red.processes.len);
+    try std.testing.expect(by_red.processes[0].total_reductions >= by_red.processes[1].total_reductions);
+    try std.testing.expect(by_red.processes[0].memory_bytes > 0);
+    try std.testing.expect(by_red.processes[0].stack_bytes >= 1024);
+
+    const info_a = (try otp.inspect.processInfo(node, aa, pa)).?;
+    try std.testing.expect(info_a.info.total_reductions >= 1);
+    try std.testing.expect(info_a.info.memory_bytes >= @as(u64, info_a.info.stack_bytes));
+    try std.testing.expectEqualStrings("normal", info_a.exit_kind);
+    try std.testing.expectEqual(@as(usize, 0), info_a.children.len);
+
+    const info_b = (try otp.inspect.processInfo(node, aa, pb)).?;
+    _ = info_b;
+    const min_red = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .min_reductions = info_a.info.total_reductions,
+        .limit = 10,
+    });
+    try std.testing.expect(min_red.matched >= 1);
+
+    const min_mem = try otp.inspect.processList(node, aa, .{
+        .name = "sort_",
+        .min_memory = 1,
+        .limit = 10,
+    });
+    try std.testing.expectEqual(@as(u32, 2), min_mem.matched);
+
+    const ev_token = try otp.events.registerEvent(node, "inspect.reg");
+    _ = ev_token;
+    const reg = try otp.inspect.registry(node, aa);
+    var found_a = false;
+    var found_b = false;
+    for (reg.names) |n| {
+        if (std.mem.eql(u8, n.name, "sort_a")) {
+            found_a = true;
+            try std.testing.expect(n.pid.eql(pa));
+        }
+        if (std.mem.eql(u8, n.name, "sort_b")) found_b = true;
+    }
+    try std.testing.expect(found_a and found_b);
+    var found_event = false;
+    for (reg.events_owned) |e| {
+        if (std.mem.eql(u8, e.name, "inspect.reg")) found_event = true;
+    }
+    try std.testing.expect(found_event);
+}
+
 test "observer: HTTP API, UI and read-only enforcement" {
     const ta = std.testing.allocator;
     const node = try makeTestNode(ta, "observer_test@127.0.0.1");
@@ -2137,6 +2246,27 @@ test "observer: HTTP API, UI and read-only enforcement" {
     const caps = try httpRequest(ta, addr, "GET /api/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer ta.free(caps);
     try std.testing.expect(std.mem.find(u8, caps, "\"read_only\":false") != null);
+    try std.testing.expect(std.mem.find(u8, caps, "inspect.registry") != null);
+
+    const overview = try httpRequest(ta, addr, "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(overview);
+    try std.testing.expect(std.mem.startsWith(u8, overview, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, overview, "top_reductions") != null);
+    try std.testing.expect(std.mem.find(u8, overview, "schema_version") != null);
+
+    const registry = try httpRequest(ta, addr, "GET /api/registry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(registry);
+    try std.testing.expect(std.mem.startsWith(u8, registry, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, registry, "obs_counter") != null);
+
+    const sorted = try httpRequest(ta, addr, "GET /api/processes?name=obs_counter&sort=reductions&order=desc&limit=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(sorted);
+    try std.testing.expect(std.mem.startsWith(u8, sorted, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, sorted, "\"sort\":\"reductions\"") != null);
+
+    const bad_sort = try httpRequest(ta, addr, "GET /api/processes?sort=nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(bad_sort);
+    try std.testing.expect(std.mem.startsWith(u8, bad_sort, "HTTP/1.1 400"));
 
     // Manage endpoint works on a writable observer.
     const lvl = try httpRequest(ta, addr, "PUT /api/log-level?level=debug HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -2227,10 +2357,15 @@ test "inspect: relations, events, applications, tree, network, logs, manage" {
     const app_tree = try otp.inspect.tree(node_a, aa, top, 50);
     try std.testing.expect(app_tree.nodes.len >= 2);
     var found_child = false;
+    var found_mem = false;
     for (app_tree.nodes) |tn| {
         if (tn.parent.eql(top) and !tn.pid.eql(top)) found_child = true;
+        if (tn.memory_bytes > 0) found_mem = true;
     }
     try std.testing.expect(found_child);
+    try std.testing.expect(found_mem);
+    const top_info = (try otp.inspect.processInfo(node_a, aa, top)).?;
+    try std.testing.expect(top_info.children.len >= 1);
     try application.stop(node_a, "insp_app", 3000);
     const apps2 = try otp.inspect.applications(node_a, aa);
     try std.testing.expectEqualStrings("loaded", apps2[0].state);

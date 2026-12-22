@@ -283,18 +283,28 @@ fn respondJson(req: *http.Server.Request, alloc: Allocator, value: anytype, stat
 }
 
 const capabilities_list = [_][]const u8{
-    "inspect.node",         "inspect.process_list", "inspect.process",
-    "inspect.applications", "inspect.tree",         "inspect.events",
-    "inspect.network",      "inspect.modules",      "inspect.metrics",
-    "inspect.logs",         "manage.kill",          "manage.exit",
-    "manage.log_level",     "manage.app_stop",
+    "inspect.node",         "inspect.overview", "inspect.registry",
+    "inspect.process_list", "inspect.process",  "inspect.applications",
+    "inspect.tree",         "inspect.events",   "inspect.network",
+    "inspect.modules",      "inspect.metrics",  "inspect.logs",
+    "manage.kill",          "manage.exit",      "manage.log_level",
+    "manage.app_stop",
 };
 
 const Capabilities = struct {
     version: []const u8,
+    schema_version: u32,
     read_only: bool,
     surfaces: []const []const u8,
     capabilities: []const []const u8,
+};
+
+const OverviewBody = struct {
+    schema_version: u32,
+    node: inspect.NodeInfo,
+    top_reductions: inspect.ProcessList,
+    top_memory: inspect.ProcessList,
+    top_mailbox: inspect.ProcessList,
 };
 
 fn handleRequest(self: *Server, req: *http.Server.Request) !void {
@@ -325,6 +335,7 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
         const caps: []const []const u8 = if (self.options.read_only) readOnlyCaps() else &capabilities_list;
         return respondJson(req, arena, Capabilities{
             .version = version,
+            .schema_version = inspect.schema_version,
             .read_only = self.options.read_only,
             .surfaces = &surfaces,
             .capabilities = caps,
@@ -337,14 +348,44 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
             const info = try inspect.nodeInfo(self.node, arena);
             return respondJson(req, arena, info, .ok);
         }
+        if (std.mem.eql(u8, path, "/api/overview")) {
+            const info = try inspect.nodeInfo(self.node, arena);
+            const top_reductions = try inspect.processList(self.node, arena, .{ .sort = .reductions, .order = .desc, .limit = 10 });
+            const top_memory = try inspect.processList(self.node, arena, .{ .sort = .memory, .order = .desc, .limit = 10 });
+            const top_mailbox = try inspect.processList(self.node, arena, .{ .sort = .mailbox, .order = .desc, .limit = 10 });
+            return respondJson(req, arena, OverviewBody{
+                .schema_version = inspect.schema_version,
+                .node = info,
+                .top_reductions = top_reductions,
+                .top_memory = top_memory,
+                .top_mailbox = top_mailbox,
+            }, .ok);
+        }
+        if (std.mem.eql(u8, path, "/api/registry")) {
+            const reg = try inspect.registry(self.node, arena);
+            return respondJson(req, arena, reg, .ok);
+        }
         if (std.mem.eql(u8, path, "/api/processes")) {
             const limit = getU32(params, "limit") orelse 500;
+            const sort = if (getParam(params, "sort")) |s|
+                (inspect.ProcessSort.parse(s) orelse return respondError(req, arena, .bad_request, "invalid sort"))
+            else
+                inspect.ProcessSort.pid;
+            const order = if (getParam(params, "order")) |s|
+                (inspect.SortOrder.parse(s) orelse return respondError(req, arena, .bad_request, "invalid order"))
+            else
+                inspect.SortOrder.asc;
             const filter = inspect.Filter{
                 .name = getParam(params, "name"),
                 .behavior = getParam(params, "behavior"),
                 .state = getParam(params, "state"),
                 .min_mailbox = getU32(params, "min_mailbox") orelse 0,
+                .min_reductions = getU64(params, "min_reductions") orelse 0,
+                .min_memory = getU64(params, "min_memory") orelse 0,
                 .start_id = getU64(params, "start") orelse 0,
+                .sort = sort,
+                .order = order,
+                .offset = getU32(params, "offset") orelse 0,
                 .limit = @min(limit, self.options.max_process_limit),
             };
             const list = try inspect.processList(self.node, arena, filter);
@@ -480,10 +521,10 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
 
 fn readOnlyCaps() []const []const u8 {
     const reads = [_][]const u8{
-        "inspect.node",         "inspect.process_list", "inspect.process",
-        "inspect.applications", "inspect.tree",         "inspect.events",
-        "inspect.network",      "inspect.modules",      "inspect.metrics",
-        "inspect.logs",
+        "inspect.node",         "inspect.overview", "inspect.registry",
+        "inspect.process_list", "inspect.process",  "inspect.applications",
+        "inspect.tree",         "inspect.events",   "inspect.network",
+        "inspect.modules",      "inspect.metrics",  "inspect.logs",
     };
     return &reads;
 }

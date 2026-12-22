@@ -75,11 +75,14 @@
   trigger `code_change`/`migrate` and registry bookkeeping; `purge` removes
   versions with no live processes.
 
-- **Observer**: `inspect.zig` takes scheduler-consistent snapshots of the
-  process table, applications, supervision trees, events, dist peers, modules,
-  metrics and the log ring via `Node.runOnScheduler`; `observer.zig` runs a
-  thread-per-connection HTTP listener serving a JSON API and an embedded UI.
-  Mutating endpoints are gated by `Options.read_only`.
+- **Observer**: `inspect.zig` takes scheduler-consistent, schema-versioned
+  snapshots of the process table (including cumulative reductions, estimated
+  memory, mailbox lanes and link/monitor/child relations), applications,
+  supervision trees, events, registries, dist peers, modules, metrics and the
+  log ring via `Node.runOnScheduler`. Process lists support filtering, sorting
+  and pagination. `observer.zig` runs a thread-per-connection HTTP listener
+  serving a JSON API (`/api/overview`, `/api/registry`, ...) and an embedded
+  Voyager-inspired UI. Mutating endpoints are gated by `Options.read_only`.
 
 ## Deliberate simplifications
 
