@@ -42,13 +42,27 @@ pub fn CallAction(comptime R: type) type {
         noreply,
         /// Optionally reply, then stop with `reason`.
         stop: struct { reply: ?R = null, reason: ExitReason = .normal },
+        /// Reply, then arm an idle timeout (`handle_timeout` runs if no
+        /// message arrives within `timeout_ms`; 0 clears any existing timeout).
+        reply_timeout: struct { reply: R, timeout_ms: u32 },
+        /// No reply, arm an idle timeout.
+        noreply_timeout: struct { timeout_ms: u32 },
+        /// Reply, then invoke `handle_continue` before the next message.
+        reply_continue: R,
+        /// Invoke `handle_continue` before the next message (no reply).
+        continue_,
     };
 }
 
-/// Outcome of `handle_cast` / `handle_info` / `handle_exit` / `handle_down`.
+/// Outcome of `handle_cast` / `handle_info` / `handle_continue` /
+/// `handle_timeout` / `handle_exit` / `handle_down`.
 pub const CastAction = union(enum) {
     ok,
     stop: ExitReason,
+    /// Keep running and arm an idle timeout (`timeout_ms`; 0 clears it).
+    timeout: u32,
+    /// Invoke `handle_continue` before the next message.
+    continue_,
 };
 
 /// Context passed to every callback (valid only for the duration of the call).
@@ -116,6 +130,29 @@ pub const Context = struct {
     pub fn counter(self: *Context, metric_name: []const u8) void {
         self.node.metrics.incr(metric_name, 1);
     }
+    /// Send `msg` to `to` after `after_ms` milliseconds. Returns a timer id
+    /// usable with `cancelTimer`.
+    pub fn sendAfter(self: *Context, to: Pid, after_ms: u64, msg: anytype) !Ref {
+        return self.node.sendAfter(after_ms, .{ .pid = to }, msg);
+    }
+    pub fn sendAfterByName(self: *Context, timer_name: []const u8, after_ms: u64, msg: anytype) !Ref {
+        return self.node.sendAfterByName(after_ms, timer_name, msg);
+    }
+    pub fn sendEvery(self: *Context, to: Pid, period_ms: u64, msg: anytype) !Ref {
+        return self.node.sendEvery(period_ms, .{ .pid = to }, msg);
+    }
+    pub fn cancelTimer(self: *Context, id: Ref) bool {
+        return self.node.cancelTimer(id);
+    }
+    pub fn startNamedTimer(self: *Context, timer_name: []const u8, interval_ms: u64, msg: anytype) !Ref {
+        return self.node.startNamedTimer(timer_name, interval_ms, .{ .pid = self.proc.pid }, msg);
+    }
+    pub fn cancelNamedTimer(self: *Context, timer_name: []const u8) bool {
+        return self.node.cancelNamedTimer(timer_name);
+    }
+    pub fn readNamedTimer(self: *Context, timer_name: []const u8) ?runtime.TimerInfo {
+        return self.node.readNamedTimer(timer_name);
+    }
 };
 
 /// Instantiate a gen_server from its declaration type `Impl`.
@@ -139,6 +176,7 @@ pub fn Server(comptime Impl: type) type {
             .init = initFn,
             .handle = handleFn,
             .handle_exit = handleExitFn,
+            .handle_timeout = timeoutFn,
             .terminate = terminateFn,
             .destroy = destroyFn,
         };
@@ -218,18 +256,50 @@ pub fn Server(comptime Impl: type) type {
             self.ctx.node = p.node;
             if (@hasDecl(Impl, "handle_exit")) {
                 const action = try Impl.handle_exit(&self.state, &self.ctx, from, reason);
-                applyCastAction(self, p, action);
+                try applyCastAction(self, p, action);
             }
         }
 
-        fn applyCastAction(self: *Self, p: *Proc, action: CastAction) void {
-            switch (action) {
-                .ok => {},
-                .stop => |reason| {
-                    p.stop_reason.deinit(self.alloc);
-                    p.stop_reason = reason.dupe(self.alloc) catch reason;
-                    p.stop_requested = true;
-                },
+        fn timeoutFn(ctx_ptr: *anyopaque, p: *Proc) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx.proc = p;
+            self.ctx.node = p.node;
+            if (@hasDecl(Impl, "handle_timeout")) {
+                const action = try Impl.handle_timeout(&self.state, &self.ctx);
+                try applyCastAction(self, p, action);
+            }
+        }
+
+        fn applyCastAction(self: *Self, p: *Proc, action: CastAction) anyerror!void {
+            var act = action;
+            while (true) {
+                switch (act) {
+                    .ok => {
+                        runtime.clearProcTimeout(p);
+                        return;
+                    },
+                    .stop => |reason| {
+                        runtime.clearProcTimeout(p);
+                        p.stop_reason.deinit(self.alloc);
+                        p.stop_reason = reason.dupe(self.alloc) catch reason;
+                        p.stop_requested = true;
+                        return;
+                    },
+                    .timeout => |ms| {
+                        runtime.setProcTimeout(p, ms);
+                        return;
+                    },
+                    .continue_ => {
+                        if (@hasDecl(Impl, "handle_continue")) {
+                            self.ctx.proc = p;
+                            self.ctx.node = p.node;
+                            act = try Impl.handle_continue(&self.state, &self.ctx);
+                        } else {
+                            runtime.clearProcTimeout(p);
+                            return;
+                        }
+                    },
+                }
             }
         }
 
@@ -246,14 +316,28 @@ pub fn Server(comptime Impl: type) type {
                     const req = runtime.decodePayload(Request, arena, &env.payload) catch return;
                     const action = try Impl.handle_call(&self.state, &self.ctx, env.from, env.ref, req);
                     switch (action) {
-                        .reply => |r| _ = p.node.sendReply(env.from, env.ref, r),
-                        .noreply => {},
+                        .reply => |r| {
+                            _ = p.node.sendReply(env.from, env.ref, r);
+                            runtime.clearProcTimeout(p);
+                        },
+                        .noreply => runtime.clearProcTimeout(p),
                         .stop => |s| {
                             if (s.reply) |r| _ = p.node.sendReply(env.from, env.ref, r);
+                            runtime.clearProcTimeout(p);
                             p.stop_reason.deinit(self.alloc);
                             p.stop_reason = s.reason.dupe(self.alloc) catch s.reason;
                             p.stop_requested = true;
                         },
+                        .reply_timeout => |s| {
+                            _ = p.node.sendReply(env.from, env.ref, s.reply);
+                            runtime.setProcTimeout(p, s.timeout_ms);
+                        },
+                        .noreply_timeout => |s| runtime.setProcTimeout(p, s.timeout_ms),
+                        .reply_continue => |r| {
+                            _ = p.node.sendReply(env.from, env.ref, r);
+                            try applyCastAction(self, p, .continue_);
+                        },
+                        .continue_ => try applyCastAction(self, p, .continue_),
                     }
                 },
                 .send, .cast => {
@@ -266,22 +350,22 @@ pub fn Server(comptime Impl: type) type {
                     } else if (@hasDecl(Impl, "handle_info")) {
                         action = try Impl.handle_info(&self.state, &self.ctx, env.from, msg);
                     }
-                    applyCastAction(self, p, action);
+                    try applyCastAction(self, p, action);
                 },
                 .event => {
                     if (@hasDecl(Impl, "handle_event")) {
                         const ev: types.EventEnvelope(EventMsg) = runtime.decodePayload(types.EventEnvelope(EventMsg), arena, &env.payload) catch return;
                         const action = try Impl.handle_event(&self.state, &self.ctx, env.from, ev.event, ev.timestamp, ev.message);
-                        applyCastAction(self, p, action);
+                        try applyCastAction(self, p, action);
                     }
                 },
                 .down => {
                     if (@hasDecl(Impl, "handle_down")) {
                         const action = try Impl.handle_down(&self.state, &self.ctx, env.from, env.ref, env.reason);
-                        applyCastAction(self, p, action);
+                        try applyCastAction(self, p, action);
                     } else if (@hasDecl(Impl, "handle_exit")) {
                         const action = try Impl.handle_exit(&self.state, &self.ctx, env.from, env.reason);
-                        applyCastAction(self, p, action);
+                        try applyCastAction(self, p, action);
                     }
                 },
                 else => {},

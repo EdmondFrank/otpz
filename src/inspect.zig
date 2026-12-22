@@ -657,10 +657,14 @@ pub fn logs(node: *Node, alloc: Allocator, min_level: log_mod.Level, limit: usiz
 // ---------------------------------------------------------------------------
 
 pub fn killProcess(node: *Node, pid: Pid) void {
-    node.stop(pid, ExitReason.killed);
+    node.kill(pid);
 }
 
 pub fn exitProcess(node: *Node, pid: Pid, kind: ExitReason.Kind, msg: []const u8) void {
+    if (kind == .killed) {
+        node.kill(pid);
+        return;
+    }
     var reason = ExitReason{ .kind = kind, .msg = msg };
     if (kind == .crash and msg.len == 0) reason.msg = "exit";
     node.exitSignal(Pid.zero, pid, reason);

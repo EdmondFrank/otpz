@@ -51,6 +51,7 @@ pub const Behavior = struct {
         init: *const fn (ctx: *anyopaque, p: *Proc) anyerror!void,
         handle: *const fn (ctx: *anyopaque, p: *Proc, env: *Envelope) anyerror!void,
         handle_exit: *const fn (ctx: *anyopaque, p: *Proc, from: Pid, reason: ExitReason) anyerror!void,
+        handle_timeout: ?*const fn (ctx: *anyopaque, p: *Proc) anyerror!void = null,
         terminate: *const fn (ctx: *anyopaque, p: *Proc, reason: ExitReason) void,
         destroy: ?*const fn (ctx: *anyopaque, alloc: Allocator) void = null,
     };
@@ -209,8 +210,31 @@ const Timer = struct {
     deadline_ns: i96 = 0,
     ptr: ?*anyopaque = null,
     pending: bool = true,
-    kind: enum { call, wait_dead, sleep } = .call,
+    kind: enum { call, wait_dead, sleep, proc_timeout, send_timer } = .call,
     heap_index: usize = std.math.maxInt(usize),
+};
+
+/// Destination of a timer-driven send. Names are owned copies resolved at fire
+/// time so the timer keeps working if the name is registered after arming.
+const TimerTarget = union(enum) {
+    pid: Pid,
+    name: struct { node: u32, name: []u8 },
+};
+
+const SendTimer = struct {
+    timer: Timer = .{ .kind = .send_timer, .pending = false },
+    id: Ref = 0,
+    name: ?[]u8 = null,
+    target: TimerTarget = .{ .pid = Pid.zero },
+    payload: []u8 = &.{},
+    from: Pid = Pid.zero,
+    repeat_ms: u64 = 0,
+};
+
+pub const TimerInfo = struct {
+    id: Ref,
+    remaining_ms: u64,
+    interval_ms: u64,
 };
 
 const WaitDeadReq = struct {
@@ -352,6 +376,8 @@ pub const Proc = struct {
     created_ns: i96 = 0,
     messages_in: u64 = 0,
     messages_out: u64 = 0,
+    timeout_timer: Timer = .{ .kind = .proc_timeout, .pending = false },
+    timeout_fired: bool = false,
 
     /// Name of the current process state (for introspection).
     pub fn stateName(self: *const Proc) []const u8 {
@@ -394,6 +420,7 @@ const Command = union(enum) {
     deliver_env: struct { env: Envelope },
     deliver_reply: struct { ref: Ref, payload: Payload, err: ?CallError },
     stop: struct { pid: Pid, reason: ExitReason },
+    kill: struct { pid: Pid },
     exit_signal: struct { from: Pid, to: Pid, reason: ExitReason },
     link: struct { a: Pid, b: Pid },
     unlink: struct { a: Pid, b: Pid },
@@ -456,6 +483,8 @@ pub const Node = struct {
     run_head: ?*Proc = null,
     run_tail: ?*Proc = null,
     timers: std.ArrayList(*Timer) = .empty,
+    send_timers: std.AutoHashMapUnmanaged(Ref, *SendTimer) = .empty,
+    named_timers: std.StringHashMapUnmanaged(*SendTimer) = .empty,
     next_pid: u64 = 1,
     next_ref: std.atomic.Value(u64) = .init(1),
     stopping: bool = false,
@@ -507,6 +536,10 @@ pub const Node = struct {
         errdefer self.pending.deinit(alloc);
         try self.timers.ensureTotalCapacity(alloc, 32);
         errdefer self.timers.deinit(alloc);
+        try self.send_timers.ensureTotalCapacity(alloc, 16);
+        errdefer self.send_timers.deinit(alloc);
+        try self.named_timers.ensureTotalCapacity(alloc, 16);
+        errdefer self.named_timers.deinit(alloc);
         try self.dist.init(self, opts.listen);
         errdefer self.dist.deinit();
         registerGlobal(self);
@@ -532,6 +565,10 @@ pub const Node = struct {
         }
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);
+        var st_it = self.send_timers.valueIterator();
+        while (st_it.next()) |stp| self.freeSendTimerFields(stp.*);
+        self.send_timers.deinit(self.alloc);
+        self.named_timers.deinit(self.alloc);
         self.timers.deinit(self.alloc);
         self.pending.deinit(self.alloc);
         self.names.deinit(self.alloc);
@@ -569,6 +606,199 @@ pub const Node = struct {
         var w: Wait(void) = .{};
         self.post(.{ .inspect = .{ .func = func, .ctx = ctx, .wait = &w } });
         w.wait(self.io);
+    }
+
+    // ---- timers -------------------------------------------------------
+
+    /// Send `value` to `target` after `after_ms` milliseconds. Returns a timer
+    /// id usable with `cancelTimer`. The message is delivered as `.send`
+    /// (gen_server `handle_info`).
+    pub fn sendAfter(self: *Node, after_ms: u64, target: SendTarget, value: anytype) !Ref {
+        return self.scheduleTimerApi(after_ms, 0, null, target, value, currentPid(self));
+    }
+
+    /// Like `sendAfter` with a local registered process name.
+    pub fn sendAfterByName(self: *Node, after_ms: u64, name: []const u8, value: anytype) !Ref {
+        return self.sendAfter(after_ms, .{ .name = .{ .node = self.id, .name = name } }, value);
+    }
+
+    /// Send `value` to `target` every `period_ms` milliseconds until cancelled.
+    pub fn sendEvery(self: *Node, period_ms: u64, target: SendTarget, value: anytype) !Ref {
+        return self.scheduleTimerApi(period_ms, period_ms, null, target, value, currentPid(self));
+    }
+
+    /// Start (or replace) a named timer. The message is sent after `after_ms`
+    /// and, when `repeat_ms > 0`, again every `repeat_ms` milliseconds.
+    pub fn startTimer(self: *Node, name: []const u8, after_ms: u64, repeat_ms: u64, target: SendTarget, value: anytype) !Ref {
+        return self.scheduleTimerApi(after_ms, repeat_ms, name, target, value, currentPid(self));
+    }
+
+    /// Start a named periodic timer targeting `target` every `interval_ms`.
+    pub fn startNamedTimer(self: *Node, name: []const u8, interval_ms: u64, target: SendTarget, value: anytype) !Ref {
+        return self.startTimer(name, interval_ms, interval_ms, target, value);
+    }
+
+    fn scheduleTimerApi(self: *Node, after_ms: u64, repeat_ms: u64, name: ?[]const u8, target: SendTarget, value: anytype, from: Pid) !Ref {
+        const Ctx = struct {
+            after_ms: u64,
+            repeat_ms: u64,
+            name: ?[]const u8,
+            target: SendTarget,
+            bytes: []u8,
+            from: Pid,
+            result: anyerror!Ref = error.Unexpected,
+
+            fn run(node: *Node, raw: *anyopaque) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.result = node.scheduleSendTimer(c.after_ms, c.repeat_ms, c.name, c.target, c.bytes, c.from);
+            }
+        };
+        const bytes = try edf.encode(self.alloc, value);
+        var ctx = Ctx{ .after_ms = after_ms, .repeat_ms = repeat_ms, .name = name, .target = target, .bytes = bytes, .from = from };
+        self.runOnScheduler(Ctx.run, @ptrCast(&ctx));
+        return ctx.result;
+    }
+
+    fn scheduleSendTimer(self: *Node, after_ms: u64, repeat_ms: u64, name: ?[]const u8, target: SendTarget, bytes: []u8, from: Pid) !Ref {
+        const st = try self.alloc.create(SendTimer);
+        st.* = .{ .id = self.newRef(), .payload = bytes, .from = from, .repeat_ms = repeat_ms };
+        errdefer {
+            if (st.payload.len > 0) self.alloc.free(st.payload);
+            if (st.name) |n| self.alloc.free(n);
+            switch (st.target) {
+                .pid => {},
+                .name => |n| self.alloc.free(n.name),
+            }
+            self.alloc.destroy(st);
+        }
+        if (name) |n| st.name = try self.alloc.dupe(u8, n);
+        switch (target) {
+            .pid => |p| st.target = .{ .pid = p },
+            .name => |n| {
+                const copy = try self.alloc.dupe(u8, n.name);
+                st.target = .{ .name = .{ .node = n.node, .name = copy } };
+            },
+        }
+        if (st.name) |n| {
+            if (self.named_timers.get(n)) |old| self.destroySendTimer(old);
+        }
+        try self.send_timers.put(self.alloc, st.id, st);
+        errdefer _ = self.send_timers.remove(st.id);
+        if (st.name) |n| {
+            try self.named_timers.put(self.alloc, n, st);
+            errdefer _ = self.named_timers.remove(n);
+        }
+        st.timer = .{
+            .deadline_ns = nowNs(self) + @as(i96, @intCast(after_ms)) * std.time.ns_per_ms,
+            .ptr = @ptrCast(st),
+            .pending = true,
+            .kind = .send_timer,
+        };
+        self.pushTimer(&st.timer);
+        if (st.timer.heap_index == std.math.maxInt(usize)) return error.OutOfMemory;
+        return st.id;
+    }
+
+    /// Cancel a timer returned by `sendAfter`/`sendEvery`/`startTimer`.
+    pub fn cancelTimer(self: *Node, id: Ref) bool {
+        const Ctx = struct {
+            id: Ref,
+            result: bool = false,
+            fn run(node: *Node, raw: *anyopaque) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.result = node.cancelTimerById(c.id);
+            }
+        };
+        var ctx = Ctx{ .id = id };
+        self.runOnScheduler(Ctx.run, @ptrCast(&ctx));
+        return ctx.result;
+    }
+
+    /// Cancel the named timer `name`; returns false if it does not exist.
+    pub fn cancelNamedTimer(self: *Node, name: []const u8) bool {
+        const Ctx = struct {
+            name: []const u8,
+            result: bool = false,
+            fn run(node: *Node, raw: *anyopaque) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const st = node.named_timers.get(c.name) orelse return;
+                c.result = node.cancelTimerById(st.id);
+            }
+        };
+        var ctx = Ctx{ .name = name };
+        self.runOnScheduler(Ctx.run, @ptrCast(&ctx));
+        return ctx.result;
+    }
+
+    /// Remaining time and interval for a named timer, or null if absent.
+    pub fn readNamedTimer(self: *Node, name: []const u8) ?TimerInfo {
+        const Ctx = struct {
+            name: []const u8,
+            result: ?TimerInfo = null,
+            fn run(node: *Node, raw: *anyopaque) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const st = node.named_timers.get(c.name) orelse return;
+                const now = nowNs(node);
+                const remaining: u64 = if (st.timer.deadline_ns > now)
+                    @intCast(@divTrunc(st.timer.deadline_ns - now, std.time.ns_per_ms))
+                else
+                    0;
+                c.result = .{ .id = st.id, .remaining_ms = remaining, .interval_ms = st.repeat_ms };
+            }
+        };
+        var ctx = Ctx{ .name = name };
+        self.runOnScheduler(Ctx.run, @ptrCast(&ctx));
+        return ctx.result;
+    }
+
+    fn cancelTimerById(self: *Node, id: Ref) bool {
+        const st = self.send_timers.get(id) orelse return false;
+        self.destroySendTimer(st);
+        return true;
+    }
+
+    fn destroySendTimer(self: *Node, st: *SendTimer) void {
+        self.detachTimerIfSet(&st.timer);
+        _ = self.send_timers.remove(st.id);
+        if (st.name) |n| _ = self.named_timers.remove(n);
+        self.freeSendTimerFields(st);
+    }
+
+    fn freeSendTimerFields(self: *Node, st: *SendTimer) void {
+        if (st.payload.len > 0) self.alloc.free(st.payload);
+        if (st.name) |n| self.alloc.free(n);
+        switch (st.target) {
+            .pid => {},
+            .name => |n| self.alloc.free(n.name),
+        }
+        self.alloc.destroy(st);
+    }
+
+    fn fireSendTimer(self: *Node, st: *SendTimer) void {
+        const to: ?Pid = switch (st.target) {
+            .pid => |p| if (p.node == self.id) p else null,
+            .name => |n| if (n.node == self.id) self.whereisDirect(n.name) else null,
+        };
+        if (to) |pid| {
+            const bytes: ?[]u8 = if (st.repeat_ms > 0) blk: {
+                if (st.payload.len == 0) break :blk null;
+                break :blk self.alloc.dupe(u8, st.payload) catch return;
+            } else blk: {
+                const p = st.payload;
+                st.payload = st.payload[0..0];
+                break :blk if (p.len > 0) p else null;
+            };
+            const msg = self.newMsg(.send, st.from, pid, 0, bytes, null) orelse {
+                if (bytes) |b| {
+                    if (b.len > 0) self.alloc.free(b);
+                }
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+                return;
+            };
+            _ = self.enqueueMsgLocal(pid, msg);
+        } else {
+            _ = self.metrics.drops.fetchAdd(1, .monotonic);
+        }
     }
 
     fn post(self: *Node, cmd: Command) void {
@@ -1417,6 +1647,33 @@ pub const Node = struct {
         _ = self.enqueueMsgLocal(pid, msg);
     }
 
+    /// Brutal, untrappable kill: terminates `pid` with reason `killed` even if
+    /// it traps exits. Queued messages are skipped.
+    pub fn kill(self: *Node, pid: Pid) void {
+        if (pid.node != self.id) return;
+        if (!self.onScheduler()) {
+            self.post(.{ .kill = .{ .pid = pid } });
+            return;
+        }
+        self.killOwned(pid);
+    }
+
+    fn killOwned(self: *Node, pid: Pid) void {
+        const p = self.procs.get(pid.id) orelse return;
+        if (!p.alive.load(.acquire) or p.state == .finished) return;
+        const msg = self.newMsg(.stop, Pid.zero, pid, 0, null, null) orelse return;
+        msg.reason = .{ .kind = .killed };
+        msg.next = p.mb_head;
+        p.mb_head = msg;
+        if (p.mb_tail == null) p.mb_tail = msg;
+        p.mb_count += 1;
+        if (p.state == .waiting_mailbox) {
+            p.state = .runnable;
+            self.pushRun(p);
+        }
+        _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
+    }
+
     pub fn exitSignal(self: *Node, from: Pid, to: Pid, reason: ExitReason) void {
         if (to.node != self.id) return;
         const owned = self.ownReason(reason);
@@ -1622,6 +1879,7 @@ pub const Node = struct {
         }
         p.mb_tail = null;
         p.mb_count = 0;
+        self.detachTimerIfSet(&p.timeout_timer);
         self.events.onProcExit(self, p);
         self.procExited(p);
         if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, self.alloc);
@@ -1739,6 +1997,26 @@ pub const Node = struct {
                         self.pushRun(req.proc);
                     }
                 },
+                .send_timer => {
+                    const st: *SendTimer = @ptrCast(@alignCast(t.ptr.?));
+                    self.fireSendTimer(st);
+                    if (st.repeat_ms > 0) {
+                        st.timer.deadline_ns = now + @as(i96, @intCast(st.repeat_ms)) * std.time.ns_per_ms;
+                        st.timer.pending = true;
+                        self.pushTimer(&st.timer);
+                        if (st.timer.heap_index == std.math.maxInt(usize)) self.destroySendTimer(st);
+                    } else {
+                        self.destroySendTimer(st);
+                    }
+                },
+                .proc_timeout => {
+                    const p: *Proc = @ptrCast(@alignCast(t.ptr.?));
+                    p.timeout_fired = true;
+                    if (p.state == .waiting_mailbox) {
+                        p.state = .runnable;
+                        self.pushRun(p);
+                    }
+                },
             }
         }
     }
@@ -1764,6 +2042,7 @@ pub const Node = struct {
             .deliver_env => |c| self.deliverEnvDirect(c.env),
             .deliver_reply => |c| self.completePendingByRef(c.ref, c.payload, c.err),
             .stop => |c| self.stopOwned(c.pid, c.reason),
+            .kill => |c| self.killOwned(c.pid),
             .exit_signal => |c| self.exitSignalOwned(c.from, c.to, c.reason),
             .link => |c| self.linkDirect(c.a, c.b),
             .unlink => |c| self.unlink(c.a, c.b),
@@ -1882,9 +2161,30 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
         loop: while (true) {
             var handled: u32 = 0;
             while (p.mb_head == null) {
+                if (p.timeout_fired) {
+                    p.timeout_fired = false;
+                    if (p.behavior.vtable.handle_timeout) |hook| {
+                        hook(p.behavior.ctx, p) catch |err| {
+                            p.exit_reason.deinit(node.alloc);
+                            p.exit_reason = reasonFromError(node.alloc, err);
+                            break :loop;
+                        };
+                        if (p.stop_requested) {
+                            p.stop_requested = false;
+                            p.exit_reason.deinit(node.alloc);
+                            p.exit_reason = p.stop_reason;
+                            p.stop_reason = .{};
+                            break :loop;
+                        }
+                    }
+                    continue;
+                }
                 p.state = .waiting_mailbox;
                 fiber.switchContext(&p.ctx, &node.sched_ctx);
             }
+            // A message cancels any pending idle timeout.
+            node.detachTimerIfSet(&p.timeout_timer);
+            p.timeout_fired = false;
             var msg = p.mb_head.?;
             p.mb_head = msg.next;
             if (p.mb_head == null) p.mb_tail = null;
@@ -2011,6 +2311,30 @@ fn removeDeathWaiter(p: *Proc, req: *WaitDeadReq) void {
         }
         link = &cur.next;
     }
+}
+
+/// Arm (or clear, when `timeout_ms == 0`) a process idle timeout. When it fires
+/// with an empty mailbox, the behaviour's `handle_timeout` hook is invoked on
+/// the scheduler thread. Scheduler-only (call from a callback or runOnScheduler).
+pub fn setProcTimeout(p: *Proc, timeout_ms: u32) void {
+    const node = p.node;
+    node.detachTimerIfSet(&p.timeout_timer);
+    p.timeout_fired = false;
+    if (timeout_ms == 0) return;
+    p.timeout_timer = .{
+        .deadline_ns = nowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms,
+        .ptr = @ptrCast(p),
+        .pending = true,
+        .kind = .proc_timeout,
+    };
+    node.pushTimer(&p.timeout_timer);
+    if (p.timeout_timer.heap_index == std.math.maxInt(usize)) p.timeout_fired = false;
+}
+
+/// Cancel a pending process idle timeout and clear its fired flag.
+pub fn clearProcTimeout(p: *Proc) void {
+    p.node.detachTimerIfSet(&p.timeout_timer);
+    p.timeout_fired = false;
 }
 
 /// Cooperative yield: re-queues the calling process at the back of the

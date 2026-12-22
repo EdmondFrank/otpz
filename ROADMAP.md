@@ -20,7 +20,13 @@ v3.3, ordered by dependency and risk.
 Status: the node/process introspection API and embedded observer (JSON API,
 single-page UI, read/manage planes) landed in `src/inspect.zig` and
 `src/observer.zig`; tracing, heap/goroutine-style profilers and Prometheus
-exposition remain.
+exposition remain. From v0.1.0, untrappable `Node.kill`, the timer API
+(`sendAfter`/`sendEvery`/named timers via `Node.startTimer`), and gen_server
+`handle_continue`/`handle_timeout`/timeout return actions have landed, with
+dedicated tests and benchmark cases (`runtime.send_after+cancel`,
+`runtime.send_timer.fire`, `gen_server.continue`, `runtime.kill+wait`);
+scheduler reduction budgets, mailbox priorities/selective receive, and stack
+pooling remain.
 
 ## Cross-cutting tracks
 

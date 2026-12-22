@@ -39,47 +39,63 @@ encoding is dominated by fresh 32 KiB allocation/page faults (~2.4 µs vs
 
 | Case | otpz (Zig) | Ergo (Go) | Elixir (OTP 28) | Fastest |
 |---|---:|---:|---:|---|
-| codec.encode.string | 5.1 ns | 37.0 ns | 22.8 ns | otpz (Zig) |
-| codec.decode.string | 18.1 ns | 75.8 ns | 25.3 ns | otpz (Zig) |
-| codec.encode.string_16 | 5.6 ns | 36.0 ns | 22.1 ns | otpz (Zig) |
-| codec.decode.string_16 | 17.4 ns | 76.6 ns | 24.9 ns | otpz (Zig) |
-| codec.encode.string_64 | 3.9 ns | 36.3 ns | 72.7 ns | otpz (Zig) |
-| codec.decode.string_64 | 21.5 ns | 80.0 ns | 25.8 ns | otpz (Zig) |
-| codec.encode.string_1k | 11.4 ns | 46.5 ns | 88.6 ns | otpz (Zig) |
-| codec.decode.string_1k | 91.8 ns | 175.2 ns | 81.5 ns | Elixir (OTP 28) |
-| codec.encode.string_32k | 469.9 ns | 351.6 ns | 424.1 ns | Ergo (Go) |
-| codec.decode.string_32k | 2.50 µs | 2.78 µs | 462.3 ns | Elixir (OTP 28) |
-| codec.encode.int | 0.7 ns | 34.8 ns | 22.0 ns | otpz (Zig) |
-| codec.decode.int | 0.6 ns | 61.2 ns | 22.4 ns | otpz (Zig) |
-| codec.encode.pid | 0.8 ns | 38.5 ns | 26.1 ns | otpz (Zig) |
-| codec.decode.pid | 0.3 ns | 104.5 ns | 43.4 ns | otpz (Zig) |
-| codec.encode.slice | 3.0 ns | 120.9 ns | 51.8 ns | otpz (Zig) |
-| codec.decode.slice | 19.9 ns | 213.8 ns | 36.6 ns | otpz (Zig) |
-| codec.encode.struct | 31.5 ns | 89.5 ns | 170.2 ns | otpz (Zig) |
-| codec.decode.struct | 57.1 ns | 223.8 ns | 176.6 ns | otpz (Zig) |
-| codec.roundtrip.struct | 95.8 ns | 341.0 ns | 351.0 ns | otpz (Zig) |
-| codec.encode.slice_struct | 253.8 ns | 459.3 ns | 1.03 µs | otpz (Zig) |
-| codec.decode.slice_struct | 513.3 ns | 1.31 µs | 1.33 µs | otpz (Zig) |
-| codec.encode.process_id | 6.8 ns | 76.3 ns | 62.0 ns | otpz (Zig) |
-| codec.decode.process_id | 48.3 ns | 143.7 ns | 74.4 ns | otpz (Zig) |
-| codec.encode.complex_struct | 66.6 ns | 178.6 ns | 385.4 ns | otpz (Zig) |
-| codec.decode.complex_struct | 286.8 ns | 588.8 ns | 396.2 ns | otpz (Zig) |
-| codec.encode.nested_struct | 222.4 ns | 448.2 ns | 1.21 µs | otpz (Zig) |
-| codec.decode.nested_struct | 942.1 ns | 1.74 µs | 1.43 µs | otpz (Zig) |
-| codec.encode.map | 14.9 ns | 201.1 ns | 288.1 ns | otpz (Zig) |
-| codec.decode.map | 128.0 ns | 384.5 ns | 240.4 ns | otpz (Zig) |
-| runtime.cast | 20.9 ns | 160.3 ns | 72.2 ns | otpz (Zig) |
-| runtime.call | 344.6 ns | 877.9 ns | 657.9 ns | otpz (Zig) |
-| runtime.call_named | 343.6 ns | 856.0 ns | 668.7 ns | otpz (Zig) |
-| runtime.spawn+stop | 832.3 ns | 2.39 µs | 1.90 µs | otpz (Zig) |
-| ping.local11 | 19.5 ns | 165.3 ns | 65.1 ns | otpz (Zig) |
-| ping.localNN | 19.9 ns | 81.9 ns | 18.6 ns | Elixir (OTP 28) |
-| ping.network11 | 4.29 µs | 322.2 ns | 1.55 µs | Ergo (Go) |
-| ping.networkNN | 4.20 µs | 400.5 ns | 1.47 µs | Ergo (Go) |
+| codec.encode.string | 4.8 ns | 29.9 ns | 22.9 ns | otpz (Zig) |
+| codec.decode.string | 16.1 ns | 79.4 ns | 25.8 ns | otpz (Zig) |
+| codec.encode.string_16 | 5.6 ns | 29.9 ns | 22.2 ns | otpz (Zig) |
+| codec.decode.string_16 | 15.4 ns | 79.7 ns | 24.8 ns | otpz (Zig) |
+| codec.encode.string_64 | 3.8 ns | 31.8 ns | 77.4 ns | otpz (Zig) |
+| codec.decode.string_64 | 15.6 ns | 85.8 ns | 26.3 ns | otpz (Zig) |
+| codec.encode.string_1k | 11.3 ns | 39.4 ns | 87.5 ns | otpz (Zig) |
+| codec.decode.string_1k | 29.7 ns | 226.6 ns | 87.7 ns | otpz (Zig) |
+| codec.encode.string_32k | 393.0 ns | 490.4 ns | 426.8 ns | otpz (Zig) |
+| codec.decode.string_32k | 654.4 ns | 4.37 µs | 466.0 ns | Elixir (OTP 28) |
+| codec.encode.int | 0.7 ns | 28.3 ns | 22.1 ns | otpz (Zig) |
+| codec.decode.int | 0.5 ns | 61.5 ns | 22.8 ns | otpz (Zig) |
+| codec.encode.pid | 0.8 ns | 31.5 ns | 26.1 ns | otpz (Zig) |
+| codec.decode.pid | 0.3 ns | 110.8 ns | 43.7 ns | otpz (Zig) |
+| codec.encode.slice | 3.1 ns | 120.4 ns | 53.1 ns | otpz (Zig) |
+| codec.decode.slice | 18.3 ns | 243.2 ns | 37.1 ns | otpz (Zig) |
+| codec.encode.struct | 32.7 ns | 121.6 ns | 174.9 ns | otpz (Zig) |
+| codec.decode.struct | 56.5 ns | 292.8 ns | 174.2 ns | otpz (Zig) |
+| codec.roundtrip.struct | 88.3 ns | 473.7 ns | 359.7 ns | otpz (Zig) |
+| codec.encode.slice_struct | 257.3 ns | 553.3 ns | 1.05 µs | otpz (Zig) |
+| codec.decode.slice_struct | 481.9 ns | 1.92 µs | 1.31 µs | otpz (Zig) |
+| codec.encode.process_id | 6.6 ns | 107.0 ns | 61.1 ns | otpz (Zig) |
+| codec.decode.process_id | 45.0 ns | 194.3 ns | 72.6 ns | otpz (Zig) |
+| codec.encode.complex_struct | 70.0 ns | 230.8 ns | 394.4 ns | otpz (Zig) |
+| codec.decode.complex_struct | 269.7 ns | 764.8 ns | 401.0 ns | otpz (Zig) |
+| codec.encode.nested_struct | 229.4 ns | 557.5 ns | 1.22 µs | otpz (Zig) |
+| codec.decode.nested_struct | 868.9 ns | 2.50 µs | 1.44 µs | otpz (Zig) |
+| codec.encode.map | 15.1 ns | 267.8 ns | 289.0 ns | otpz (Zig) |
+| codec.decode.map | 115.4 ns | 716.5 ns | 246.7 ns | otpz (Zig) |
+| runtime.cast | 25.9 ns | 189.9 ns | 73.3 ns | otpz (Zig) |
+| runtime.call | 350.3 ns | 1.07 µs | 677.4 ns | otpz (Zig) |
+| runtime.call_named | 350.9 ns | 1.04 µs | 681.2 ns | otpz (Zig) |
+| runtime.spawn+stop | 858.4 ns | 4.29 µs | 1.93 µs | otpz (Zig) |
+| ping.local11 | 22.3 ns | 182.5 ns | 69.9 ns | otpz (Zig) |
+| ping.localNN | 23.8 ns | 91.1 ns | 20.1 ns | Elixir (OTP 28) |
+| ping.network11 | 4.19 µs | 292.1 ns | 1.55 µs | Ergo (Go) |
+| ping.networkNN | 4.10 µs | 242.5 ns | 1.48 µs | Ergo (Go) |
 
 | Memory case | otpz (Zig) | Ergo (Go) | Elixir (OTP 28) | Lowest |
 |---|---:|---:|---:|---|
-| memusage.per_proc (bytes/process) | 4.65 KiB | 1.68 KiB | 2.68 KiB | Ergo (Go) |
+| memusage.per_proc (bytes/process) | 4.78 KiB | 3.47 KiB | 2.64 KiB | Elixir (OTP 28) |
+
+### v0.1.0 increment 1 (kill, timers, `handle_continue`)
+
+otpz-only cases added to `bench/main.zig`; the compare table above only lists
+cases shared by all three harnesses.
+
+| Case | ns/op | ops/s | What it measures |
+|---|---:|---:|---|
+| runtime.send_after+cancel | 70.9 ns | 14.10 M | one `sendAfter(60 s)` + `cancelTimer` per iteration |
+| runtime.send_timer.fire | 1.75 µs | 0.57 M | 64 zero-delay timers fired + FIFO call barrier (per message) |
+| gen_server.continue | 26.8 ns | 37.37 M | cast → `continue_` → `handle_continue` (128-cast batch + call barrier, per cast) |
+| runtime.kill+wait | 855.9 ns | 1.17 M | spawn `gen_server`, brutal `kill`, wait for death |
+
+The queue-skip kill path and the `handle_continue` action cost about the same
+as normal cast delivery (25.9 ns) and spawn+stop (858.4 ns) respectively: the
+new actions add no measurable overhead to the existing messaging paths.
 
 ### Extended serial shapes
 
@@ -120,10 +136,10 @@ spawns a producer node and N consumer nodes over real TCP (default 10 x
 
 | Mode | Subscribers | Time to publish | Time to deliver all | Delivery rate | Network messages | Resident after subscribers | Resident after delivery |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `--quick` | 100,000 (10 x 10,000) | 51.13 µs | 14.48 ms | 6.91 M msg/sec | 10 | +463.5 MiB (471.3 MiB) | 481.0 MiB |
-| full | 1,000,000 (10 x 100,000) | 92.58 µs | 969.6 ms | 1.03 M msg/sec | 10 | +820.8 MiB (839.2 MiB) | 2975.5 MiB |
+| `--quick` | 100,000 (10 x 10,000) | 103.46 µs | 13.26 ms | 7.54 M msg/sec | 10 | +476.5 MiB (484.3 MiB) | 494.8 MiB |
+| full | 1,000,000 (10 x 100,000) | 87.92 µs | 843.08 ms | 1.19 M msg/sec | 10 | +1106.6 MiB (1124.9 MiB) | 3521.3 MiB |
 
-Canonical line: `pubsub.deliver 1000000 ops 969.6 ns/op 1031376.6 ops/s`.
+Canonical line: `pubsub.deliver 1000000 ops 843.1 ns/op 1186130.3 ops/s`.
 Resident memory is the OS RSS of the benchmark process before spawning
 subscribers, after all subscribers are registered, and after every subscriber
 has handled the event; the jump after delivery is fiber stacks being touched
@@ -133,9 +149,9 @@ after subscribers is ~430 GiB mostly from reserved stack address space.
 ### Memory usage (`ergo-services/benchmarks/memusage`)
 
 `zig build bench-memusage -- --procs 10000 --stack-bytes 4096` spawns 10,000
-idle `gen_server` processes: 47.55 MiB total resident, +4,757 B/process
-(~4.65 KiB/proc), with 39.06 MiB of fiber stacks reserved at `Node.init`.
-Static sizes: `sizeof(Proc)` = 592 B, `sizeof(IdleSrv)` = 32 B.
+idle `gen_server` processes: 48.89 MiB total resident, +4,892 B/process
+(~4.78 KiB/proc), with 39.06 MiB of fiber stacks reserved at `Node.init`.
+Static sizes: `sizeof(Proc)` = 720 B, `sizeof(IdleSrv)` = 40 B.
 
 The cross-runtime `memusage.per_proc` case spawns 10,000 idle actors per
 runtime and reports the OS resident-set delta per process:

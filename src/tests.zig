@@ -2403,3 +2403,799 @@ test "observer: read endpoints, params, manage plane and app stop" {
     defer ta.free(ro_lvl);
     try std.testing.expect(std.mem.startsWith(u8, ro_lvl, "HTTP/1.1 403"));
 }
+// ---------------------------------------------------------------------------
+// v0.1.0 increment 1: untrappable kill, timers, handle_continue/timeouts
+// ---------------------------------------------------------------------------
+
+test "runtime: kill is untrappable and propagates killed to links" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-kill");
+    defer node.deinit();
+
+    const T = struct {
+        pub const State = struct { exits: u32 = 0, last_kind: ExitReason.Kind = .normal };
+        pub const Request = union(enum) { report, link: Pid };
+        pub const Reply = struct { exits: u32, kind: ExitReason.Kind };
+        pub fn init(alloc: std.mem.Allocator, args: void) !State {
+            _ = alloc;
+            _ = args;
+            return .{};
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .report => return .{ .reply = .{ .exits = state.exits, .kind = state.last_kind } },
+                .link => |other| {
+                    ctx.link(other);
+                    return .{ .reply = .{ .exits = state.exits, .kind = state.last_kind } };
+                },
+            }
+        }
+        pub fn handle_exit(state: *State, ctx: *gen_server.Context, from: Pid, reason: ExitReason) !gen_server.CastAction {
+            _ = ctx;
+            _ = from;
+            state.exits += 1;
+            state.last_kind = reason.kind;
+            return .ok;
+        }
+    };
+    const TrapSrv = gen_server.Server(T);
+    const trapper = try TrapSrv.start(node, {}, .{ .trap_exit = true, .name = "kill_trapper" });
+    const victim = try CounterSrv.start(node, .{}, .{ .name = "kill_victim" });
+    _ = try TrapSrv.call(node, trapper, .{ .link = victim }, 1000);
+
+    node.kill(victim);
+    waitDead(node, victim);
+    try std.testing.expect(!node.isAlive(victim));
+
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const rep = try TrapSrv.call(node, trapper, .report, 1000);
+        if (rep.exits > 0) {
+            try std.testing.expectEqual(ExitReason.Kind.killed, rep.kind);
+            break;
+        }
+        sleepMs(1);
+        if (i == 1999) return error.TestUnexpectedResult;
+    }
+
+    // A trapping process is still killed by Node.kill (no handle_exit).
+    const trapper2 = try TrapSrv.start(node, {}, .{ .trap_exit = true, .name = "kill_trapper2" });
+    node.kill(trapper2);
+    waitDead(node, trapper2);
+    try std.testing.expect(!node.isAlive(trapper2));
+}
+
+test "runtime: sendAfter, sendEvery and named timers" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-timers");
+    defer node.deinit();
+
+    const pid = try CounterSrv.start(node, .{}, .{ .name = "timer_target" });
+
+    _ = try node.sendAfter(20, .{ .pid = pid }, Counter.Msg{ .add_async = 7 });
+    var n: i64 = 0;
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        n = try CounterSrv.call(node, pid, .get, 1000);
+        if (n >= 7) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(i64, 7), n);
+
+    const cancelled = try node.sendAfter(200, .{ .pid = pid }, Counter.Msg{ .add_async = 100 });
+    try std.testing.expect(node.cancelTimer(cancelled));
+    try std.testing.expect(!node.cancelTimer(cancelled));
+    sleepMs(60);
+    try std.testing.expectEqual(@as(i64, 7), try CounterSrv.call(node, pid, .get, 1000));
+
+    const target = otp.runtime.SendTarget{ .name = .{ .node = node.id, .name = "timer_target" } };
+    _ = try node.startNamedTimer("tick", 15, target, Counter.Msg{ .add_async = 1 });
+    const info = node.readNamedTimer("tick");
+    try std.testing.expect(info != null);
+    try std.testing.expectEqual(@as(u64, 15), info.?.interval_ms);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (try CounterSrv.call(node, pid, .get, 1000) >= 9) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= 9);
+    try std.testing.expect(node.cancelNamedTimer("tick"));
+    try std.testing.expect(!node.cancelNamedTimer("tick"));
+    try std.testing.expect(node.readNamedTimer("tick") == null);
+
+    const every = try node.sendEvery(10, .{ .pid = pid }, Counter.Msg{ .add_async = 1 });
+    const before = try CounterSrv.call(node, pid, .get, 1000);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (try CounterSrv.call(node, pid, .get, 1000) >= before + 2) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= before + 2);
+    try std.testing.expect(node.cancelTimer(every));
+    sleepMs(20);
+    const settled = try CounterSrv.call(node, pid, .get, 1000);
+    sleepMs(40);
+    try std.testing.expectEqual(settled, try CounterSrv.call(node, pid, .get, 1000));
+
+    _ = try node.sendAfterByName(10, "timer_target", Counter.Msg{ .add_async = 5 });
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (try CounterSrv.call(node, pid, .get, 1000) >= settled + 5) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= settled + 5);
+}
+
+test "gen_server: handle_continue and timeout actions" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-continue");
+    defer node.deinit();
+
+    const S = struct {
+        pub const Shared = struct { timeouts: std.atomic.Value(u32) = .init(0) };
+        pub const State = struct { n: i64 = 0, shared: *Shared };
+        pub const Args = *Shared;
+        pub const Request = union(enum) { kick, get, arm: u32 };
+        pub const Msg = union(enum) { bump, arm };
+        pub const Reply = i64;
+        pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+            _ = alloc;
+            return .{ .shared = args };
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = ctx;
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .kick => {
+                    state.n += 1;
+                    return .{ .reply_continue = state.n };
+                },
+                .get => return .{ .reply = state.n },
+                .arm => |ms| return .{ .reply_timeout = .{ .reply = state.n, .timeout_ms = ms } },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            switch (msg) {
+                .bump => {
+                    state.n += 1;
+                    return .continue_;
+                },
+                .arm => return .{ .timeout = 15 },
+            }
+        }
+        pub fn handle_continue(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+            _ = ctx;
+            state.n += 10;
+            return .ok;
+        }
+        pub fn handle_timeout(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+            _ = ctx;
+            state.n += 100;
+            _ = state.shared.timeouts.fetchAdd(1, .monotonic);
+            return .ok;
+        }
+    };
+    const Srv = gen_server.Server(S);
+    var shared = S.Shared{};
+    const pid = try Srv.start(node, &shared, .{});
+
+    try std.testing.expectEqual(@as(i64, 1), try Srv.call(node, pid, .kick, 1000));
+    try std.testing.expectEqual(@as(i64, 11), try Srv.call(node, pid, .get, 1000));
+
+    try std.testing.expect(Srv.cast(node, pid, .bump));
+    try std.testing.expectEqual(@as(i64, 22), try Srv.call(node, pid, .get, 1000));
+
+    _ = try Srv.call(node, pid, .{ .arm = 15 }, 1000);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        if (shared.timeouts.load(.acquire) >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(shared.timeouts.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(i64, 122), try Srv.call(node, pid, .get, 1000));
+
+    try std.testing.expect(Srv.cast(node, pid, .arm));
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (shared.timeouts.load(.acquire) >= 2) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(shared.timeouts.load(.acquire) >= 2);
+}
+
+// ---------------------------------------------------------------------------
+// v0.1.0 increment 1 (follow-up): kill, timer and gen_server coverage
+// ---------------------------------------------------------------------------
+
+test "runtime: kill skips queued messages, reports killed and works off-scheduler" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-kill-queue");
+    defer node.deinit();
+
+    const Queued = struct {
+        pub const Shared = struct { handled: std.atomic.Value(u32) = .init(0) };
+        pub const State = struct { shared: *Shared };
+        pub const Args = *Shared;
+        pub const Request = union(enum) { get };
+        pub const Msg = union(enum) { bump };
+        pub const Reply = u32;
+        pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+            _ = alloc;
+            return .{ .shared = args };
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = ctx;
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .get => return .{ .reply = state.shared.handled.load(.acquire) },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            switch (msg) {
+                .bump => _ = state.shared.handled.fetchAdd(1, .monotonic),
+            }
+            return .ok;
+        }
+    };
+    const QueuedSrv = gen_server.Server(Queued);
+    const Driver = struct {
+        pub const State = struct { victim: Pid };
+        pub const Args = struct { victim: Pid };
+        pub const Request = void;
+        pub const Reply = u32;
+        pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+            _ = alloc;
+            return .{ .victim = args.victim };
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: void) !gen_server.CallAction(Reply) {
+            _ = from;
+            _ = ref;
+            _ = req;
+            var i: usize = 0;
+            while (i < 5) : (i += 1) {
+                _ = QueuedSrv.cast(ctx.node, state.victim, .bump);
+            }
+            // Same scheduler turn: the kill stop request is prepended ahead of
+            // the queued casts, so the victim never handles them.
+            ctx.node.kill(state.victim);
+            return .{ .reply = 0 };
+        }
+    };
+    const DriverSrv = gen_server.Server(Driver);
+
+    var shared = Queued.Shared{};
+    const victim = try QueuedSrv.start(node, &shared, .{ .name = "queued_victim" });
+    const driver = try DriverSrv.start(node, .{ .victim = victim }, .{});
+    _ = try DriverSrv.call(node, driver, {}, 1000);
+    waitDead(node, victim);
+    try std.testing.expect(!node.isAlive(victim));
+    try std.testing.expectEqual(@as(u32, 0), shared.handled.load(.acquire));
+
+    // Monitors observe the exit reason as killed.
+    const WatcherSrv = gen_server.Server(Watcher);
+    const watcher = try WatcherSrv.start(node, {}, .{});
+    const victim2 = try CounterSrv.start(node, .{}, .{ .name = "kill_monitored" });
+    const ref = node.monitor(watcher, victim2);
+    try std.testing.expect(ref != 0);
+    node.kill(victim2);
+    waitDead(node, victim2);
+    var downs: u32 = 0;
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const rep = try WatcherSrv.call(node, watcher, .report, 1000);
+        defer otp.edf.deinit(@TypeOf(rep), ta, rep);
+        if (rep.downs > 0) {
+            try std.testing.expectEqual(victim2, rep.from);
+            try std.testing.expectEqual(ExitReason.Kind.killed, rep.kind);
+            downs = rep.downs;
+            break;
+        }
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), downs);
+
+    // Kill from a worker thread goes through the ingress queue.
+    const trapped = try CounterSrv.start(node, .{}, .{ .trap_exit = true });
+    const Killer = struct {
+        node: *Node,
+        pid: Pid,
+        fn run(self: @This()) void {
+            self.node.kill(self.pid);
+        }
+    };
+    const t = try std.Thread.spawn(.{ .allocator = ta, .stack_size = 1024 * 1024 }, Killer.run, .{Killer{ .node = node, .pid = trapped }});
+    t.join();
+    waitDead(node, trapped);
+    try std.testing.expect(!node.isAlive(trapped));
+
+    // Unknown, remote and already-dead pids are safe no-ops.
+    node.kill(Pid.zero);
+    node.kill(Pid{ .node = 999, .id = 1 });
+    node.kill(trapped);
+    try std.testing.expect(!node.isAlive(Pid{ .node = 999, .id = 1 }));
+}
+
+test "runtime: timers - delayed first fire, replacement and name resolution" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-timers-edge");
+    defer node.deinit();
+
+    const pid = try CounterSrv.start(node, .{}, .{ .name = "timer_edge" });
+    const target = runtime.SendTarget{ .pid = pid };
+
+    // startTimer: first fire after 200 ms, then every 15 ms.
+    _ = try node.startTimer("delayed", 200, 15, target, Counter.Msg{ .add_async = 1 });
+    const info = node.readNamedTimer("delayed").?;
+    try std.testing.expectEqual(@as(u64, 15), info.interval_ms);
+    try std.testing.expect(info.remaining_ms <= 200);
+    try std.testing.expectEqual(@as(i64, 0), try CounterSrv.call(node, pid, .get, 1000));
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CounterSrv.call(node, pid, .get, 1000)) >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= 1);
+    try std.testing.expect(node.cancelNamedTimer("delayed"));
+    sleepMs(10);
+    const settled = try CounterSrv.call(node, pid, .get, 1000);
+    sleepMs(40);
+    try std.testing.expectEqual(settled, try CounterSrv.call(node, pid, .get, 1000));
+    try std.testing.expect(!node.cancelNamedTimer("missing"));
+
+    // Replacing a named timer destroys the old one immediately.
+    const old_ref = try node.startTimer("replace", 1000, 10, target, Counter.Msg{ .add_async = 1000 });
+    try std.testing.expectEqual(old_ref, node.readNamedTimer("replace").?.id);
+    const new_ref = try node.startNamedTimer("replace", 10, target, Counter.Msg{ .add_async = 1 });
+    try std.testing.expect(new_ref != old_ref);
+    const rep = node.readNamedTimer("replace").?;
+    try std.testing.expectEqual(new_ref, rep.id);
+    try std.testing.expectEqual(@as(u64, 10), rep.interval_ms);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CounterSrv.call(node, pid, .get, 1000)) >= settled + 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(node.cancelNamedTimer("replace"));
+    sleepMs(10);
+    const after_rep = try CounterSrv.call(node, pid, .get, 1000);
+    sleepMs(40);
+    try std.testing.expectEqual(after_rep, try CounterSrv.call(node, pid, .get, 1000));
+    // Only the replacement (+1 per tick) fired, never the old +1000 timer.
+    try std.testing.expect(after_rep < settled + 100);
+
+    // sendAfterByName resolves the registered name when the timer fires.
+    _ = try node.sendAfterByName(20, "late_name", Counter.Msg{ .add_async = 4 });
+    const late = try CounterSrv.start(node, .{}, .{ .name = "late_name" });
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CounterSrv.call(node, late, .get, 1000)) >= 4) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(i64, 4), try CounterSrv.call(node, late, .get, 1000));
+
+    // A missing named target drops the message instead of crashing.
+    const drops_before = node.snapshot().drops;
+    _ = try node.sendAfterByName(10, "no_such_name", Counter.Msg{ .add_async = 1 });
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (node.snapshot().drops > drops_before) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(node.snapshot().drops > drops_before);
+
+    // Recurring timers duplicate the encoded payload on every fire.
+    const Payload = struct {
+        pub const State = struct { count: u32 = 0, last_len: usize = 0 };
+        pub const Request = union(enum) { report };
+        pub const Msg = union(enum) { note: []const u8 };
+        pub const Reply = struct { count: u32, last_len: usize };
+        pub fn init(alloc: std.mem.Allocator, args: void) !State {
+            _ = alloc;
+            _ = args;
+            return .{};
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = ctx;
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .report => return .{ .reply = .{ .count = state.count, .last_len = state.last_len } },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            switch (msg) {
+                .note => |s| {
+                    state.count += 1;
+                    state.last_len = s.len;
+                },
+            }
+            return .ok;
+        }
+    };
+    const PayloadSrv = gen_server.Server(Payload);
+    const ppid = try PayloadSrv.start(node, {}, .{});
+    _ = try node.startNamedTimer("payload_timer", 10, .{ .pid = ppid }, Payload.Msg{ .note = "hello" });
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try PayloadSrv.call(node, ppid, .report, 1000)).count >= 2) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(node.cancelNamedTimer("payload_timer"));
+    const final_rep = try PayloadSrv.call(node, ppid, .report, 1000);
+    try std.testing.expect(final_rep.count >= 2);
+    try std.testing.expectEqual(@as(usize, 5), final_rep.last_len);
+}
+
+test "runtime: timers from worker threads and gen_server context wrappers" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-timers-thread");
+    defer node.deinit();
+    const pid = try CounterSrv.start(node, .{}, .{ .name = "thread_timer_target" });
+
+    const Scheduler = struct {
+        node: *Node,
+        pid: Pid,
+        out: *otp.Ref,
+        fn run(self: @This()) void {
+            self.out.* = self.node.sendAfter(10, .{ .pid = self.pid }, Counter.Msg{ .add_async = 3 }) catch 0;
+            _ = self.node.startNamedTimer("thread_named", 15, .{ .pid = self.pid }, Counter.Msg{ .add_async = 1 }) catch {};
+        }
+    };
+    var threaded_id: otp.Ref = 0;
+    const t1 = try std.Thread.spawn(.{ .allocator = ta, .stack_size = 1024 * 1024 }, Scheduler.run, .{Scheduler{ .node = node, .pid = pid, .out = &threaded_id }});
+    t1.join();
+    try std.testing.expect(threaded_id != 0);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CounterSrv.call(node, pid, .get, 1000)) >= 4) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= 4);
+    const info = node.readNamedTimer("thread_named");
+    try std.testing.expect(info != null);
+    try std.testing.expectEqual(@as(u64, 15), info.?.interval_ms);
+
+    const Canceller = struct {
+        node: *Node,
+        pid: Pid,
+        fn run(self: @This()) void {
+            _ = self.node.cancelNamedTimer("thread_named");
+            _ = self.node.sendAfter(10, .{ .pid = self.pid }, Counter.Msg{ .add_async = 5 }) catch {};
+        }
+    };
+    const t2 = try std.Thread.spawn(.{ .allocator = ta, .stack_size = 1024 * 1024 }, Canceller.run, .{Canceller{ .node = node, .pid = pid }});
+    t2.join();
+    try std.testing.expect(node.readNamedTimer("thread_named") == null);
+    const before = try CounterSrv.call(node, pid, .get, 1000);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CounterSrv.call(node, pid, .get, 1000)) >= before + 5) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= before + 5);
+
+    // gen_server Context timer wrappers.
+    const CtxTimers = struct {
+        pub const State = struct { n: u32 = 0, every: otp.Ref = 0 };
+        pub const Request = union(enum) { one_shot, every, stop_every, named, named_info, cancel_named, get };
+        pub const Msg = union(enum) { bump };
+        pub const Reply = union(enum) { n: u32, ok: bool, info: ?runtime.TimerInfo };
+        pub fn init(alloc: std.mem.Allocator, args: void) !State {
+            _ = alloc;
+            _ = args;
+            return .{};
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .one_shot => {
+                    _ = try ctx.sendAfter(ctx.selfPid(), 10, Msg{ .bump = {} });
+                    return .{ .reply = .{ .ok = true } };
+                },
+                .every => {
+                    state.every = try ctx.sendEvery(ctx.selfPid(), 10, Msg{ .bump = {} });
+                    return .{ .reply = .{ .ok = true } };
+                },
+                .stop_every => return .{ .reply = .{ .ok = ctx.cancelTimer(state.every) } },
+                .named => {
+                    _ = try ctx.startNamedTimer("ctx_named", 15, Msg{ .bump = {} });
+                    return .{ .reply = .{ .ok = true } };
+                },
+                .named_info => return .{ .reply = .{ .info = ctx.readNamedTimer("ctx_named") } },
+                .cancel_named => return .{ .reply = .{ .ok = ctx.cancelNamedTimer("ctx_named") } },
+                .get => return .{ .reply = .{ .n = state.n } },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            switch (msg) {
+                .bump => state.n += 1,
+            }
+            return .ok;
+        }
+    };
+    const CtxSrv = gen_server.Server(CtxTimers);
+    const cpid = try CtxSrv.start(node, {}, .{});
+    try std.testing.expect((try CtxSrv.call(node, cpid, .one_shot, 1000)).ok);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CtxSrv.call(node, cpid, .get, 1000)).n >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CtxSrv.call(node, cpid, .get, 1000)).n >= 1);
+
+    try std.testing.expect((try CtxSrv.call(node, cpid, .every, 1000)).ok);
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if ((try CtxSrv.call(node, cpid, .get, 1000)).n >= 3) break;
+        sleepMs(1);
+    }
+    try std.testing.expect((try CtxSrv.call(node, cpid, .stop_every, 1000)).ok);
+    try std.testing.expect(!(try CtxSrv.call(node, cpid, .stop_every, 1000)).ok);
+    sleepMs(30);
+    const stopped_n = (try CtxSrv.call(node, cpid, .get, 1000)).n;
+    sleepMs(30);
+    try std.testing.expectEqual(stopped_n, (try CtxSrv.call(node, cpid, .get, 1000)).n);
+
+    try std.testing.expect((try CtxSrv.call(node, cpid, .named, 1000)).ok);
+    const nl = (try CtxSrv.call(node, cpid, .named_info, 1000)).info;
+    try std.testing.expect(nl != null);
+    try std.testing.expectEqual(@as(u64, 15), nl.?.interval_ms);
+    try std.testing.expect(nl.?.id != 0);
+    try std.testing.expect((try CtxSrv.call(node, cpid, .cancel_named, 1000)).ok);
+    try std.testing.expect((try CtxSrv.call(node, cpid, .named_info, 1000)).info == null);
+}
+
+test "gen_server: idle timeout cancellation, noreply_timeout and handle_info timeout" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-timeout-edge");
+    defer node.deinit();
+
+    const S = struct {
+        pub const Shared = struct { timeouts: std.atomic.Value(u32) = .init(0) };
+        pub const State = struct { n: i64 = 0, shared: *Shared };
+        pub const Args = *Shared;
+        pub const Request = union(enum) { arm: u32, deferred_arm: u32, get };
+        pub const Msg = union(enum) { touch, arm: u32 };
+        pub const Reply = i64;
+        pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+            _ = alloc;
+            return .{ .shared = args };
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            switch (req) {
+                .arm => |ms| return .{ .reply_timeout = .{ .reply = state.n, .timeout_ms = ms } },
+                .deferred_arm => |ms| {
+                    _ = ctx.replyTo(from, ref, state.n);
+                    return .{ .noreply_timeout = .{ .timeout_ms = ms } };
+                },
+                .get => return .{ .reply = state.n },
+            }
+        }
+        pub fn handle_info(state: *State, ctx: *gen_server.Context, from: Pid, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            _ = from;
+            switch (msg) {
+                .touch => {
+                    state.n += 1;
+                    return .ok;
+                },
+                .arm => |ms| return .{ .timeout = ms },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            _ = state;
+            _ = msg;
+            return .ok;
+        }
+        pub fn handle_timeout(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+            _ = ctx;
+            state.n += 100;
+            _ = state.shared.timeouts.fetchAdd(1, .monotonic);
+            return .ok;
+        }
+    };
+    const Srv = gen_server.Server(S);
+    var shared = S.Shared{};
+    const pid = try Srv.start(node, &shared, .{});
+
+    // A message arriving before the deadline cancels the idle timeout.
+    _ = try Srv.call(node, pid, .{ .arm = 250 }, 1000);
+    sleepMs(20);
+    try std.testing.expect(Srv.sendMsg(node, pid, .touch));
+    sleepMs(300);
+    try std.testing.expectEqual(@as(i64, 1), try Srv.call(node, pid, .get, 1000));
+    try std.testing.expectEqual(@as(u32, 0), shared.timeouts.load(.acquire));
+
+    // noreply_timeout replies through ctx.replyTo and still arms the timeout.
+    try std.testing.expectEqual(@as(i64, 1), try Srv.call(node, pid, .{ .deferred_arm = 15 }, 1000));
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        if (shared.timeouts.load(.acquire) >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), shared.timeouts.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 101), try Srv.call(node, pid, .get, 1000));
+
+    // handle_info returning .timeout arms the idle timeout.
+    try std.testing.expect(Srv.sendMsg(node, pid, .{ .arm = 15 }));
+    i = 0;
+    while (i < 2000) : (i += 1) {
+        if (shared.timeouts.load(.acquire) >= 2) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 2), shared.timeouts.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 201), try Srv.call(node, pid, .get, 1000));
+}
+
+test "gen_server: handle_continue chains, stop/timeout and absent handle_timeout" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-continue-chain");
+    defer node.deinit();
+
+    const Chain = struct {
+        const Mode = enum { chain, stop, timeout };
+        pub const Shared = struct { timeouts: std.atomic.Value(u32) = .init(0) };
+        pub const State = struct { n: u32 = 0, remaining: u32 = 0, mode: Mode = .chain, shared: *Shared };
+        pub const Args = *Shared;
+        pub const Request = union(enum) { get };
+        pub const Msg = union(enum) { chain, stop_continue, timeout_continue };
+        pub const Reply = u32;
+        pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+            _ = alloc;
+            return .{ .shared = args };
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = ctx;
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .get => return .{ .reply = state.n },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            switch (msg) {
+                .chain => {
+                    state.mode = .chain;
+                    state.remaining = 3;
+                    return .continue_;
+                },
+                .stop_continue => {
+                    state.mode = .stop;
+                    return .continue_;
+                },
+                .timeout_continue => {
+                    state.mode = .timeout;
+                    return .continue_;
+                },
+            }
+        }
+        pub fn handle_continue(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+            _ = ctx;
+            state.n += 1;
+            switch (state.mode) {
+                .chain => {
+                    if (state.remaining > 1) {
+                        state.remaining -= 1;
+                        return .continue_;
+                    }
+                    return .ok;
+                },
+                .stop => return .{ .stop = ExitReason.shutdown },
+                .timeout => return .{ .timeout = 15 },
+            }
+        }
+        pub fn handle_timeout(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+            _ = ctx;
+            _ = state.shared.timeouts.fetchAdd(1, .monotonic);
+            return .ok;
+        }
+    };
+    const ChainSrv = gen_server.Server(Chain);
+    var shared = Chain.Shared{};
+    const pid = try ChainSrv.start(node, &shared, .{});
+
+    try std.testing.expect(ChainSrv.cast(node, pid, .chain));
+    try std.testing.expectEqual(@as(u32, 3), try ChainSrv.call(node, pid, .get, 1000));
+
+    try std.testing.expect(ChainSrv.cast(node, pid, .timeout_continue));
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        if (shared.timeouts.load(.acquire) >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), shared.timeouts.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), try ChainSrv.call(node, pid, .get, 1000));
+
+    try std.testing.expect(ChainSrv.cast(node, pid, .stop_continue));
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+    try std.testing.expectEqual(@as(u32, 1), shared.timeouts.load(.acquire));
+
+    // CastAction.timeout without a handle_timeout declaration is a safe no-op.
+    const NoTimeout = struct {
+        pub const State = struct { n: u32 = 0 };
+        pub const Request = union(enum) { get };
+        pub const Msg = union(enum) { arm };
+        pub const Reply = u32;
+        pub fn init(alloc: std.mem.Allocator, args: void) !State {
+            _ = alloc;
+            _ = args;
+            return .{};
+        }
+        pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            _ = ctx;
+            _ = from;
+            _ = ref;
+            switch (req) {
+                .get => return .{ .reply = state.n },
+            }
+        }
+        pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+            _ = ctx;
+            _ = state;
+            switch (msg) {
+                .arm => return .{ .timeout = 10 },
+            }
+        }
+    };
+    const NoTimeoutSrv = gen_server.Server(NoTimeout);
+    const nt = try NoTimeoutSrv.start(node, {}, .{});
+    try std.testing.expect(NoTimeoutSrv.cast(node, nt, .arm));
+    sleepMs(40);
+    try std.testing.expectEqual(@as(u32, 0), try NoTimeoutSrv.call(node, nt, .get, 1000));
+    try std.testing.expect(node.isAlive(nt));
+}
+
+test "observer: kill endpoint kills trap_exit process and read-only rejects kill" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "observer_kill@127.0.0.1");
+    defer node.deinit();
+    const trap = try CounterSrv.start(node, .{}, .{ .trap_exit = true, .name = "obs_trapexit" });
+    const trap2 = try CounterSrv.start(node, .{}, .{ .trap_exit = true, .name = "obs_trapexit2" });
+
+    const addr = "127.0.0.1:49420";
+    const server = try otp.observer.Server.start(node, .{ .listen = addr, .log_ring = 32 });
+    defer server.deinit();
+    const ro_addr = "127.0.0.1:49421";
+    const ro = try otp.observer.Server.start(node, .{ .listen = ro_addr, .read_only = true, .log_ring = 32 });
+    defer ro.deinit();
+
+    var pid_buf: [64]u8 = undefined;
+    var req_buf: [512]u8 = undefined;
+    const trap_text = try std.fmt.bufPrint(&pid_buf, "<0.{d}.{d}>", .{ trap.node, trap.id });
+    const kill_r = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/kill?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{trap_text}));
+    defer ta.free(kill_r);
+    try std.testing.expect(std.mem.startsWith(u8, kill_r, "HTTP/1.1 200"));
+    waitDead(node, trap);
+    try std.testing.expect(!node.isAlive(trap));
+
+    var pid_buf2: [64]u8 = undefined;
+    const trap2_text = try std.fmt.bufPrint(&pid_buf2, "<0.{d}.{d}>", .{ trap2.node, trap2.id });
+    const exit_r = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/exit?pid={s}&reason=killed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{trap2_text}));
+    defer ta.free(exit_r);
+    try std.testing.expect(std.mem.startsWith(u8, exit_r, "HTTP/1.1 200"));
+    waitDead(node, trap2);
+    try std.testing.expect(!node.isAlive(trap2));
+
+    const ro_kill = try httpRequest(ta, ro_addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/kill?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{trap2_text}));
+    defer ta.free(ro_kill);
+    try std.testing.expect(std.mem.startsWith(u8, ro_kill, "HTTP/1.1 403"));
+
+    const bad_pid = try httpRequest(ta, addr, "POST /api/process/kill?pid=nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(bad_pid);
+    try std.testing.expect(std.mem.startsWith(u8, bad_pid, "HTTP/1.1 400"));
+    const gone = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/kill?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{trap_text}));
+    defer ta.free(gone);
+    try std.testing.expect(std.mem.startsWith(u8, gone, "HTTP/1.1 404"));
+}

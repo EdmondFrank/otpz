@@ -473,6 +473,10 @@ pub fn module(comptime Impl: type) type {
                     if (s.reply) |r| reply_out.* = try edf.encode(ctx.alloc(), r);
                     stop_out.* = s.reason;
                 },
+                .reply_timeout => |s| reply_out.* = try edf.encode(ctx.alloc(), s.reply),
+                .noreply_timeout => {},
+                .reply_continue => |r| reply_out.* = try edf.encode(ctx.alloc(), r),
+                .continue_ => {},
             }
             const new_bytes = try edf.encode(ctx.alloc(), state);
             ctx.alloc().free(state_bytes.*);
@@ -494,6 +498,8 @@ pub fn module(comptime Impl: type) type {
             switch (action) {
                 .ok => {},
                 .stop => |r| stop_out.* = r,
+                .timeout => {},
+                .continue_ => {},
             }
             const new_bytes = try edf.encode(ctx.alloc(), state);
             ctx.alloc().free(state_bytes.*);
@@ -513,6 +519,8 @@ pub fn module(comptime Impl: type) type {
             switch (action) {
                 .ok => {},
                 .stop => |r| stop_out.* = r,
+                .timeout => {},
+                .continue_ => {},
             }
             const new_bytes = try edf.encode(ctx.alloc(), state);
             ctx.alloc().free(state_bytes.*);

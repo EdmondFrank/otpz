@@ -182,7 +182,7 @@ const Bench = struct {
 const Sink = struct {
     pub const State = struct { n: u64 = 0 };
     pub const Request = union(enum) { count };
-    pub const Msg = union(enum) { noop };
+    pub const Msg = union(enum) { noop, cont };
     pub const Reply = u64;
 
     pub fn init(alloc: Allocator, args: void) !State {
@@ -202,7 +202,17 @@ const Sink = struct {
 
     pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
         _ = ctx;
-        _ = msg;
+        switch (msg) {
+            .noop => {
+                state.n += 1;
+                return .ok;
+            },
+            .cont => return .continue_,
+        }
+    }
+
+    pub fn handle_continue(state: *State, ctx: *gen_server.Context) !gen_server.CastAction {
+        _ = ctx;
         state.n += 1;
         return .ok;
     }
@@ -256,6 +266,57 @@ const SpawnCtx = struct {
     }
 };
 
+const TimerScheduleCancelCtx = struct {
+    node: *Node,
+    pid: Pid,
+
+    fn run(c: *const @This()) anyerror!void {
+        const id = try c.node.sendAfter(60_000, .{ .pid = c.pid }, Sink.Msg.noop);
+        if (!c.node.cancelTimer(id)) return error.CancelFailed;
+    }
+};
+
+const TimerFireCtx = struct {
+    node: *Node,
+    pid: Pid,
+    const batch: u64 = 64;
+
+    fn run(c: *const @This()) anyerror!void {
+        var i: usize = 0;
+        while (i < batch) : (i += 1) {
+            _ = try c.node.sendAfter(0, .{ .pid = c.pid }, Sink.Msg.noop);
+        }
+        // The first call yields so the scheduler fires the zero-delay timers;
+        // the second is a FIFO barrier behind the timer messages.
+        _ = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+        _ = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+    }
+};
+
+const ContinueCtx = struct {
+    node: *Node,
+    pid: Pid,
+    const batch: u64 = 128;
+
+    fn run(c: *const @This()) anyerror!void {
+        var i: usize = 0;
+        while (i < batch) : (i += 1) {
+            if (!SinkSrv.cast(c.node, c.pid, Sink.Msg.cont)) return error.CastFailed;
+        }
+        _ = try SinkSrv.call(c.node, c.pid, Sink.Request.count, 5000);
+    }
+};
+
+const KillCtx = struct {
+    node: *Node,
+
+    fn run(c: *const @This()) anyerror!void {
+        const pid = try SinkSrv.spawn(c.node, {}, .{});
+        c.node.kill(pid);
+        if (!otp.runtime.waitDead(c.node, pid, 5000)) return error.KillFailed;
+    }
+};
+
 /// Runs the runtime benchmarks inside a process fiber so timings reflect
 /// fiber-to-fiber messaging (pooled payloads, direct slot completion).
 const RuntimeDriver = struct {
@@ -296,6 +357,26 @@ const RuntimeDriver = struct {
         const spawn_ctx = SpawnCtx{ .node = node };
         bench.run("runtime.spawn+stop", &spawn_ctx, SpawnCtx.run, 1) catch |err| {
             std.debug.print("runtime.spawn+stop failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const timer_cancel_ctx = TimerScheduleCancelCtx{ .node = node, .pid = sink };
+        bench.run("runtime.send_after+cancel", &timer_cancel_ctx, TimerScheduleCancelCtx.run, 1) catch |err| {
+            std.debug.print("runtime.send_after+cancel failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const timer_fire_ctx = TimerFireCtx{ .node = node, .pid = sink };
+        bench.run("runtime.send_timer.fire", &timer_fire_ctx, TimerFireCtx.run, TimerFireCtx.batch) catch |err| {
+            std.debug.print("runtime.send_timer.fire failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const continue_ctx = ContinueCtx{ .node = node, .pid = sink };
+        bench.run("gen_server.continue", &continue_ctx, ContinueCtx.run, ContinueCtx.batch) catch |err| {
+            std.debug.print("gen_server.continue failed: {s}\n", .{@errorName(err)});
+            fails += 1;
+        };
+        const kill_ctx = KillCtx{ .node = node };
+        bench.run("runtime.kill+wait", &kill_ctx, KillCtx.run, 1) catch |err| {
+            std.debug.print("runtime.kill+wait failed: {s}\n", .{@errorName(err)});
             fails += 1;
         };
         return .{ .reply = fails };
