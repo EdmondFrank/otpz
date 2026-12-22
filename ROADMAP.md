@@ -17,6 +17,11 @@ v3.3, ordered by dependency and risk.
 | **v0.6.0** | Ecosystem & Ergo parity extras | Worker pool (`act.Pool`-like) and meta process layer; in-memory key-value store / `persistent_term`-like config cache; meta components (cron, lock manager, leaderboard, node monitor); pipeline/stage and saga helpers; JSON codec alongside EDF; scaffolding CLI / example project template | Each component has tests and a tour example; API docs published |
 | **v1.0.0** | Stabilization | API freeze and semver policy; wire-format v1 freeze; packaging and docs site; full benchmark matrix (local, network, memory, pub/sub); portability CI matrix (macOS/Linux, x86_64/aarch64) | No P0/P1 gaps from the comparison remain; benchmarks published; docs reviewed |
 
+Status: the node/process introspection API and embedded observer (JSON API,
+single-page UI, read/manage planes) landed in `src/inspect.zig` and
+`src/observer.zig`; tracing, heap/goroutine-style profilers and Prometheus
+exposition remain.
+
 ## Cross-cutting tracks
 
 - **CI gates:** `zig fmt --check`, `zig build`, `zig build test`, plus benchmark

@@ -147,7 +147,7 @@ pub fn Server(comptime Impl: type) type {
         pub fn spawn(node: *Node, args: Args, opts: runtime.SpawnOptions) !Pid {
             const self = try node.alloc.create(Self);
             self.* = .{ .alloc = node.alloc, .args = args };
-            const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &vtable };
+            const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &vtable, .name = @typeName(Impl), .kind = .actor };
             return node.spawn(b, opts) catch |err| {
                 node.alloc.destroy(self);
                 return err;

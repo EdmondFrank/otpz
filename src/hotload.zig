@@ -299,7 +299,7 @@ pub fn start(node: *Node, name: []const u8, args: anytype, opts: runtime.SpawnOp
         .vt = vt,
         .start_args = args_bytes,
     };
-    const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &HotProc.vtable };
+    const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &HotProc.vtable, .name = name, .kind = .actor };
     const pid = node.spawn(b, opts) catch |err| {
         node.alloc.free(args_bytes);
         node.alloc.destroy(self);

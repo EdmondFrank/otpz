@@ -21,6 +21,11 @@ pub const Pid = struct {
     pub fn format(self: Pid, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("<0.{d}.{d}>", .{ self.node, self.id });
     }
+
+    /// JSON representation used by the observer API: the pid string.
+    pub fn jsonStringify(self: Pid, jws: anytype) !void {
+        try jws.print("\"<0.{d}.{d}>\"", .{ self.node, self.id });
+    }
 };
 
 /// Unique reference used to correlate calls, monitors and timers.

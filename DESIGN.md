@@ -15,7 +15,8 @@
 | EDF wire format                              | `edf.zig` (own EDF v1 subset, documented in file) |
 | distribution, node cookie                    | `dist.zig` (TCP, hello/deliver/event_* frames)   |
 | `code:load_file`, `sys:change_code`          | `hotload.load/upgrade/purge` two-version registry |
-| logger, metrics                              | `log.Logger` (levels, fields, capture sink), `metrics.Metrics` |
+| logger, metrics                              | `log.Logger` (levels, fields, capture sink, ring buffer), `metrics.Metrics` |
+| observer (inspect/manage + HTTP UI)          | `inspect.zig` snapshots, `observer.zig` embedded HTTP server + UI |
 
 ## Runtime model
 
@@ -67,6 +68,12 @@
   vtable and EDF-encoded state; `upgrade` enqueues `system` envelopes that
   trigger `code_change`/`migrate` and registry bookkeeping; `purge` removes
   versions with no live processes.
+
+- **Observer**: `inspect.zig` takes scheduler-consistent snapshots of the
+  process table, applications, supervision trees, events, dist peers, modules,
+  metrics and the log ring via `Node.runOnScheduler`; `observer.zig` runs a
+  thread-per-connection HTTP listener serving a JSON API and an embedded UI.
+  Mutating endpoints are gated by `Options.read_only`.
 
 ## Deliberate simplifications
 

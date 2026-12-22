@@ -1,5 +1,6 @@
 const std = @import("std");
 const otp = @import("otpz");
+
 const runtime = otp.runtime;
 const gen_server = otp.gen_server;
 const Node = runtime.Node;
@@ -2013,4 +2014,392 @@ test "events: distributed pub/sub delivers locally on each consumer node" {
     waitDead(consumer, b);
     try otp.events.sendEvent(producer, "shared.event", token, .{ .payload = "test" });
     try std.testing.expectEqual(@as(u64, 3), got.load(.acquire));
+} // ---------------------------------------------------------------------------
+// Observer / introspection
+// ---------------------------------------------------------------------------
+
+const net = std.Io.net;
+
+fn httpRequest(alloc: std.mem.Allocator, addr_text: []const u8, req_text: []const u8) ![]u8 {
+    const io = std.testing.io;
+    const addr = try net.IpAddress.parseLiteral(addr_text);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(req_text);
+    try w.interface.flush();
+    var out: std.ArrayList(u8) = .empty;
+    var rbuf: [4096]u8 = undefined;
+    var reader = net.Stream.Reader.init(stream, io, &rbuf);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        try out.appendSlice(alloc, chunk[0..n]);
+        if (out.items.len > 256 * 1024) break;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "inspect: node, processes, tree, metrics, logs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+    const node = try makeTestNode(ta, "inspect_test@127.0.0.1");
+    defer node.deinit();
+    const pid = try CounterSrv.spawn(node, .{ .start = 3 }, .{ .name = "inspected" });
+    _ = try CounterSrv.call(node, pid, .{ .add = 2 }, 1000);
+
+    // parent/child relation: a process spawned by the counter is its child
+    const Child = struct {
+        pub const State = void;
+        pub fn init(alloc: std.mem.Allocator, _: void) !State {
+            _ = alloc;
+            return {};
+        }
+        pub fn handle_call(_: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(void) {
+            return .noreply;
+        }
+    };
+    const ChildSrv = gen_server.Server(Child);
+    // spawn from outside has no parent; verify the process list/filter instead
+    const child = try ChildSrv.spawn(node, {}, .{});
+    _ = child;
+
+    const info = try otp.inspect.nodeInfo(node, ta);
+    try std.testing.expectEqualStrings("inspect_test@127.0.0.1", info.name);
+    try std.testing.expect(info.procs_total >= 2);
+    try std.testing.expectEqualStrings("debug", info.log_level);
+
+    var filter = otp.inspect.Filter{ .name = "inspect", .limit = 10 };
+    const list = try otp.inspect.processList(node, ta, filter);
+    try std.testing.expectEqual(@as(usize, 1), list.processes.len);
+    try std.testing.expectEqual(pid, list.processes[0].pid);
+    try std.testing.expect(std.mem.endsWith(u8, list.processes[0].behavior, "Counter"));
+    try std.testing.expectEqualStrings("actor", list.processes[0].kind);
+    try std.testing.expect(list.processes[0].messages_in >= 1);
+
+    filter = .{ .state = "waiting_mailbox", .limit = 100 };
+    const waiting = try otp.inspect.processList(node, ta, filter);
+    try std.testing.expect(waiting.matched >= 1);
+
+    const pinfo = (try otp.inspect.processInfo(node, ta, pid)).?;
+    try std.testing.expectEqual(pid, pinfo.info.pid);
+    try std.testing.expectEqual(@as(u32, 0), pinfo.info.mailbox);
+
+    const tree_res = try otp.inspect.tree(node, ta, pid, 10);
+    try std.testing.expectEqual(@as(usize, 1), tree_res.nodes.len);
+    try std.testing.expectEqual(pid, tree_res.nodes[0].pid);
+
+    const m = try otp.inspect.metricsInfo(node, ta);
+    try std.testing.expect(m.snapshot.spawned >= 2);
+
+    node.log.enableRing(16);
+    node.log.info("ring test {d}", .{42});
+    const entries = try otp.inspect.logs(node, ta, .debug, 10);
+    try std.testing.expect(entries.len >= 1);
+    try std.testing.expect(std.mem.find(u8, entries[entries.len - 1].line, "ring test 42") != null);
+    node.log.disableRing();
+
+    const ev_token = try otp.events.registerEvent(node, "inspect.ev");
+    _ = ev_token;
+    const evs = try otp.inspect.eventList(node, ta);
+    try std.testing.expectEqual(@as(usize, 1), evs.owned.len);
+    try std.testing.expectEqualStrings("inspect.ev", evs.owned[0].name);
+}
+
+test "observer: HTTP API, UI and read-only enforcement" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "observer_test@127.0.0.1");
+    defer node.deinit();
+    const pid = try CounterSrv.spawn(node, .{ .start = 1 }, .{ .name = "obs_counter" });
+    _ = pid;
+
+    const addr = "127.0.0.1:49410";
+    const server = try otp.observer.Server.start(node, .{ .listen = addr, .log_ring = 32 });
+    defer server.deinit();
+
+    const ui = try httpRequest(ta, addr, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(ui);
+    try std.testing.expect(std.mem.startsWith(u8, ui, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, ui, "otpz observer") != null);
+
+    const node_resp = try httpRequest(ta, addr, "GET /api/node HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(node_resp);
+    try std.testing.expect(std.mem.startsWith(u8, node_resp, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, node_resp, "\"procs_total\"") != null);
+
+    const procs = try httpRequest(ta, addr, "GET /api/processes?name=obs_counter HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(procs);
+    try std.testing.expect(std.mem.find(u8, procs, "obs_counter") != null);
+
+    const caps = try httpRequest(ta, addr, "GET /api/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(caps);
+    try std.testing.expect(std.mem.find(u8, caps, "\"read_only\":false") != null);
+
+    // Manage endpoint works on a writable observer.
+    const lvl = try httpRequest(ta, addr, "PUT /api/log-level?level=debug HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(lvl);
+    try std.testing.expect(std.mem.startsWith(u8, lvl, "HTTP/1.1 200"));
+    try std.testing.expectEqual(otp.log.Level.debug, node.log.getLevel());
+
+    const ro_addr = "127.0.0.1:49411";
+    const ro = try otp.observer.Server.start(node, .{ .listen = ro_addr, .read_only = true, .log_ring = 32 });
+    defer ro.deinit();
+    const denied = try httpRequest(ta, ro_addr, "POST /api/process/kill?pid=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(denied);
+    try std.testing.expect(std.mem.startsWith(u8, denied, "HTTP/1.1 403"));
+}
+test "inspect: relations, events, applications, tree, network, logs, manage" {
+    const ta = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+    const node_a = try Node.init(ta, std.testing.io, "inspect_a@127.0.0.1:49420", .{
+        .cookie = "s3cret",
+        .listen = "127.0.0.1:49420",
+        .log_sink = .none,
+        .log_level = .debug,
+    });
+    defer node_a.deinit();
+    const node_b = try Node.init(ta, std.testing.io, "inspect_b@127.0.0.1:49421", .{
+        .cookie = "s3cret",
+        .listen = "127.0.0.1:49421",
+        .log_sink = .none,
+        .log_level = .debug,
+    });
+    defer node_b.deinit();
+
+    // links, monitors, event subscriptions
+    const pa = try CounterSrv.spawn(node_a, .{}, .{ .name = "rel_a" });
+    const pb = try CounterSrv.spawn(node_a, .{}, .{ .name = "rel_b" });
+    node_a.link(pa, pb);
+    const mref = node_a.monitor(pa, pb);
+    try std.testing.expect(mref != 0);
+    const ev_token = try otp.events.registerEvent(node_a, "rel.ev");
+    try otp.events.monitorEvent(node_a, pa, .{ .node = node_a.id, .name = "rel.ev" });
+
+    const ia = (try otp.inspect.processInfo(node_a, aa, pa)).?;
+    try std.testing.expectEqual(@as(usize, 1), ia.links.len);
+    try std.testing.expectEqual(pb, ia.links[0]);
+    try std.testing.expectEqual(@as(usize, 1), ia.monitored.len);
+    try std.testing.expectEqual(pb, ia.monitored[0].pid);
+    try std.testing.expectEqual(@as(usize, 1), ia.events.len);
+    try std.testing.expectEqualStrings("rel.ev", ia.events[0]);
+    const ib = (try otp.inspect.processInfo(node_a, aa, pb)).?;
+    try std.testing.expectEqual(@as(usize, 1), ib.watchers.len);
+    try std.testing.expectEqual(pa, ib.watchers[0].pid);
+    try std.testing.expectEqual(@as(usize, 1), ib.links.len);
+
+    // event snapshot stats: published and local_sent
+    const EvPayload = struct { x: i64 };
+    const ev_payload: EvPayload = .{ .x = 1 };
+    try otp.events.sendEvent(node_a, "rel.ev", ev_token, ev_payload);
+    const evinfo = (try otp.inspect.eventInfo(node_a, aa, "rel.ev")).?;
+    try std.testing.expectEqual(@as(u32, 1), evinfo.subscribers);
+    try std.testing.expectEqual(@as(u64, 1), evinfo.published);
+    try std.testing.expectEqual(@as(u64, 1), evinfo.local_sent);
+    try std.testing.expectEqual(@as(u64, 0), evinfo.remote_sent);
+
+    // application + supervision tree (parent links)
+    const args = Counter.Args{ .start = 7 };
+    var child = supervisor.ChildSpec.worker(Counter, &args);
+    child.id = "tree_child";
+    const children = [_]supervisor.ChildSpec{child};
+    const app = application.App{
+        .name = "insp_app",
+        .description = "inspect test app",
+        .version = "1.2.3",
+        .start_type = .transient,
+        .env = &.{.{ .key = "insp_app.k", .value = "v" }},
+        .spec = .{ .children = &children },
+    };
+    try application.ensureAllStarted(node_a, &.{app});
+    const apps = try otp.inspect.applications(node_a, aa);
+    try std.testing.expectEqual(@as(usize, 1), apps.len);
+    try std.testing.expectEqualStrings("insp_app", apps[0].name);
+    try std.testing.expectEqualStrings("running", apps[0].state);
+    try std.testing.expectEqual(@as(u32, 1), apps[0].members);
+    try std.testing.expect(apps[0].processes >= 2);
+    try std.testing.expectEqualStrings("v", apps[0].env[0].value);
+    const top = apps[0].top.?;
+    const app_tree = try otp.inspect.tree(node_a, aa, top, 50);
+    try std.testing.expect(app_tree.nodes.len >= 2);
+    var found_child = false;
+    for (app_tree.nodes) |tn| {
+        if (tn.parent.eql(top) and !tn.pid.eql(top)) found_child = true;
+    }
+    try std.testing.expect(found_child);
+    try application.stop(node_a, "insp_app", 3000);
+    const apps2 = try otp.inspect.applications(node_a, aa);
+    try std.testing.expectEqualStrings("loaded", apps2[0].state);
+
+    // network snapshot from connected node_b
+    const remote = node_b.dist.connect("127.0.0.1:49420") catch 0;
+    if (remote != 0) {
+        const netinfo = try otp.inspect.networkInfo(node_a, aa);
+        try std.testing.expect(netinfo.connections.len >= 1);
+        try std.testing.expect(std.mem.find(u8, netinfo.connections[0].name, "inspect_b") != null);
+        const ni = try otp.inspect.nodeInfo(node_a, aa);
+        try std.testing.expectEqual(@as(u32, 1), ni.peers);
+    }
+    const mods = try otp.inspect.modules(node_a, aa);
+    _ = mods;
+
+    // log ring: wrap, ordering, level filter
+    node_a.log.enableRing(2);
+    node_a.log.info("ring line {d}", .{1});
+    node_a.log.info("ring line {d}", .{2});
+    node_a.log.warn("ring line {d}", .{3});
+    const ents = try otp.inspect.logs(node_a, aa, .debug, 10);
+    try std.testing.expectEqual(@as(usize, 2), ents.len);
+    try std.testing.expect(std.mem.find(u8, ents[0].line, "ring line 2") != null);
+    try std.testing.expect(std.mem.find(u8, ents[1].line, "ring line 3") != null);
+    const warns = try otp.inspect.logs(node_a, aa, .warn, 10);
+    try std.testing.expectEqual(@as(usize, 1), warns.len);
+    node_a.log.disableRing();
+
+    // management helpers
+    const victim = try CounterSrv.spawn(node_a, .{}, .{ .name = "victim" });
+    otp.inspect.killProcess(node_a, victim);
+    waitDead(node_a, victim);
+    try std.testing.expect(!node_a.isAlive(victim));
+    const calm = try CounterSrv.spawn(node_a, .{}, .{ .name = "calm" });
+    otp.inspect.exitProcess(node_a, calm, .normal, "");
+    sleepMs(20);
+    try std.testing.expect(node_a.isAlive(calm));
+    otp.inspect.exitProcess(node_a, calm, .crash, "boom");
+    waitDead(node_a, calm);
+    try std.testing.expect(!node_a.isAlive(calm));
+}
+
+test "observer: read endpoints, params, manage plane and app stop" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "observer_api@127.0.0.1");
+    defer node.deinit();
+    const pid = try CounterSrv.spawn(node, .{ .start = 2 }, .{ .name = "api_counter" });
+    _ = try otp.events.registerEvent(node, "api.ev");
+
+    const args = Counter.Args{ .start = 0 };
+    var child = supervisor.ChildSpec.worker(Counter, &args);
+    child.id = "api_child";
+    const children = [_]supervisor.ChildSpec{child};
+    const app = application.App{ .name = "api_app", .spec = .{ .children = &children } };
+    try application.ensureAllStarted(node, &.{app});
+
+    const addr = "127.0.0.1:49412";
+    const server = try otp.observer.Server.start(node, .{ .listen = addr, .log_ring = 64 });
+    defer server.deinit();
+
+    var pid_buf: [64]u8 = undefined;
+    const pid_text = try std.fmt.bufPrint(&pid_buf, "<0.{d}.{d}>", .{ pid.node, pid.id });
+    var req_buf: [512]u8 = undefined;
+
+    const plist = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "GET /api/processes?name=api_counter&limit=5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{}));
+    defer ta.free(plist);
+    try std.testing.expect(std.mem.startsWith(u8, plist, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, plist, "api_counter") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "\"truncated\":false") != null);
+
+    const one = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "GET /api/process?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{pid_text}));
+    defer ta.free(one);
+    try std.testing.expect(std.mem.startsWith(u8, one, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, one, "\"messages_in\"") != null);
+
+    const missing = try httpRequest(ta, addr, "GET /api/process?pid=999999 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(missing);
+    try std.testing.expect(std.mem.startsWith(u8, missing, "HTTP/1.1 404"));
+
+    const no_pid = try httpRequest(ta, addr, "GET /api/process HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(no_pid);
+    try std.testing.expect(std.mem.startsWith(u8, no_pid, "HTTP/1.1 400"));
+
+    const apps_resp = try httpRequest(ta, addr, "GET /api/applications HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(apps_resp);
+    try std.testing.expect(std.mem.find(u8, apps_resp, "\"name\":\"api_app\"") != null);
+    try std.testing.expect(std.mem.find(u8, apps_resp, "\"state\":\"running\"") != null);
+
+    const tree_resp = try httpRequest(ta, addr, "GET /api/tree?app=api_app HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(tree_resp);
+    try std.testing.expect(std.mem.startsWith(u8, tree_resp, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, tree_resp, "supervisor") != null);
+    const tree_404 = try httpRequest(ta, addr, "GET /api/tree?app=missing_app HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(tree_404);
+    try std.testing.expect(std.mem.startsWith(u8, tree_404, "HTTP/1.1 404"));
+
+    const evs = try httpRequest(ta, addr, "GET /api/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(evs);
+    try std.testing.expect(std.mem.find(u8, evs, "api.ev") != null);
+    const ev_one = try httpRequest(ta, addr, "GET /api/event?name=api.ev HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(ev_one);
+    try std.testing.expect(std.mem.startsWith(u8, ev_one, "HTTP/1.1 200"));
+    const ev_404 = try httpRequest(ta, addr, "GET /api/event?name=none HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(ev_404);
+    try std.testing.expect(std.mem.startsWith(u8, ev_404, "HTTP/1.1 404"));
+
+    const netr = try httpRequest(ta, addr, "GET /api/network HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(netr);
+    try std.testing.expect(std.mem.find(u8, netr, "\"connections\"") != null);
+    const modr = try httpRequest(ta, addr, "GET /api/modules HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(modr);
+    try std.testing.expect(std.mem.startsWith(u8, modr, "HTTP/1.1 200"));
+    const metr = try httpRequest(ta, addr, "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(metr);
+    try std.testing.expect(std.mem.find(u8, metr, "\"counters\"") != null);
+    const logsr = try httpRequest(ta, addr, "GET /api/logs?level=warn&limit=5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(logsr);
+    try std.testing.expect(std.mem.startsWith(u8, logsr, "HTTP/1.1 200"));
+    const badlogs = try httpRequest(ta, addr, "GET /api/logs?level=bogus HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(badlogs);
+    try std.testing.expect(std.mem.startsWith(u8, badlogs, "HTTP/1.1 400"));
+
+    // unknown endpoint / bad level
+    const unk = try httpRequest(ta, addr, "GET /api/nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(unk);
+    try std.testing.expect(std.mem.startsWith(u8, unk, "HTTP/1.1 404"));
+    const badlvl = try httpRequest(ta, addr, "PUT /api/log-level?level=bogus HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(badlvl);
+    try std.testing.expect(std.mem.startsWith(u8, badlvl, "HTTP/1.1 400"));
+    const badmethod = try httpRequest(ta, addr, "DELETE /api/log-level?level=info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(badmethod);
+    try std.testing.expect(std.mem.startsWith(u8, badmethod, "HTTP/1.1 405"));
+
+    // app stop via API
+    const stop_app = try httpRequest(ta, addr, "POST /api/applications/stop?name=api_app HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(stop_app);
+    try std.testing.expect(std.mem.startsWith(u8, stop_app, "HTTP/1.1 200"));
+    try std.testing.expect(!application.isRunning(node, "api_app"));
+    const stop_missing = try httpRequest(ta, addr, "POST /api/applications/stop?name=missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(stop_missing);
+    try std.testing.expect(std.mem.startsWith(u8, stop_missing, "HTTP/1.1 400"));
+
+    // kill + exit via API
+    const kill_r = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/kill?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{pid_text}));
+    defer ta.free(kill_r);
+    try std.testing.expect(std.mem.startsWith(u8, kill_r, "HTTP/1.1 200"));
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+    const victim2 = try CounterSrv.spawn(node, .{}, .{});
+    const victim2_text = try std.fmt.bufPrint(&pid_buf, "<0.{d}.{d}>", .{ victim2.node, victim2.id });
+    const exit_r = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/exit?pid={s}&reason=crash&msg=bye HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{victim2_text}));
+    defer ta.free(exit_r);
+    try std.testing.expect(std.mem.startsWith(u8, exit_r, "HTTP/1.1 200"));
+    waitDead(node, victim2);
+    try std.testing.expect(!node.isAlive(victim2));
+    const bad_exit = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "POST /api/process/exit?pid={s}&reason=bogus HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{victim2_text}));
+    defer ta.free(bad_exit);
+    try std.testing.expect(std.mem.startsWith(u8, bad_exit, "HTTP/1.1 400"));
+
+    // read-only capabilities list
+    const ro_addr = "127.0.0.1:49413";
+    const ro = try otp.observer.Server.start(node, .{ .listen = ro_addr, .read_only = true, .log_ring = 32 });
+    defer ro.deinit();
+    const ro_caps = try httpRequest(ta, ro_addr, "GET /api/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(ro_caps);
+    try std.testing.expect(std.mem.find(u8, ro_caps, "\"read_only\":true") != null);
+    try std.testing.expect(std.mem.find(u8, ro_caps, "manage.kill") == null);
+    const ro_lvl = try httpRequest(ta, ro_addr, "PUT /api/log-level?level=info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(ro_lvl);
+    try std.testing.expect(std.mem.startsWith(u8, ro_lvl, "HTTP/1.1 403"));
 }

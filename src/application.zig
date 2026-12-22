@@ -257,7 +257,7 @@ fn getOrCreateController(node: *Node) !*Controller {
     const ctrl = try node.alloc.create(Controller);
     errdefer node.alloc.destroy(ctrl);
     ctrl.* = .{ .node = node, .alloc = node.alloc };
-    const b = runtime.Behavior{ .ctx = @ptrCast(ctrl), .vtable = &Controller.vtable };
+    const b = runtime.Behavior{ .ctx = @ptrCast(ctrl), .vtable = &Controller.vtable, .name = "application_controller", .kind = .application };
     const pid = node.spawn(b, .{ .name = CTRL_NAME }) catch |err| {
         node.alloc.destroy(ctrl);
         return err;
@@ -416,4 +416,50 @@ pub fn getEnv(node: *Node, key: []const u8, alloc: Allocator) ?[]u8 {
     defer ctrl.mu.unlock(node.io);
     if (ctrl.env.get(key)) |v| return alloc.dupe(u8, v) catch null;
     return null;
+}
+// ---------------------------------------------------------------------------
+// Introspection
+// ---------------------------------------------------------------------------
+
+pub const Snapshot = struct {
+    name: []const u8,
+    description: []const u8,
+    version: []const u8,
+    state: AppState,
+    start_type: StartType,
+    top: ?Pid,
+    deps: []const []const u8,
+    env: []const EnvEntry,
+    members: u32,
+};
+
+/// Copy all known application records into `alloc`. Thread-safe: reads under
+/// the controller lock only.
+pub fn snapshot(node: *Node, alloc: Allocator) ![]Snapshot {
+    const ctrl = lookupController(node) orelse return try alloc.alloc(Snapshot, 0);
+    ctrl.mu.lockUncancelable(node.io);
+    defer ctrl.mu.unlock(node.io);
+    var out: std.ArrayList(Snapshot) = .empty;
+    errdefer out.deinit(alloc);
+    for (ctrl.records.items) |r| {
+        const deps = try alloc.alloc([]const u8, r.def.deps.len);
+        for (r.def.deps, 0..) |d, i| deps[i] = try alloc.dupe(u8, d);
+        const env = try alloc.alloc(EnvEntry, r.def.env.len);
+        for (r.def.env, 0..) |e, i| env[i] = .{
+            .key = try alloc.dupe(u8, e.key),
+            .value = try alloc.dupe(u8, e.value),
+        };
+        try out.append(alloc, .{
+            .name = try alloc.dupe(u8, r.def.name),
+            .description = try alloc.dupe(u8, r.def.description),
+            .version = try alloc.dupe(u8, r.def.version),
+            .state = r.state,
+            .start_type = r.def.start_type,
+            .top = r.top,
+            .deps = deps,
+            .env = env,
+            .members = @intCast(r.def.spec.children.len),
+        });
+    }
+    return out.toOwnedSlice(alloc);
 }

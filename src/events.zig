@@ -48,6 +48,9 @@ const Owned = struct {
     token: Ref,
     subs: SubList = .{},
     remote_nodes: std.ArrayList(u32) = .empty,
+    published: u64 = 0,
+    local_sent: u64 = 0,
+    remote_sent: u64 = 0,
 };
 
 const EventKey = struct { node: u32, name: []const u8 };
@@ -148,6 +151,8 @@ pub const Manager = struct {
         const owned = try node.alloc.create(Owned);
         errdefer node.alloc.destroy(owned);
         owned.* = .{ .owner = owner, .token = node.newRef() };
+        owned.subs.name = key;
+        owned.subs.event_node = node.id;
         try self.owned.put(node.alloc, key, owned);
         return owned.token;
     }
@@ -328,12 +333,14 @@ pub const Manager = struct {
             node.alloc.free(bytes);
             return error.OutOfMemory;
         };
+        owned.published += 1;
         var cur = owned.subs.head;
         while (cur) |sub| : (cur = sub.next) {
-            _ = node.enqueueEventShared(sub.pid, from, shared);
+            if (node.enqueueEventShared(sub.pid, from, shared)) owned.local_sent += 1;
         }
         for (owned.remote_nodes.items) |remote| {
             if (node.dist.sendEventDelivery(remote, name, from, shared.bytes)) {
+                owned.remote_sent += 1;
                 _ = node.metrics.remote_sent.fetchAdd(1, .monotonic);
             }
         }
@@ -341,6 +348,105 @@ pub const Manager = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Introspection snapshot
+// ---------------------------------------------------------------------------
+
+pub const Info = struct {
+    name: []const u8,
+    owner: Pid,
+    subscribers: u32,
+    remote_nodes: []const u32,
+    published: u64,
+    local_sent: u64,
+    remote_sent: u64,
+};
+
+pub const SubscribedInfo = struct {
+    node: u32,
+    name: []const u8,
+    subscribers: u32,
+};
+
+pub const Snapshot = struct {
+    owned: []Info,
+    subscribed: []SubscribedInfo,
+};
+
+fn countSubs(list: *const SubList) u32 {
+    var n: u32 = 0;
+    var cur = list.head;
+    while (cur) |sub| : (cur = sub.next) n += 1;
+    return n;
+}
+
+fn lessInfo(_: void, a: Info, b: Info) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+/// Snapshot of events owned by `node` and remote events it subscribes to.
+/// Must run on the scheduler thread; strings are copied into `alloc`.
+pub fn snapshot(node: *Node, alloc: Allocator) !Snapshot {
+    var out_owned: std.ArrayList(Info) = .empty;
+    errdefer out_owned.deinit(alloc);
+    var oit = node.events.owned.iterator();
+    while (oit.next()) |e| {
+        const owned = e.value_ptr.*;
+        const remotes = try alloc.alloc(u32, owned.remote_nodes.items.len);
+        @memcpy(remotes, owned.remote_nodes.items);
+        try out_owned.append(alloc, .{
+            .name = try alloc.dupe(u8, e.key_ptr.*),
+            .owner = owned.owner,
+            .subscribers = countSubs(&owned.subs),
+            .remote_nodes = remotes,
+            .published = owned.published,
+            .local_sent = owned.local_sent,
+            .remote_sent = owned.remote_sent,
+        });
+    }
+    std.mem.sort(Info, out_owned.items, {}, lessInfo);
+
+    var out_sub: std.ArrayList(SubscribedInfo) = .empty;
+    errdefer out_sub.deinit(alloc);
+    var sit = node.events.subscribed.iterator();
+    while (sit.next()) |e| {
+        const list = e.value_ptr.*;
+        try out_sub.append(alloc, .{
+            .node = e.key_ptr.node,
+            .name = try alloc.dupe(u8, e.key_ptr.name),
+            .subscribers = countSubs(list),
+        });
+    }
+    return .{ .owned = try out_owned.toOwnedSlice(alloc), .subscribed = try out_sub.toOwnedSlice(alloc) };
+}
+
+/// Remote and local events that `pid` is subscribed to (names copied into
+/// `alloc`). Must run on the scheduler thread.
+pub fn processSubscriptions(node: *Node, pid: Pid, alloc: Allocator) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    var oit = node.events.owned.iterator();
+    while (oit.next()) |e| {
+        var cur = e.value_ptr.*.subs.head;
+        while (cur) |sub| : (cur = sub.next) {
+            if (sub.pid.eql(pid)) {
+                try out.append(alloc, try alloc.dupe(u8, e.key_ptr.*));
+                break;
+            }
+        }
+    }
+    var sit = node.events.subscribed.iterator();
+    while (sit.next()) |e| {
+        var cur = e.value_ptr.*.head;
+        while (cur) |sub| : (cur = sub.next) {
+            if (sub.pid.eql(pid)) {
+                try out.append(alloc, try alloc.dupe(u8, e.key_ptr.name));
+                break;
+            }
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
 // ---------------------------------------------------------------------------
 // Public helpers
 // ---------------------------------------------------------------------------

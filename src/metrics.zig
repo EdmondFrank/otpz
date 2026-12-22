@@ -111,6 +111,19 @@ pub const Metrics = struct {
         };
     }
 
+    /// Copy named gauges (caller frees names with `alloc`).
+    pub fn listGauges(self: *Metrics, alloc: Allocator) ![]Named {
+        spinLock(&self.lock);
+        defer spinUnlock(&self.lock);
+        var out: std.ArrayList(Named) = .empty;
+        errdefer out.deinit(alloc);
+        var it = self.gauges.iterator();
+        while (it.next()) |e| {
+            try out.append(alloc, .{ .name = try alloc.dupe(u8, e.key_ptr.*), .value = e.value_ptr.* });
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     /// Copy named counters into `out` (caller frees names with `alloc`).
     pub fn listCounters(self: *Metrics, alloc: Allocator) ![]Named {
         spinLock(&self.lock);

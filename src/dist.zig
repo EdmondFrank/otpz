@@ -127,6 +127,21 @@ pub const Manager = struct {
         return self.findPeer(remote_node) != null;
     }
 
+    pub const ConnectionInfo = struct { node_id: u32, name: []const u8 };
+
+    /// Snapshot of live peer connections (names copied into `alloc`).
+    pub fn snapshot(self: *Manager, alloc: Allocator) ![]ConnectionInfo {
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        var out: std.ArrayList(ConnectionInfo) = .empty;
+        errdefer out.deinit(alloc);
+        for (self.peer_list.items) |peer| {
+            if (!peer.alive.load(.acquire)) continue;
+            try out.append(alloc, .{ .node_id = peer.node_id, .name = try alloc.dupe(u8, peer.name) });
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     fn registerPeer(self: *Manager, peer: *Peer) ?*Peer {
         const node = self.node;
         self.mu.lockUncancelable(node.io);

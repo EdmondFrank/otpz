@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "run-tour-02", .file = "examples/tour/02_supervision.zig", .exe = "otpz-tour-02", .desc = "Tour 02: supervision, crash restart and restart intensity" },
         .{ .step = "run-tour-03", .file = "examples/tour/03_application.zig", .exe = "otpz-tour-03", .desc = "Tour 03: application with env, supervisor and results collector" },
         .{ .step = "run-tour-04", .file = "examples/tour/04_network.zig", .exe = "otpz-tour-04", .desc = "Tour 04: two nodes, remote call/send by name" },
+        .{ .step = "run-observer", .file = "examples/observer.zig", .exe = "otpz-observer", .desc = "Run the observer demo (embedded HTTP UI/API)" },
     };
     for (examples) |ex| {
         const mod = b.createModule(.{

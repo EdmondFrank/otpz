@@ -152,7 +152,7 @@ pub const Sup = struct {
         if (spec.strategy == .simple_one_for_one and spec.children.len != 1) return error.InvalidSpec;
         const self = try node.alloc.create(Sup);
         self.* = .{ .node = node, .alloc = node.alloc, .spec = spec };
-        const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &vtable };
+        const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &vtable, .name = "supervisor", .kind = .supervisor };
         return node.spawn(b, opts) catch |err| {
             node.alloc.destroy(self);
             return err;

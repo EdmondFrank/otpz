@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>otpz observer</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1216; --panel:#171c22; --line:#2a323c; --text:#d8dee6; --muted:#7d8998; --accent:#4da3ff; --ok:#4cc38a; --warn:#e6b450; --err:#e5544b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:2; }
+  header h1 { font-size:14px; margin:0; font-weight:600; }
+  header .meta { color:var(--muted); }
+  #ro { margin-left:auto; padding:2px 8px; border:1px solid var(--line); border-radius:4px; color:var(--muted); }
+  #ro.on { color:var(--ok); border-color:var(--ok); }
+  nav { display:flex; gap:4px; padding:8px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  nav button { background:transparent; color:var(--muted); border:1px solid transparent; padding:5px 12px; border-radius:4px; cursor:pointer; font:inherit; }
+  nav button.active { color:var(--text); background:var(--panel); border-color:var(--line); }
+  main { padding:16px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:10px; margin-bottom:16px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px 12px; }
+  .card .k { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+  .card .v { font-size:18px; margin-top:4px; }
+  table { width:100%; border-collapse:collapse; margin-bottom:16px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+  tbody tr:hover { background:#1d242c; }
+  tbody tr.clickable { cursor:pointer; }
+  input, select, button.act { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 8px; font:inherit; }
+  .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  .toolbar button.act { cursor:pointer; }
+  .toolbar button.act:hover { border-color:var(--accent); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:12px 14px; margin-bottom:16px; }
+  .panel h2 { margin:0 0 8px; font-size:13px; }
+  .muted { color:var(--muted); }
+  .pill { display:inline-block; padding:1px 6px; border-radius:3px; border:1px solid var(--line); font-size:11px; margin:1px 3px 1px 0; }
+  .state-running, .state-runnable { color:var(--accent); }
+  .state-waiting_mailbox, .state-waiting_call { color:var(--muted); }
+  .state-terminating { color:var(--err); }
+  .bad { color:var(--err); }
+  .good { color:var(--ok); }
+  #overlay { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:center; justify-content:center; z-index:5; }
+  #overlay.open { display:flex; }
+  #detail { width:min(820px,92vw); max-height:84vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  #detail h2 { margin-top:0; }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:4px 12px; }
+  .kv .k { color:var(--muted); }
+  .log { white-space:pre-wrap; font-size:12px; }
+  .log .lvl-err { color:var(--err); }
+  .log .lvl-warn { color:var(--warn); }
+  .log .lvl-debug { color:var(--muted); }
+  .tree-indent { display:inline-block; }
+  pre { margin:0; overflow:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>otpz observer</h1>
+  <span class="meta" id="nodename">connecting...</span>
+  <span id="ro">read-only</span>
+</header>
+<nav id="tabs">
+  <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="processes">Processes</button>
+  <button data-tab="applications">Applications</button>
+  <button data-tab="events">Events</button>
+  <button data-tab="network">Network</button>
+  <button data-tab="logs">Logs</button>
+  <button data-tab="metrics">Metrics</button>
+</nav>
+<main>
+  <div id="view-overview"></div>
+  <div id="view-processes" hidden></div>
+  <div id="view-applications" hidden></div>
+  <div id="view-events" hidden></div>
+  <div id="view-network" hidden></div>
+  <div id="view-logs" hidden></div>
+  <div id="view-metrics" hidden></div>
+</main>
+<div id="overlay"><div id="detail"></div></div>
+<script>
+const S = { tab: 'overview', caps: null, timer: null, procFilter: { name:'', behavior:'', state:'', min_mailbox:'', limit:'500' }, logLevel: 'debug', tree: null };
+const $ = (sel) => document.querySelector(sel);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtUptime = (ms) => {
+  let s = Math.floor((ms || 0) / 1000);
+  const d = Math.floor(s / 86400); s %= 86400;
+  const h = Math.floor(s / 3600); s %= 3600;
+  const m = Math.floor(s / 60); s %= 60;
+  return (d ? d+'d ' : '') + (h ? h+'h ' : '') + (m ? m+'m ' : '') + s + 's';
+};
+const fmtTime = (ms) => new Date(ms).toLocaleTimeString();
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({ error: 'invalid json' }));
+  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+function cards(items) {
+  return '<div class="cards">' + items.map(([k, v]) => `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join('') + '</div>';
+}
+function table(headers, rows) {
+  return '<table><thead><tr>' + headers.map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+}
+function can(cap) {
+  if (!S.caps) return false;
+  return S.caps.capabilities.includes(cap) && !S.caps.read_only;
+}
+async function refresh() {
+  try {
+    if (S.tab === 'overview') await renderOverview();
+    else if (S.tab === 'processes') await renderProcesses();
+    else if (S.tab === 'applications') await renderApplications();
+    else if (S.tab === 'events') await renderEvents();
+    else if (S.tab === 'network') await renderNetwork();
+    else if (S.tab === 'logs') await renderLogs();
+    else if (S.tab === 'metrics') await renderMetrics();
+  } catch (e) {
+    const el = document.getElementById('view-' + S.tab);
+    if (el) el.innerHTML = `<div class="panel bad">${esc(e.message)}</div>`;
+  }
+}
+async function renderOverview() {
+  const n = await api('/api/node');
+  document.getElementById('nodename').textContent = `${n.name} · id ${n.id} · up ${fmtUptime(n.uptime_ms)}`;
+  const m = n.metrics;
+  const states = n.states.map(s => `<span class="pill state-${esc(s.name)}">${esc(s.name)} ${s.count}</span>`).join('');
+  $('#view-overview').innerHTML =
+    cards([
+      ['processes', `${n.procs_alive} / ${n.procs_total}`],
+      ['names', n.names],
+      ['events owned', n.events_owned],
+      ['events subscribed', n.events_subscribed],
+      ['modules', n.modules],
+      ['peers', n.peers],
+      ['mailbox max', n.mailbox_max],
+      ['log level', esc(n.log_level)],
+    ]) +
+    `<div class="panel"><h2>States</h2>${states}</div>` +
+    `<div class="panel"><h2>Node</h2><div class="kv">
+      <div class="k">name</div><div>${esc(n.name)}</div>
+      <div class="k">node id</div><div>${n.id}</div>
+      <div class="k">listen</div><div>${esc(n.listen || '-')}</div>
+      <div class="k">max processes</div><div>${n.max_procs}</div>
+      <div class="k">fiber stack</div><div>${n.stack_bytes} bytes</div>
+      <div class="k">uptime</div><div>${fmtUptime(n.uptime_ms)}</div>
+    </div></div>` +
+    `<div class="panel"><h2>Metrics</h2><div class="kv">
+      ${Object.entries(m).map(([k,v]) => `<div class="k">${esc(k)}</div><div>${v}</div>`).join('')}
+    </div></div>`;
+}
+function stateClass(s) { return 'state-' + s; }
+async function renderProcesses() {
+  const f = S.procFilter;
+  const q = new URLSearchParams();
+  if (f.name) q.set('name', f.name);
+  if (f.behavior) q.set('behavior', f.behavior);
+  if (f.state) q.set('state', f.state);
+  if (f.min_mailbox) q.set('min_mailbox', f.min_mailbox);
+  q.set('limit', f.limit || '500');
+  const d = await api('/api/processes?' + q.toString());
+  const rows = d.processes.map(p => `<tr class="clickable" data-pid="${esc(p.pid)}">
+    <td>${esc(p.pid)}</td><td>${esc(p.name)}</td><td>${esc(p.kind)} · ${esc(p.behavior)}</td>
+    <td class="${stateClass(p.state)}">${esc(p.state)}</td>
+    <td class="${p.mailbox > 0 ? 'state-terminating' : ''}">${p.mailbox}</td>
+    <td>${p.messages_in}</td><td>${p.messages_out}</td><td>${fmtUptime(p.uptime_ms)}</td></tr>`).join('');
+  $('#view-processes').innerHTML =
+    `<div class="toolbar">
+      <input id="pf-name" placeholder="name" value="${esc(f.name)}">
+      <input id="pf-behavior" placeholder="behavior" value="${esc(f.behavior)}">
+      <input id="pf-state" placeholder="state" value="${esc(f.state)}">
+      <input id="pf-min" placeholder="min mailbox" value="${esc(f.min_mailbox)}" style="width:110px">
+      <input id="pf-limit" placeholder="limit" value="${esc(f.limit)}" style="width:70px">
+      <button class="act" id="pf-apply">Apply</button>
+      <span class="muted">matched ${d.matched}${d.truncated ? ', truncated' : ''}</span>
+    </div>` +
+    table(['PID','Name','Kind · Behavior','State','Mailbox','Msgs In','Msgs Out','Uptime'], rows.length ? [rows] : ['<tr><td colspan="8" class="muted">no processes match</td></tr>']);
+  $('#pf-apply').onclick = () => {
+    S.procFilter = { name: $('#pf-name').value, behavior: $('#pf-behavior').value, state: $('#pf-state').value, min_mailbox: $('#pf-min').value, limit: $('#pf-limit').value };
+    refresh();
+  };
+  document.querySelectorAll('#view-processes tr[data-pid]').forEach(tr => tr.onclick = () => openProcess(tr.dataset.pid));
+}
+async function openProcess(pid) {
+  const p = await api('/api/process?pid=' + encodeURIComponent(pid));
+  const i = p.info;
+  let actions = '';
+  if (can('manage.kill')) {
+    actions = `<div class="toolbar" style="margin-top:12px">
+      <button class="act" id="act-kill">Kill</button>
+      <button class="act" id="act-exit">Send exit (shutdown)</button>
+    </div>`;
+  }
+  $('#detail').innerHTML = `<h2>${esc(i.pid)} ${esc(i.name)}</h2>
+    <div class="cards">
+      <div class="card"><div class="k">state</div><div class="v ${stateClass(i.state)}">${esc(i.state)}</div></div>
+      <div class="card"><div class="k">mailbox</div><div class="v">${i.mailbox} / ${i.mailbox_max}</div></div>
+      <div class="card"><div class="k">messages in</div><div class="v">${i.messages_in}</div></div>
+      <div class="card"><div class="k">messages out</div><div class="v">${i.messages_out}</div></div>
+    </div>
+    <div class="kv">
+      <div class="k">behavior</div><div>${esc(i.kind)} · ${esc(i.behavior)}</div>
+      <div class="k">parent</div><div>${esc(i.parent)}</div>
+      <div class="k">uptime</div><div>${fmtUptime(i.uptime_ms)}</div>
+      <div class="k">trap_exit</div><div>${i.trap_exit}</div>
+      <div class="k">links</div><div>${p.links.length ? p.links.map(x => `<span class="pill">${esc(x)}</span>`).join('') : '-'}</div>
+      <div class="k">watchers</div><div>${p.watchers.length ? p.watchers.map(w => `<span class="pill">${esc(w.pid)} #${w.ref}</span>`).join('') : '-'}</div>
+      <div class="k">monitored</div><div>${p.monitored.length ? p.monitored.map(w => `<span class="pill">${esc(w.pid)} #${w.ref}</span>`).join('') : '-'}</div>
+      <div class="k">events</div><div>${p.events.length ? p.events.map(x => `<span class="pill">${esc(x)}</span>`).join('') : '-'}</div>
+    </div>${actions}
+    <div class="toolbar" style="margin-top:12px"><button class="act" id="act-close">Close</button></div>`;
+  $('#overlay').classList.add('open');
+  $('#act-close').onclick = () => $('#overlay').classList.remove('open');
+  if (can('manage.kill')) {
+    $('#act-kill').onclick = async () => {
+      await api('/api/process/kill?pid=' + encodeURIComponent(pid), { method: 'POST' });
+      $('#overlay').classList.remove('open');
+    };
+    $('#act-exit').onclick = async () => {
+      await api('/api/process/exit?pid=' + encodeURIComponent(pid) + '&reason=shutdown', { method: 'POST' });
+      $('#overlay').classList.remove('open');
+    };
+  }
+}
+async function renderApplications() {
+  const apps = await api('/api/applications');
+  const rows = apps.map(a => `<tr>
+    <td>${esc(a.name)}</td><td>${esc(a.state)}</td><td>${esc(a.start_type)}</td><td>${esc(a.version)}</td>
+    <td>${a.members}</td><td>${a.processes}</td><td>${esc(a.top || '-')}</td>
+    <td>${a.top ? `<button class="act tree-btn" data-app="${esc(a.name)}">tree</button>` : ''}</td>
+    <td>${can('manage.app_stop') && a.state === 'running' ? `<button class="act stop-btn" data-app="${esc(a.name)}">stop</button>` : ''}</td>
+  </tr>`).join('');
+  let treeHtml = '';
+  if (S.tree) {
+    const parentOf = {};
+    for (const n of S.tree.nodes) parentOf[n.pid] = n.parent;
+    const depth = (n) => { let d = 0, cur = n.parent; const seen = new Set(); while (cur && cur !== S.tree.root && !seen.has(cur)) { seen.add(cur); d++; cur = parentOf[cur]; } return n.pid === S.tree.root ? 0 : d + 1; };
+    treeHtml = `<div class="panel"><h2>Supervision tree · ${esc(S.tree.root)}${S.tree.truncated ? ' (truncated)' : ''}</h2>` +
+      `<table><thead><tr><th>PID</th><th>Name</th><th>Kind · Behavior</th><th>State</th><th>Mailbox</th></tr></thead><tbody>` +
+      S.tree.nodes.map(n => `<tr class="clickable" data-pid="${esc(n.pid)}"><td>${esc(n.pid)}</td><td><span class="tree-indent" style="width:${depth(n)*18}px"></span>${esc(n.name)}</td><td>${esc(n.kind)} · ${esc(n.behavior)}</td><td class="${stateClass(n.state)}">${esc(n.state)}</td><td>${n.mailbox}</td></tr>`).join('') +
+      `</tbody></table></div>`;
+  }
+  $('#view-applications').innerHTML = table(['Name','State','Start','Version','Members','Processes','Top','',''], rows.length ? [rows] : ['<tr><td colspan="9" class="muted">no applications</td></tr>']) + treeHtml;
+  document.querySelectorAll('.tree-btn').forEach(b => b.onclick = async () => {
+    S.tree = await api('/api/tree?app=' + encodeURIComponent(b.dataset.app));
+    renderApplications();
+  });
+  document.querySelectorAll('.stop-btn').forEach(b => b.onclick = async () => {
+    await api('/api/applications/stop?name=' + encodeURIComponent(b.dataset.app), { method: 'POST' });
+    refresh();
+  });
+  document.querySelectorAll('#view-applications tr[data-pid]').forEach(tr => tr.onclick = () => openProcess(tr.dataset.pid));
+}
+async function renderEvents() {
+  const d = await api('/api/events');
+  const rows = d.owned.map(e => `<tr>
+    <td>${esc(e.name)}</td><td>${esc(e.owner)}</td><td>${e.subscribers}</td>
+    <td>${e.remote_nodes.length ? e.remote_nodes.map(x => `<span class="pill">${x}</span>`).join('') : '-'}</td>
+    <td>${e.published}</td><td>${e.local_sent}</td><td>${e.remote_sent}</td></tr>`).join('');
+  const sub = d.subscribed.map(s => `<tr><td>${esc(s.name)}</td><td>${s.node}</td><td>${s.subscribers}</td></tr>`).join('');
+  $('#view-events').innerHTML =
+    `<div class="panel"><h2>Owned events</h2>` +
+    table(['Event','Owner','Subscribers','Remote nodes','Published','Local sent','Remote sent'], rows.length ? [rows] : ['<tr><td colspan="7" class="muted">no owned events</td></tr>']) + `</div>` +
+    `<div class="panel"><h2>Subscribed remote events</h2>` +
+    table(['Event','Owner node','Subscribers'], sub.length ? [sub] : ['<tr><td colspan="3" class="muted">none</td></tr>']) + `</div>`;
+}
+async function renderNetwork() {
+  const n = await api('/api/network');
+  const rows = n.connections.map(c => `<tr><td>${esc(c.name)}</td><td>${c.node_id}</td></tr>`).join('');
+  const m = n.metrics;
+  $('#view-network').innerHTML =
+    cards([['listen', esc(n.listen || '-')], ['peers', n.connections.length], ['remote sent', m.remote_sent], ['remote received', m.remote_received]]) +
+    `<div class="panel"><h2>Connections</h2>` +
+    table(['Peer node','Node id'], rows.length ? [rows] : ['<tr><td colspan="2" class="muted">no peers</td></tr>']) + `</div>`;
+}
+async function renderLogs() {
+  const d = await api('/api/logs?level=' + encodeURIComponent(S.logLevel) + '&limit=500');
+  const rows = d.map(e => `<tr><td>${esc(fmtTime(e.timestamp_ms))}</td><td class="lvl-${esc(e.level)}">${esc(e.level)}</td><td class="log">${esc(e.line)}</td></tr>`).join('');
+  $('#view-logs').innerHTML =
+    `<div class="toolbar">
+      <select id="log-level">
+        ${['debug','info','warn','err'].map(l => `<option value="${l}" ${l === S.logLevel ? 'selected' : ''}>${l}</option>`).join('')}
+      </select>
+      <span class="muted">${d.length} entries</span>
+    </div>` + table(['Time','Level','Line'], rows.length ? [rows] : ['<tr><td colspan="3" class="muted">no log entries</td></tr>']);
+  $('#log-level').onchange = (ev) => { S.logLevel = ev.target.value; refresh(); };
+}
+async function renderMetrics() {
+  const d = await api('/api/metrics');
+  const rows = Object.entries(d.snapshot).map(([k,v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join('');
+  const named = d.counters.map(c => `<tr><td>${esc(c.name)}</td><td>${c.value}</td><td>counter</td></tr>`).join('') +
+    d.gauges.map(g => `<tr><td>${esc(g.name)}</td><td>${g.value}</td><td>gauge</td></tr>`).join('');
+  $('#view-metrics').innerHTML =
+    `<div class="panel"><h2>Runtime counters</h2>` + table(['Metric','Value'], rows ? [rows] : ['<tr><td colspan="2" class="muted">none</td></tr>']) + `</div>` +
+    `<div class="panel"><h2>Named metrics</h2>` + table(['Name','Value','Kind'], named ? [named] : ['<tr><td colspan="3" class="muted">none</td></tr>']) + `</div>`;
+}
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  S.tab = b.dataset.tab;
+  for (const t of ['overview','processes','applications','events','network','logs','metrics']) {
+    document.getElementById('view-' + t).hidden = (t !== S.tab);
+  }
+  refresh();
+});
+$('#overlay').onclick = (ev) => { if (ev.target === $('#overlay')) $('#overlay').classList.remove('open'); };
+(async () => {
+  S.caps = await api('/api/capabilities');
+  const ro = $('#ro');
+  ro.textContent = S.caps.read_only ? 'read-only' : 'manage enabled';
+  ro.classList.toggle('on', !S.caps.read_only);
+  await refresh();
+  S.timer = setInterval(refresh, 1500);
+})();
+</script>
+</body>
+</html>

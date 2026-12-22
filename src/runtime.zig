@@ -28,9 +28,24 @@ pub const Payload = types.Payload;
 pub const MsgKind = types.MsgKind;
 pub const Atom = types.Atom;
 
+pub const BehaviorKind = enum {
+    actor,
+    supervisor,
+    application,
+    system,
+    custom,
+
+    pub fn name(self: BehaviorKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
 pub const Behavior = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
+    /// Human-readable behaviour name (e.g. the gen_server Impl type name).
+    name: []const u8 = "custom",
+    kind: BehaviorKind = .custom,
 
     pub const VTable = struct {
         init: *const fn (ctx: *anyopaque, p: *Proc) anyerror!void,
@@ -333,6 +348,22 @@ pub const Proc = struct {
     monitored: std.ArrayList(Monitored) = .empty,
     event_subs: ?*events_mod.Sub = null,
     death_waiters: ?*WaitDeadReq = null,
+    parent: Pid = Pid.zero,
+    created_ns: i96 = 0,
+    messages_in: u64 = 0,
+    messages_out: u64 = 0,
+
+    /// Name of the current process state (for introspection).
+    pub fn stateName(self: *const Proc) []const u8 {
+        return switch (self.state) {
+            .runnable => "runnable",
+            .running => "running",
+            .waiting_mailbox => "waiting_mailbox",
+            .waiting_call => "waiting_call",
+            .terminating => "terminating",
+            .finished => "finished",
+        };
+    }
 };
 
 pub const NodeOptions = struct {
@@ -382,6 +413,11 @@ const Command = union(enum) {
     event_remote_unsub: struct { consumer_node: u32, name: []u8 },
     event_remote_sub_ack: struct { name: []u8 },
     event_remote_send: struct { from: Pid, event_node: u32, name: []u8, payload: []u8 },
+    inspect: struct {
+        func: *const fn (*Node, *anyopaque) void,
+        ctx: *anyopaque,
+        wait: *Wait(void),
+    },
     shutdown: struct { wait: *Wait(void) },
     exit_loop: struct {},
 };
@@ -398,6 +434,7 @@ pub const Node = struct {
     dist: dist_mod.Manager,
     modules: hotload_mod.Registry,
     events: events_mod.Manager = .{},
+    created_ns: i96 = 0,
     shutting_down: std.atomic.Value(bool) = .init(false),
 
     ingress_mu: std.Io.Mutex = .init,
@@ -443,6 +480,7 @@ pub const Node = struct {
             .metrics = metrics_mod.Metrics.init(alloc),
             .dist = undefined,
             .modules = hotload_mod.Registry.init(alloc, io),
+            .created_ns = std.Io.Timestamp.now(io, .awake).nanoseconds,
         };
         errdefer {
             self.modules.deinit();
@@ -520,6 +558,19 @@ pub const Node = struct {
         return self.next_ref.fetchAdd(1, .monotonic);
     }
 
+    /// Run `func(self, ctx)` on the scheduler thread and wait for it to finish.
+    /// Introspection uses this to read the process table and other scheduler-owned
+    /// state without racing the scheduler.
+    pub fn runOnScheduler(self: *Node, func: *const fn (*Node, *anyopaque) void, ctx: *anyopaque) void {
+        if (self.onScheduler()) {
+            func(self, ctx);
+            return;
+        }
+        var w: Wait(void) = .{};
+        self.post(.{ .inspect = .{ .func = func, .ctx = ctx, .wait = &w } });
+        w.wait(self.io);
+    }
+
     fn post(self: *Node, cmd: Command) void {
         self.ingress_mu.lockUncancelable(self.io);
         self.ingress.append(self.alloc, cmd) catch {
@@ -561,6 +612,8 @@ pub const Node = struct {
             .behavior = behavior,
             .trap_exit = opts.trap_exit,
             .stack_idx = stack_idx,
+            .parent = if (current_proc) |cp| (if (cp.node == self) cp.pid else Pid.zero) else Pid.zero,
+            .created_ns = nowNs(self),
         };
         p.arena_state = std.heap.ArenaAllocator.init(self.alloc);
         p.fiber_entry = .{ .func = procFiberMain, .arg = p };
@@ -851,8 +904,16 @@ pub const Node = struct {
             p.state = .runnable;
             self.pushRun(p);
         }
+        self.noteMessageOut(msg.from);
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
         return true;
+    }
+
+    fn noteMessageOut(self: *Node, from: Pid) void {
+        if (from.node != self.id or from.id == 0) return;
+        if (self.procs.get(from.id)) |sp| {
+            if (sp.alive.load(.acquire)) sp.messages_out += 1;
+        }
     }
 
     /// Enqueue an event message that shares a ref-counted encoded payload.
@@ -884,6 +945,7 @@ pub const Node = struct {
             p.state = .runnable;
             self.pushRun(p);
         }
+        self.noteMessageOut(from);
         _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
         return true;
     }
@@ -1745,6 +1807,10 @@ pub const Node = struct {
                 self.alloc.free(c.name);
             },
             .event_remote_send => |c| self.events.remoteDeliver(self, c.event_node, c.name, c.from, c.payload),
+            .inspect => |c| {
+                c.func(self, c.ctx);
+                c.wait.complete(io, {});
+            },
             .shutdown => |c| {
                 self.stopping = true;
                 self.shutting_down.store(true, .release);
@@ -1824,6 +1890,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
             if (p.mb_head == null) p.mb_tail = null;
             p.mb_count -= 1;
             msg.next = null;
+            p.messages_in += 1;
             _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
             const env_payload: Payload = if (msg.shared) |sp|
                 (if (sp.bytes.len > 0) .{ .bytes = sp.bytes } else .none)

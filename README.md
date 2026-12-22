@@ -21,6 +21,8 @@ src/
   hotload.zig      two-version module registry: load / start / upgrade / purge
   log.zig          level-filtered logger (stderr / capture sink)
   metrics.zig      atomic counters + named counter/gauge registry
+  inspect.zig      observer snapshots: node, processes, apps, tree, events, network, logs
+  observer.zig     embedded HTTP observer: JSON API + single-page UI + manage plane
 build.zig          `zig build test`, `zig build bench`, `zig build run-*`
 examples/demo.zig  supervised app + crash recovery + hot upgrade + metrics
 examples/          ping_pong, supervisor_tree, distributed demos
@@ -182,6 +184,7 @@ Ergo checkout and `ERL_BIN` / `ELIXIR_BIN` if they are not on `PATH`.
 zig build run                 # supervised app + crash recovery + hot upgrade + metrics
 zig build run-ping-pong       # ctx.call loop, send/handle_info, monitor/DOWN
 zig build run-supervisor-tree # nested supervisors + simple_one_for_one pool
+zig build run-observer      # embedded observer UI/API (http://127.0.0.1:9911)
 zig build run-distributed     # two nodes: handshake, call/cast by name, remote pid
 ```
 
@@ -227,6 +230,21 @@ here to register the process name and to open the results collector's file).
   still runs); brutal kill without terminate is not modelled.
 - Hot code loading is in-process (two-version module registry, Erlang-style);
   loading new native code from a shared library is left as an extension point.
+
+## Observer
+
+`otp.observer` embeds a small std-only HTTP server that exposes the live node as
+a JSON API and a built-in single-page UI (modelled on Ergo's observer: read
+plane under `/api/*`, optional manage plane, loopback by default). Start it with
+`otp.observer.Server.start(node, .{ .listen = "127.0.0.1:9911" })` and call
+`deinit()` to stop. Endpoints: `/api/node`, `/api/processes`,
+`/api/process?pid=...`, `/api/applications`, `/api/tree?app=...`, `/api/events`,
+`/api/network`, `/api/modules`, `/api/metrics`, `/api/logs`; manage endpoints
+(`POST /api/process/kill`, `/api/process/exit`, `PUT /api/log-level`,
+`POST /api/applications/stop`) are refused when `Options.read_only = true`.
+Reads are marshalled to the scheduler via `Node.runOnScheduler`, so observer
+threads never race runtime state. The snapshots are also available directly as
+`otp.inspect`. Demo: `zig build run-observer`.
 
 ## Roadmap
 
