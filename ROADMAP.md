@@ -39,7 +39,10 @@ and a lazy slab stack pool plus chunked `Proc` allocator with a higher default
 v0.1.0 runtime foundations are complete; tracing, profilers and Prometheus
 exposition remain for v0.5.0. v0.2.0 Phase 1 (`src/gen_statem.zig`) is
 implemented and tested (typed states/events, enter/terminate callbacks,
-state/event timeouts, continue, deferred replies); Phases 2-5 below remain.
+state/event timeouts, continue, deferred replies). Phase 2 (`src/supervisor.zig`)
+is implemented and tested: dynamic child specs by id (start/terminate/restart/
+delete), `auto_shutdown`, significant children, enforced `shutdown_ms` kill
+paths, and inspect/observer tree metadata; Phases 3-5 below remain.
 
 ## Next milestone design — v0.2.0 Behaviours & supervision
 

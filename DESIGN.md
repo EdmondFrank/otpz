@@ -10,7 +10,7 @@
 | `gen_server:call/3`, `cast/2`, `reply/2`     | `Server.call/cast`, `runtime.reply`              |
 | `gen_statem` states/events/timeouts          | `gen_statem.Machine(Impl)` typed `Event`/`Action`, state & event timeouts, `enter`/`terminate` |
 | `link/1`, `monitor/2`, `demonitor/1`         | `Node.link/monitor/demonitor`                    |
-| supervisor strategies, intensity             | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor` |
+| supervisor strategies, intensity, dynamic    | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor`, `startDynamicChild`/`terminateChildById`/`restartChild`/`deleteChild`, `auto_shutdown` |
 | `application` controller, `ensure_all_started` | `application.ensureAllStarted`, `App`, `Controller` |
 | events (`RegisterEvent`/`SendEvent`/`MonitorEvent`) | `events.registerEvent/sendEvent/monitorEvent`, `gen_server` `EventMsg`/`handle_event` |
 | EDF wire format                              | `edf.zig` (own EDF v1 subset, documented in file) |
@@ -56,6 +56,11 @@
   transient only abnormal, temporary never) and `max_restarts` per
   `max_seconds`; exceeding intensity stops children in reverse order and exits
   the supervisor with `shutdown_reason("reached_max_restart_intensity")`.
+  Dynamic specs (`startDynamicChild`, `terminateChildById`, `restartChild`,
+  `deleteChild`) address slots by id under one_for_one/one_for_all/rest_for_one;
+  stopping sends `shutdown`, waits up to `shutdown_ms`, then brutally kills and
+  waits for death before replying. `auto_shutdown` stops the supervisor with
+  reason `shutdown` when significant children terminate without being restarted.
 - **Applications**: a per-node controller process tracks records
   (loaded/running/stopping), monitors each top supervisor, handles `stop`
   synchronously via pending stop requests, keeps an env map and derives node

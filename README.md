@@ -12,7 +12,8 @@ src/
   gen_server.zig   gen_server behaviour (typed over State/Request/Msg/Reply)
   gen_statem.zig   gen_statem behaviour (states, events, timeouts, enter/terminate)
   supervisor.zig   one_for_one / one_for_all / rest_for_one / simple_one_for_one,
-                   restart types, restart intensity, which_children API
+                   restart types, restart intensity, dynamic specs by id,
+                   auto_shutdown, significant children, enforced shutdown_ms
   application.zig  application controller: ensure_all_started, deps, env,
                    start types (permanent/transient/temporary), which_applications
   events.zig       event pub/sub: register/monitor/send, local + distributed
@@ -95,7 +96,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 64 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
+zig build test    # 69 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
 zig build run     # examples/demo.zig
 ```
 

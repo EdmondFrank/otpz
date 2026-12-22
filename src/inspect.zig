@@ -8,6 +8,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const runtime = @import("runtime.zig");
 const application = @import("application.zig");
+const supervisor = @import("supervisor.zig");
 const events = @import("events.zig");
 const dist = @import("dist.zig");
 const hotload = @import("hotload.zig");
@@ -659,9 +660,25 @@ pub const TreeNode = struct {
     links: u32,
     watchers: u32,
     monitored: u32,
+    significant: bool = false,
+    dynamic: bool = false,
+    shutdown_ms: u64 = 0,
+    auto_shutdown: []const u8 = "",
 };
 
-fn treeNodeOf(proc: *Proc, a: Allocator) !TreeNode {
+fn treeNodeOf(proc: *Proc, parent: ?*Proc, a: Allocator) !TreeNode {
+    var significant = false;
+    var dynamic = false;
+    var shutdown_ms: u64 = 0;
+    if (parent) |par| {
+        if (supervisor.childMeta(par.behavior, proc.pid)) |meta| {
+            significant = meta.significant;
+            dynamic = meta.dynamic;
+            shutdown_ms = meta.shutdown_ms;
+        }
+    }
+    var auto_shutdown: []const u8 = "";
+    if (supervisor.autoShutdownName(proc.behavior)) |name| auto_shutdown = try a.dupe(u8, name);
     return .{
         .pid = proc.pid,
         .name = try a.dupe(u8, proc.name orelse ""),
@@ -675,6 +692,10 @@ fn treeNodeOf(proc: *Proc, a: Allocator) !TreeNode {
         .links = @intCast(proc.links.items.len),
         .watchers = @intCast(proc.watchers.items.len),
         .monitored = @intCast(proc.monitored.items.len),
+        .significant = significant,
+        .dynamic = dynamic,
+        .shutdown_ms = shutdown_ms,
+        .auto_shutdown = auto_shutdown,
     };
 }
 
@@ -707,7 +728,7 @@ fn collectTree(n: *Node, p: *anyopaque) void {
         const proc = pp.*;
         if (proc.state == .finished) continue;
         if (proc.pid.eql(c.root)) {
-            nodes.append(a, treeNodeOf(proc, a) catch |err| {
+            nodes.append(a, treeNodeOf(proc, null, a) catch |err| {
                 c.err = err;
                 return;
             }) catch |err| {
@@ -746,7 +767,13 @@ fn collectTree(n: *Node, p: *anyopaque) void {
                 break;
             }
             in_tree.put(a, proc.pid.id, {}) catch {};
-            nodes.append(a, treeNodeOf(proc, a) catch |err| {
+            var par_proc: ?*Proc = null;
+            if (proc.parent.id != 0) {
+                if (n.procs.get(proc.parent.id)) |pp| {
+                    if (pp.state != .finished) par_proc = pp;
+                }
+            }
+            nodes.append(a, treeNodeOf(proc, par_proc, a) catch |err| {
                 c.err = err;
                 return;
             }) catch |err| {

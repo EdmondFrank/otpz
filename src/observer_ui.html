@@ -328,7 +328,7 @@ async function renderApplications() {
       `<table><thead><tr><th>PID</th><th>Name</th><th>Kind · Behavior</th><th>State</th><th>Mailbox</th><th>Memory</th><th>Reductions</th><th>L/W/M</th></tr></thead><tbody>` +
       S.tree.nodes.filter(n => !hidden(n)).map(n => `<tr class="clickable" data-pid="${esc(n.pid)}">
         <td>${esc(n.pid)}</td>
-        <td><span class="tree-indent" style="width:${depth(n)*18}px"></span>${childCount[n.pid] ? `<button class="tree-toggle" data-toggle-pid="${esc(n.pid)}">${S.collapsed[n.pid] ? '▸' : '▾'}</button>` : ''}${esc(n.name || '-')}</td>
+        <td><span class="tree-indent" style="width:${depth(n)*18}px"></span>${childCount[n.pid] ? `<button class="tree-toggle" data-toggle-pid="${esc(n.pid)}">${S.collapsed[n.pid] ? '▸' : '▾'}</button>` : ''}${esc(n.name || '-')}${n.auto_shutdown && n.auto_shutdown !== 'never' ? ` <span class="pill">auto:${esc(n.auto_shutdown)}</span>` : ''}${n.significant ? ` <span class="pill">significant</span>` : ''}${n.dynamic ? ` <span class="pill">dynamic</span>` : ''}${(n.significant || n.dynamic) ? ` <span class="pill">shutdown ${n.shutdown_ms}ms</span>` : ''}</td>
         <td>${esc(n.kind)} · ${esc(n.behavior)}</td>
         <td class="${stateClass(n.state)}">${esc(n.state)}</td>
         <td>${n.mailbox}</td><td>${fmtBytes(n.memory_bytes)}</td><td>${n.total_reductions}</td><td>${n.links}/${n.watchers}/${n.monitored}</td></tr>`).join('') +

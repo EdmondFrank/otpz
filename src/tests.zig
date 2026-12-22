@@ -303,6 +303,46 @@ fn freeChildInfos(list: []supervisor.ChildInfo) void {
     std.heap.page_allocator.free(list);
 }
 
+fn childPidNow(sup: Pid, id: []const u8) ?Pid {
+    const infos = childInfos(sup) catch return null;
+    defer freeChildInfos(infos);
+    if (findChild(infos, id)) |c| return c.pid;
+    return null;
+}
+
+const SlowWorker = struct {
+    pub const Shared = struct {
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    pub const Args = struct { shared: *Shared };
+    pub const State = struct { shared: *Shared };
+    pub const Request = union(enum) { ping };
+    pub const Reply = void;
+    pub const Msg = struct { work_ms: u64 };
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        return .{ .shared = args.shared };
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = .{ state, ctx, from, ref, req };
+        return .{ .reply = {} };
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        if (msg.work_ms > 0) {
+            state.shared.started.store(true, .release);
+            const deadline = std.Io.Timestamp.now(ctx.node.io, .awake).nanoseconds + @as(i96, @intCast(msg.work_ms)) * std.time.ns_per_ms;
+            while (std.Io.Timestamp.now(ctx.node.io, .awake).nanoseconds < deadline) {
+                runtime.yield(ctx.node);
+            }
+        }
+        return .ok;
+    }
+};
+const SlowWorkerSrv = gen_server.Server(SlowWorker);
+
 test "supervisor: one_for_one restarts only the crashed child" {
     const ta = std.testing.allocator;
     const node = try makeTestNode(ta, "test-sup-ofo");
@@ -542,6 +582,369 @@ test "supervisor: temporary stays, transient crashes restart, simple_one_for_one
         node.stop(sup, ExitReason.shutdown);
         waitDead(node, sup);
         waitDead(node, d1_new);
+    }
+}
+
+test "supervisor: dynamic child add/terminate/restart/delete (one_for_one)" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-dynamic");
+    defer node.deinit();
+
+    var static_args = Counter.Args{ .start = 1 };
+    var c1 = supervisor.ChildSpec.worker(Counter, &static_args);
+    c1.id = "static";
+    const children = [_]supervisor.ChildSpec{c1};
+    const spec = supervisor.Spec{ .strategy = .one_for_one, .children = &children };
+    const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_dyn" });
+
+    var dyn_args = Counter.Args{ .start = 5 };
+    var dyn_spec = supervisor.ChildSpec.worker(Counter, &dyn_args);
+    dyn_spec.id = "dyn";
+    dyn_spec.shutdown_ms = 50;
+
+    const d1 = try supervisor.startDynamicChild(node, sup, dyn_spec, 1000);
+    try std.testing.expectEqual(@as(i64, 5), try CounterSrv.call(node, d1, .get, 1000));
+
+    const infos = try childInfos(sup);
+    defer freeChildInfos(infos);
+    const dinfo = findChild(infos, "dyn").?;
+    try std.testing.expect(dinfo.dynamic);
+    try std.testing.expect(!dinfo.significant);
+    try std.testing.expectEqual(@as(u64, 50), dinfo.shutdown_ms);
+    try std.testing.expectEqual(d1, dinfo.pid.?);
+
+    const counts = try supervisor.countChildren(sup, 1000);
+    try std.testing.expectEqual(@as(u32, 2), counts.specs);
+    try std.testing.expectEqual(@as(u32, 2), counts.active);
+
+    // Duplicate ids (dynamic or static) are rejected.
+    try std.testing.expectError(error.AlreadyPresent, supervisor.startDynamicChild(node, sup, dyn_spec, 1000));
+    var dup_args = Counter.Args{ .start = 9 };
+    var dup_spec = supervisor.ChildSpec.worker(Counter, &dup_args);
+    dup_spec.id = "static";
+    try std.testing.expectError(error.AlreadyPresent, supervisor.startDynamicChild(node, sup, dup_spec, 1000));
+
+    // Synchronous terminate: child is dead before the call returns.
+    try supervisor.terminateChildById(node, sup, "dyn", 1000);
+    try std.testing.expect(!node.isAlive(d1));
+    const infos2 = try childInfos(sup);
+    defer freeChildInfos(infos2);
+    const dinfo2 = findChild(infos2, "dyn").?;
+    try std.testing.expect(dinfo2.pid == null);
+    try std.testing.expect(!dinfo2.active);
+    try std.testing.expectError(error.NotFound, supervisor.terminateChildById(node, sup, "dyn", 1000));
+
+    const d2 = try supervisor.restartChild(node, sup, "dyn", 1000);
+    try std.testing.expect(!d2.eql(d1));
+    try std.testing.expectEqual(@as(i64, 5), try CounterSrv.call(node, d2, .get, 1000));
+    try std.testing.expectError(error.Running, supervisor.restartChild(node, sup, "dyn", 1000));
+    try std.testing.expectError(error.Running, supervisor.deleteChild(node, sup, "dyn", 1000));
+
+    try supervisor.terminateChildById(node, sup, "dyn", 1000);
+    try std.testing.expect(!node.isAlive(d2));
+    try supervisor.deleteChild(node, sup, "dyn", 1000);
+    try std.testing.expectError(error.NotFound, supervisor.deleteChild(node, sup, "dyn", 1000));
+    try std.testing.expectError(error.NotFound, supervisor.restartChild(node, sup, "dyn", 1000));
+
+    // Static specs can also be terminated and deleted.
+    try supervisor.terminateChildById(node, sup, "static", 1000);
+    try supervisor.deleteChild(node, sup, "static", 1000);
+    const counts2 = try supervisor.countChildren(sup, 1000);
+    try std.testing.expectEqual(@as(u32, 0), counts2.specs);
+    try std.testing.expectEqual(@as(u32, 0), counts2.active);
+
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}
+
+test "supervisor: dynamic by-id API rejects simple_one_for_one" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-dyn-sofo");
+    defer node.deinit();
+
+    var a = Counter.Args{ .start = 0 };
+    var tpl = supervisor.ChildSpec.worker(Counter, &a);
+    tpl.id = "tpl";
+    const children = [_]supervisor.ChildSpec{tpl};
+    const spec = supervisor.Spec{ .strategy = .simple_one_for_one, .children = &children };
+    const sup = try supervisor.Sup.start(node, spec, .{});
+
+    var da = Counter.Args{ .start = 3 };
+    var ds = supervisor.ChildSpec.worker(Counter, &da);
+    ds.id = "dyn";
+    try std.testing.expectError(error.NotSupported, supervisor.startDynamicChild(node, sup, ds, 1000));
+    const d = try supervisor.startChild(node, sup, 1000);
+    try std.testing.expectError(error.NotSupported, supervisor.terminateChildById(node, sup, "tpl", 1000));
+    try std.testing.expectError(error.NotSupported, supervisor.restartChild(node, sup, "tpl", 1000));
+    try std.testing.expectError(error.NotSupported, supervisor.deleteChild(node, sup, "tpl", 1000));
+    try supervisor.terminateChild(sup, d, 1000);
+    try std.testing.expect(!node.isAlive(d));
+
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}
+
+test "supervisor: dynamic children respect one_for_all and rest_for_one" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-dyn-strategies");
+    defer node.deinit();
+
+    // one_for_all: static + dynamic; crashing dynamic restarts both.
+    {
+        var a1 = Counter.Args{ .start = 1 };
+        var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+        c1.id = "s1";
+        const children = [_]supervisor.ChildSpec{c1};
+        const spec = supervisor.Spec{ .strategy = .one_for_all, .children = &children };
+        const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_afa" });
+
+        var a2 = Counter.Args{ .start = 2 };
+        var dspec = supervisor.ChildSpec.worker(Counter, &a2);
+        dspec.id = "d1";
+        const d1 = try supervisor.startDynamicChild(node, sup, dspec, 1000);
+        const s1 = childPidNow(sup, "s1").?;
+
+        _ = CounterSrv.call(node, d1, .crash, 1000) catch {};
+        waitDead(node, d1);
+        const d1_new = waitChildPid(node, sup, "d1", d1) orelse return error.TestUnexpectedResult;
+        const s1_new = waitChildPid(node, sup, "s1", s1) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!d1_new.eql(d1));
+        try std.testing.expect(!s1_new.eql(s1));
+
+        // A paused dynamic child is not restarted when a sibling fails.
+        try supervisor.terminateChildById(node, sup, "d1", 1000);
+        _ = CounterSrv.call(node, s1_new, .crash, 1000) catch {};
+        waitDead(node, s1_new);
+        const s1_new2 = waitChildPid(node, sup, "s1", s1_new) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!s1_new2.eql(s1_new));
+        sleepMs(20);
+        try std.testing.expect(childPidNow(sup, "d1") == null);
+
+        node.stop(sup, ExitReason.shutdown);
+        waitDead(node, sup);
+        waitDead(node, s1_new2);
+    }
+
+    // rest_for_one: dynamic child is last, so crashing it restarts only it;
+    // crashing the first static child restarts everything after it.
+    {
+        var a1 = Counter.Args{ .start = 1 };
+        var c1 = supervisor.ChildSpec.worker(Counter, &a1);
+        c1.id = "s1";
+        var a2 = Counter.Args{ .start = 2 };
+        var c2 = supervisor.ChildSpec.worker(Counter, &a2);
+        c2.id = "s2";
+        const children = [_]supervisor.ChildSpec{ c1, c2 };
+        const spec = supervisor.Spec{ .strategy = .rest_for_one, .children = &children };
+        const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_rfo" });
+
+        var a3 = Counter.Args{ .start = 3 };
+        var dspec = supervisor.ChildSpec.worker(Counter, &a3);
+        dspec.id = "d1";
+        const d1 = try supervisor.startDynamicChild(node, sup, dspec, 1000);
+        const s1 = childPidNow(sup, "s1").?;
+        const s2 = childPidNow(sup, "s2").?;
+
+        _ = CounterSrv.call(node, d1, .crash, 1000) catch {};
+        waitDead(node, d1);
+        const d1_new = waitChildPid(node, sup, "d1", d1) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!d1_new.eql(d1));
+        try std.testing.expect(node.isAlive(s1));
+        try std.testing.expect(node.isAlive(s2));
+
+        _ = CounterSrv.call(node, s1, .crash, 1000) catch {};
+        waitDead(node, s1);
+        const s1_new = waitChildPid(node, sup, "s1", s1) orelse return error.TestUnexpectedResult;
+        const s2_new = waitChildPid(node, sup, "s2", s2) orelse return error.TestUnexpectedResult;
+        const d1_new2 = waitChildPid(node, sup, "d1", d1_new) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!s1_new.eql(s1));
+        try std.testing.expect(!s2_new.eql(s2));
+        try std.testing.expect(!d1_new2.eql(d1_new));
+
+        node.stop(sup, ExitReason.shutdown);
+        waitDead(node, sup);
+        waitDead(node, s1_new);
+        waitDead(node, s2_new);
+        waitDead(node, d1_new2);
+    }
+}
+
+test "supervisor: enforced shutdown waits shutdown_ms then kills unresponsive child" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-shutdown-kill");
+    defer node.deinit();
+
+    var shared = SlowWorker.Shared{};
+    var args = SlowWorker.Args{ .shared = &shared };
+    var c = supervisor.ChildSpec.worker(SlowWorker, &args);
+    c.id = "slow";
+    c.shutdown_ms = 5;
+    const children = [_]supervisor.ChildSpec{c};
+    const spec = supervisor.Spec{ .strategy = .one_for_one, .children = &children };
+    const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_kill" });
+    const p = childPidNow(sup, "slow").?;
+
+    try std.testing.expect(SlowWorkerSrv.cast(node, p, .{ .work_ms = 80 }));
+    var spins: usize = 0;
+    while (!shared.started.load(.acquire) and spins < 2000) : (spins += 1) sleepMs(1);
+    try std.testing.expect(shared.started.load(.acquire));
+
+    const t0 = std.Io.Timestamp.now(node.io, .awake).nanoseconds;
+    try supervisor.terminateChildById(node, sup, "slow", 3000);
+    const elapsed_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(node.io, .awake).nanoseconds - t0, 1_000_000));
+    // The worker was inside a cooperative callback longer than shutdown_ms,
+    // so the supervisor waited the timeout and then killed it.
+    try std.testing.expect(!node.isAlive(p));
+    try std.testing.expect(elapsed_ms >= 5);
+    try std.testing.expect(elapsed_ms < 2000);
+
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}
+
+fn waitWatchKind(node: *Node, watcher_pid: Pid, target: Pid, expected_downs: u32) !?ExitReason.Kind {
+    const WatcherSrv = gen_server.Server(Watcher);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const rep = WatcherSrv.call(node, watcher_pid, .report, 1000) catch {
+            sleepMs(1);
+            continue;
+        };
+        defer otp.edf.deinit(Watcher.Reply, std.testing.allocator, rep);
+        if (rep.downs >= expected_downs) {
+            if (!rep.from.eql(target)) return null;
+            return rep.kind;
+        }
+        sleepMs(1);
+    }
+    return null;
+}
+
+test "supervisor: auto_shutdown any_significant and all_significant" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sup-autoshutdown");
+    defer node.deinit();
+    const WatcherSrv = gen_server.Server(Watcher);
+
+    // any_significant: restarted significant child keeps supervisor alive;
+    // terminating it stops the supervisor with reason shutdown.
+    {
+        const watcher = try WatcherSrv.start(node, {}, .{});
+        var a1 = Counter.Args{ .start = 1 };
+        var sig = supervisor.ChildSpec.worker(Counter, &a1);
+        sig.id = "sig";
+        sig.significant = true;
+        var a2 = Counter.Args{ .start = 2 };
+        var other = supervisor.ChildSpec.worker(Counter, &a2);
+        other.id = "other";
+        const children = [_]supervisor.ChildSpec{ sig, other };
+        const spec = supervisor.Spec{
+            .strategy = .one_for_one,
+            .auto_shutdown = .any_significant,
+            .children = &children,
+        };
+        const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_any" });
+        _ = node.monitor(watcher, sup);
+        const sig_pid = childPidNow(sup, "sig").?;
+        const other_pid = childPidNow(sup, "other").?;
+
+        _ = CounterSrv.call(node, sig_pid, .crash, 1000) catch {};
+        waitDead(node, sig_pid);
+        const sig_new = waitChildPid(node, sup, "sig", sig_pid) orelse return error.TestUnexpectedResult;
+        sleepMs(20);
+        try std.testing.expect(node.isAlive(sup));
+        try std.testing.expect(node.isAlive(sig_new));
+
+        try supervisor.terminateChildById(node, sup, "sig", 1000);
+        waitDead(node, sup);
+        try std.testing.expect(!node.isAlive(sup));
+        try std.testing.expect(!node.isAlive(other_pid));
+        try std.testing.expectEqual(ExitReason.Kind.shutdown, (try waitWatchKind(node, watcher, sup, 1)) orelse return error.TestUnexpectedResult);
+        node.stop(watcher, ExitReason.shutdown);
+        waitDead(node, watcher);
+    }
+
+    // all_significant: shutdown only after the last live significant child
+    // terminates without being restarted.
+    {
+        const watcher = try WatcherSrv.start(node, {}, .{});
+        var a1 = Counter.Args{ .start = 1 };
+        var sig1 = supervisor.ChildSpec.worker(Counter, &a1);
+        sig1.id = "sig1";
+        sig1.significant = true;
+        var a2 = Counter.Args{ .start = 2 };
+        var sig2 = supervisor.ChildSpec.worker(Counter, &a2);
+        sig2.id = "sig2";
+        sig2.significant = true;
+        var a3 = Counter.Args{ .start = 3 };
+        var other = supervisor.ChildSpec.worker(Counter, &a3);
+        other.id = "other";
+        const children = [_]supervisor.ChildSpec{ sig1, sig2, other };
+        const spec = supervisor.Spec{
+            .strategy = .one_for_one,
+            .auto_shutdown = .all_significant,
+            .children = &children,
+        };
+        const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_all" });
+        _ = node.monitor(watcher, sup);
+        const sig1_pid = childPidNow(sup, "sig1").?;
+        const sig2_pid = childPidNow(sup, "sig2").?;
+        const other_pid = childPidNow(sup, "other").?;
+
+        // Restarted significant child does not shut down the supervisor.
+        _ = CounterSrv.call(node, sig1_pid, .crash, 1000) catch {};
+        waitDead(node, sig1_pid);
+        _ = waitChildPid(node, sup, "sig1", sig1_pid) orelse return error.TestUnexpectedResult;
+        sleepMs(20);
+        try std.testing.expect(node.isAlive(sup));
+
+        // Terminating one significant child leaves the other alive.
+        try supervisor.terminateChildById(node, sup, "sig1", 1000);
+        sleepMs(20);
+        try std.testing.expect(node.isAlive(sup));
+        try std.testing.expect(node.isAlive(sig2_pid));
+
+        // Terminating the last live significant child shuts the supervisor down.
+        try supervisor.terminateChildById(node, sup, "sig2", 1000);
+        waitDead(node, sup);
+        try std.testing.expect(!node.isAlive(sup));
+        try std.testing.expect(!node.isAlive(other_pid));
+        try std.testing.expectEqual(ExitReason.Kind.shutdown, (try waitWatchKind(node, watcher, sup, 1)) orelse return error.TestUnexpectedResult);
+        node.stop(watcher, ExitReason.shutdown);
+        waitDead(node, watcher);
+    }
+
+    // A significant child that crashes and is not restarted triggers shutdown
+    // with reason `shutdown` (not restart-intensity).
+    {
+        const watcher = try WatcherSrv.start(node, {}, .{});
+        var a1 = Counter.Args{ .start = 1 };
+        var sig = supervisor.ChildSpec.worker(Counter, &a1);
+        sig.id = "sig_tmp";
+        sig.significant = true;
+        sig.restart = .temporary;
+        var a2 = Counter.Args{ .start = 2 };
+        var other = supervisor.ChildSpec.worker(Counter, &a2);
+        other.id = "other_tmp";
+        const children = [_]supervisor.ChildSpec{ sig, other };
+        const spec = supervisor.Spec{
+            .strategy = .one_for_one,
+            .auto_shutdown = .any_significant,
+            .children = &children,
+        };
+        const sup = try supervisor.Sup.start(node, spec, .{ .name = "sup_crash" });
+        _ = node.monitor(watcher, sup);
+        const sig_pid = childPidNow(sup, "sig_tmp").?;
+        const other_pid = childPidNow(sup, "other_tmp").?;
+
+        _ = CounterSrv.call(node, sig_pid, .crash, 1000) catch {};
+        waitDead(node, sig_pid);
+        waitDead(node, sup);
+        try std.testing.expect(!node.isAlive(sup));
+        try std.testing.expect(!node.isAlive(other_pid));
+        try std.testing.expectEqual(ExitReason.Kind.shutdown, (try waitWatchKind(node, watcher, sup, 1)) orelse return error.TestUnexpectedResult);
+        node.stop(watcher, ExitReason.shutdown);
+        waitDead(node, watcher);
     }
 }
 
