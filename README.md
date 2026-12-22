@@ -10,6 +10,7 @@ src/
   edf.zig          EDF v1 binary codec (reflection-based encode/decode/deinit)
   runtime.zig      Node: process table, mailbox, calls/replies, links, monitors
   gen_server.zig   gen_server behaviour (typed over State/Request/Msg/Reply)
+  gen_statem.zig   gen_statem behaviour (states, events, timeouts, enter/terminate)
   supervisor.zig   one_for_one / one_for_all / rest_for_one / simple_one_for_one,
                    restart types, restart intensity, which_children API
   application.zig  application controller: ensure_all_started, deps, env,
@@ -94,7 +95,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 59 tests: edf, gen_server, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
+zig build test    # 64 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
 zig build run     # examples/demo.zig
 ```
 
@@ -213,6 +214,9 @@ zig build run-tour-04   # two nodes: remote call/send by name, immediate failure
 - `04_network` — the same app on a `runner` node and a client node calling
   and sending by registered name over `dist`; after the runner goes away,
   sends fail immediately and calls return `NoProcess` after microseconds.
+- `05_gen_statem` — a typed traffic-light state machine with `enter`/
+  `terminate` callbacks, `state_timeout` phase changes and an `event_timeout`
+  `hurry` command.
 
 `gen_server` behaviours may declare `init_ctx(alloc, ctx, args) !State`
 instead of `init(alloc, args)` to get a process `Context` during start (used

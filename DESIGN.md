@@ -8,6 +8,7 @@
 | mailbox, selective receive                   | per-process FIFO queue (`ArrayList(Envelope)`)   |
 | `gen_server` (`ProcessBehavior`/`act.Actor`) | `gen_server.Server(Impl)` typed behaviour vtable |
 | `gen_server:call/3`, `cast/2`, `reply/2`     | `Server.call/cast`, `runtime.reply`              |
+| `gen_statem` states/events/timeouts          | `gen_statem.Machine(Impl)` typed `Event`/`Action`, state & event timeouts, `enter`/`terminate` |
 | `link/1`, `monitor/2`, `demonitor/1`         | `Node.link/monitor/demonitor`                    |
 | supervisor strategies, intensity             | `supervisor.Sup`, `Spec`, `ChildSpec.worker/supervisor` |
 | `application` controller, `ensure_all_started` | `application.ensureAllStarted`, `App`, `Controller` |

@@ -5,6 +5,7 @@ pub const metrics = @import("metrics.zig");
 pub const runtime = @import("runtime.zig");
 pub const events = @import("events.zig");
 pub const gen_server = @import("gen_server.zig");
+pub const gen_statem = @import("gen_statem.zig");
 pub const supervisor = @import("supervisor.zig");
 pub const application = @import("application.zig");
 pub const dist = @import("dist.zig");

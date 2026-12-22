@@ -3,6 +3,7 @@ const otp = @import("otpz");
 
 const runtime = otp.runtime;
 const gen_server = otp.gen_server;
+const gen_statem = otp.gen_statem;
 const Node = runtime.Node;
 const Pid = otp.Pid;
 const ExitReason = otp.ExitReason;
@@ -3822,4 +3823,541 @@ test "observer: Server.start/deinit lifecycle under testing allocator" {
         const srv = try otp.observer.Server.start(node, .{ .listen = "127.0.0.1:49430" });
         srv.deinit();
     }
+}
+
+// ---------------------------------------------------------------------------
+// gen_statem
+// ---------------------------------------------------------------------------
+
+const TrafficShared = struct {
+    terminated: std.atomic.Value(u32) = .init(0),
+    deinited: std.atomic.Value(u32) = .init(0),
+    last_kind: std.atomic.Value(u8) = .init(0),
+};
+
+const Traffic = struct {
+    pub const StateName = enum { red, green, yellow };
+    pub const State = struct {
+        shared: *TrafficShared,
+        scratch: []u8,
+        enters: u32 = 0,
+        transitions: u32 = 0,
+        state_timeouts: u32 = 0,
+        event_timeouts: u32 = 0,
+        casts: u32 = 0,
+        infos: u32 = 0,
+        continues: u32 = 0,
+        last_info: i64 = 0,
+    };
+    pub const Args = *TrafficShared;
+    pub const Request = union(enum) {
+        next,
+        get,
+        arm_state: u32,
+        arm_event: u32,
+        cancel_state,
+        kick_continue,
+        stop_now,
+        crash,
+    };
+    pub const Msg = union(enum) { bump: i64, poke };
+    pub const Reply = struct {
+        state: StateName,
+        enters: u32,
+        transitions: u32,
+        state_timeouts: u32,
+        event_timeouts: u32,
+        casts: u32,
+        infos: u32,
+        continues: u32,
+        last_info: i64,
+    };
+    pub const initial_state: StateName = .red;
+
+    fn snapshot(state: StateName, data: *const State) Reply {
+        return .{
+            .state = state,
+            .enters = data.enters,
+            .transitions = data.transitions,
+            .state_timeouts = data.state_timeouts,
+            .event_timeouts = data.event_timeouts,
+            .casts = data.casts,
+            .infos = data.infos,
+            .continues = data.continues,
+            .last_info = data.last_info,
+        };
+    }
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        const scratch = try alloc.alloc(u8, 8);
+        return .{ .shared = args, .scratch = scratch };
+    }
+
+    pub fn enter(state: StateName, old: ?StateName, data: *State, ctx: *gen_statem.Context) !void {
+        _ = state;
+        _ = ctx;
+        data.enters += 1;
+        if (old != null) data.transitions += 1;
+    }
+
+    pub fn deinit(state: *State, alloc: std.mem.Allocator) void {
+        alloc.free(state.scratch);
+        _ = state.shared.deinited.fetchAdd(1, .monotonic);
+    }
+
+    pub fn terminate(state_name: StateName, state: *State, reason: ExitReason) void {
+        _ = state_name;
+        state.shared.last_kind.store(@backingInt(reason.kind), .release);
+        _ = state.shared.terminated.fetchAdd(1, .monotonic);
+    }
+
+    pub fn handle_continue(state: StateName, data: *State, ctx: *gen_statem.Context) !gen_statem.Action(StateName, Reply) {
+        _ = state;
+        _ = ctx;
+        data.continues += 1;
+        if (data.continues < 2) return .{ .continue_ = true };
+        return .{};
+    }
+
+    pub fn handle_event(state: StateName, data: *State, ctx: *gen_statem.Context, event: gen_statem.Event(@This())) !gen_statem.Action(StateName, Reply) {
+        _ = ctx;
+        switch (event) {
+            .call => |c| switch (c.request) {
+                .next => {
+                    const next: StateName = switch (state) {
+                        .red => .green,
+                        .green => .yellow,
+                        .yellow => .red,
+                    };
+                    return .{ .state = next, .reply = snapshot(next, data) };
+                },
+                .get => return .{ .reply = snapshot(state, data) },
+                .arm_state => |ms| return .{ .state_timeout_ms = ms, .reply = snapshot(state, data) },
+                .arm_event => |ms| return .{ .event_timeout_ms = ms, .reply = snapshot(state, data) },
+                .cancel_state => return .{ .state_timeout_ms = 0, .reply = snapshot(state, data) },
+                .kick_continue => return .{ .continue_ = true, .reply = snapshot(state, data) },
+                .stop_now => return .{ .stop = .normal, .reply = snapshot(state, data) },
+                .crash => return error.Boom,
+            },
+            .cast => |m| switch (m) {
+                .bump => |v| {
+                    data.casts += 1;
+                    data.last_info = v;
+                },
+                .poke => data.casts += 1,
+            },
+            .info => |i| switch (i.msg) {
+                .bump => |v| {
+                    data.infos += 1;
+                    data.last_info = v;
+                },
+                .poke => data.infos += 1,
+            },
+            .down => return .{},
+            .exit => return .{},
+            .state_timeout => {
+                data.state_timeouts += 1;
+                const next: StateName = switch (state) {
+                    .red => .green,
+                    .green => .yellow,
+                    .yellow => .red,
+                };
+                return .{ .state = next };
+            },
+            .event_timeout => {
+                data.event_timeouts += 1;
+                return .{};
+            },
+            .continue_ => {
+                data.continues += 1;
+                return .{};
+            },
+        }
+        return .{};
+    }
+};
+const TrafficMachine = gen_statem.Machine(Traffic);
+
+test "gen_statem: transitions, enter, casts, infos, continue and stop" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-basic");
+    defer node.deinit();
+
+    var shared = TrafficShared{};
+    const pid = try TrafficMachine.start(node, &shared, .{ .name = "traffic" });
+    try std.testing.expect(node.whereis("traffic") != null);
+
+    var r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(Traffic.StateName.red, r.state);
+    try std.testing.expectEqual(@as(u32, 1), r.enters);
+    try std.testing.expectEqual(@as(u32, 0), r.transitions);
+
+    r = try TrafficMachine.call(node, pid, .next, 1000);
+    try std.testing.expectEqual(Traffic.StateName.green, r.state);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 2), r.enters);
+    try std.testing.expectEqual(@as(u32, 1), r.transitions);
+
+    r = try TrafficMachine.call(node, pid, .next, 1000);
+    try std.testing.expectEqual(Traffic.StateName.yellow, r.state);
+    r = try TrafficMachine.call(node, pid, .next, 1000);
+    try std.testing.expectEqual(Traffic.StateName.red, r.state);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 4), r.enters);
+    try std.testing.expectEqual(@as(u32, 3), r.transitions);
+
+    const bump: Traffic.Msg = .{ .bump = 5 };
+    try std.testing.expect(TrafficMachine.cast(node, pid, bump));
+    const bump2: Traffic.Msg = .{ .bump = 9 };
+    try std.testing.expect(TrafficMachine.sendMsg(node, pid, bump2));
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 1), r.casts);
+    try std.testing.expectEqual(@as(u32, 1), r.infos);
+    try std.testing.expectEqual(@as(i64, 9), r.last_info);
+
+    r = try TrafficMachine.call(node, pid, .kick_continue, 1000);
+    try std.testing.expectEqual(@as(u32, 0), r.continues);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 2), r.continues);
+
+    r = try TrafficMachine.call(node, pid, .stop_now, 1000);
+    try std.testing.expectEqual(Traffic.StateName.red, r.state);
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+    try std.testing.expectEqual(@as(u32, 1), shared.terminated.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), shared.deinited.load(.acquire));
+    try std.testing.expectEqual(@as(u8, @backingInt(ExitReason.Kind.normal)), shared.last_kind.load(.acquire));
+    try std.testing.expect(node.whereis("traffic") == null);
+
+    // A crash in a handler propagates to terminate/deinit with reason crash.
+    var shared2 = TrafficShared{};
+    const doomed = try TrafficMachine.start(node, &shared2, .{});
+    try std.testing.expectError(error.NoProcess, TrafficMachine.call(node, doomed, .crash, 1000));
+    waitDead(node, doomed);
+    try std.testing.expectEqual(@as(u32, 1), shared2.terminated.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), shared2.deinited.load(.acquire));
+    try std.testing.expectEqual(@as(u8, @backingInt(ExitReason.Kind.crash)), shared2.last_kind.load(.acquire));
+}
+
+test "gen_statem: state and event timeouts fire, cancel and rearm" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-timeouts");
+    defer node.deinit();
+
+    var shared = TrafficShared{};
+    const pid = try TrafficMachine.start(node, &shared, .{});
+    const StateName = Traffic.StateName;
+
+    // State timeout fires and transitions red -> green.
+    var r = try TrafficMachine.call(node, pid, .{ .arm_state = 20 }, 1000);
+    try std.testing.expectEqual(StateName.red, r.state);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        r = try TrafficMachine.call(node, pid, .get, 1000);
+        if (r.state_timeouts >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), r.state_timeouts);
+    try std.testing.expectEqual(StateName.green, r.state);
+
+    // State change cancels a pending state timeout.
+    _ = try TrafficMachine.call(node, pid, .{ .arm_state = 200 }, 1000);
+    r = try TrafficMachine.call(node, pid, .next, 1000);
+    try std.testing.expectEqual(StateName.yellow, r.state);
+    sleepMs(60);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 1), r.state_timeouts);
+    try std.testing.expectEqual(StateName.yellow, r.state);
+
+    // Explicit cancellation with 0 prevents firing.
+    _ = try TrafficMachine.call(node, pid, .{ .arm_state = 200 }, 1000);
+    r = try TrafficMachine.call(node, pid, .cancel_state, 1000);
+    sleepMs(60);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 1), r.state_timeouts);
+
+    // Event timeout fires without changing state. No calls while it is
+    // pending: any event, including a call, cancels an event timeout.
+    r = try TrafficMachine.call(node, pid, .{ .arm_event = 20 }, 1000);
+    try std.testing.expectEqual(StateName.yellow, r.state);
+    sleepMs(100);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 1), r.event_timeouts);
+    try std.testing.expectEqual(StateName.yellow, r.state);
+
+    // Any event cancels a pending event timeout.
+    _ = try TrafficMachine.call(node, pid, .{ .arm_event = 150 }, 1000);
+    _ = try TrafficMachine.call(node, pid, .get, 1000);
+    sleepMs(210);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 1), r.event_timeouts);
+
+    // ... and it can be armed again.
+    _ = try TrafficMachine.call(node, pid, .{ .arm_event = 20 }, 1000);
+    sleepMs(100);
+    r = try TrafficMachine.call(node, pid, .get, 1000);
+    try std.testing.expectEqual(@as(u32, 2), r.event_timeouts);
+
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+}
+
+const DeferredMachineImpl = struct {
+    pub const StateName = enum { waiting, done };
+    pub const State = struct {
+        from: Pid = Pid.zero,
+        ref: otp.Ref = 0,
+        value: i64 = 0,
+        continues: u32 = 0,
+    };
+    pub const Request = union(enum) { ask: i64, finish: i64, get, pending, kick, continues };
+    pub const Msg = void;
+    pub const Reply = i64;
+    pub const initial_state: StateName = .waiting;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_event(state: StateName, data: *State, ctx: *gen_statem.Context, event: gen_statem.Event(@This())) !gen_statem.Action(StateName, Reply) {
+        _ = state;
+        switch (event) {
+            .call => |c| switch (c.request) {
+                .ask => |v| {
+                    data.from = c.from;
+                    data.ref = c.ref;
+                    data.value = v;
+                    return .{ .state = .waiting };
+                },
+                .finish => |v| {
+                    if (data.ref != 0) {
+                        _ = ctx.replyTo(data.from, data.ref, data.value + v);
+                        data.ref = 0;
+                    }
+                    return .{ .state = .done, .reply = v };
+                },
+                .get => return .{ .reply = data.value },
+                .pending => return .{ .reply = if (data.ref != 0) 1 else 0 },
+                .kick => return .{ .continue_ = true, .reply = 0 },
+                .continues => return .{ .reply = @intCast(data.continues) },
+            },
+            .cast => return .{},
+            .info => return .{},
+            .down => return .{},
+            .exit => return .{},
+            .state_timeout => return .{},
+            .event_timeout => return .{},
+            .continue_ => {
+                data.continues += 1;
+                return .{};
+            },
+        }
+        return .{};
+    }
+};
+const DeferredMachine = gen_statem.Machine(DeferredMachineImpl);
+
+const DeferredAskResult = struct {
+    value: i64 = 0,
+    err: ?anyerror = null,
+};
+const DeferredAskJob = struct {
+    node: *Node,
+    pid: Pid,
+    res: *DeferredAskResult,
+    fn run(job: DeferredAskJob) void {
+        job.res.value = DeferredMachine.call(job.node, job.pid, .{ .ask = 5 }, 1000) catch |err| {
+            job.res.err = err;
+            return;
+        };
+    }
+};
+
+test "gen_statem: deferred reply, caller timeout, late reply and continue event" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-deferred");
+    defer node.deinit();
+
+    const pid = try DeferredMachine.start(node, {}, .{ .name = "deferred-gs" });
+
+    var res = DeferredAskResult{};
+    const t = try std.Thread.spawn(.{ .allocator = ta, .stack_size = 1024 * 1024 }, DeferredAskJob.run, .{DeferredAskJob{ .node = node, .pid = pid, .res = &res }});
+
+    // Wait until the ask call is pending, then complete it with a second call.
+    const pending_ok = blk: {
+        var i: usize = 0;
+        while (i < 2000) : (i += 1) {
+            const p = DeferredMachine.call(node, pid, .pending, 1000) catch break :blk false;
+            if (p == 1) break :blk true;
+            sleepMs(1);
+        }
+        break :blk false;
+    };
+    var finish_reply: ?i64 = null;
+    if (pending_ok) {
+        const fin: DeferredMachineImpl.Request = .{ .finish = 37 };
+        finish_reply = DeferredMachine.call(node, pid, fin, 1000) catch null;
+    }
+    t.join();
+    try std.testing.expect(pending_ok);
+    try std.testing.expect(res.err == null);
+    try std.testing.expectEqual(@as(i64, 42), res.value);
+    try std.testing.expectEqual(@as(?i64, 37), finish_reply);
+
+    // Caller-side timeout: the machine stays alive and the late reply is
+    // dropped when a stale ref is answered.
+    const ask_timeout: DeferredMachineImpl.Request = .{ .ask = 99 };
+    try std.testing.expectError(error.Timeout, DeferredMachine.call(node, pid, ask_timeout, 20));
+    try std.testing.expectEqual(@as(i64, 99), try DeferredMachine.call(node, pid, .get, 1000));
+    const stale_fin: DeferredMachineImpl.Request = .{ .finish = 1 };
+    try std.testing.expectEqual(@as(i64, 1), try DeferredMachine.call(node, pid, stale_fin, 1000));
+    try std.testing.expectEqual(@as(i64, 99), try DeferredMachine.call(node, pid, .get, 1000));
+
+    // Without a handle_continue callback, `.continue_` is delivered as an event.
+    try std.testing.expectEqual(@as(i64, 0), try DeferredMachine.call(node, pid, .kick, 1000));
+    try std.testing.expectEqual(@as(i64, 1), try DeferredMachine.call(node, pid, .continues, 1000));
+
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+}
+
+const Subscriber = struct {
+    pub const StateName = enum { watching };
+    pub const State = struct {
+        victim: Pid = Pid.zero,
+        downs: u32 = 0,
+        exits: u32 = 0,
+        last_from: Pid = Pid.zero,
+        last_down_kind: u8 = 0,
+        last_exit_kind: u8 = 0,
+    };
+    pub const Args = Pid;
+    pub const Request = union(enum) { stats };
+    pub const Reply = struct {
+        downs: u32,
+        exits: u32,
+        last_from: Pid,
+        last_down_kind: u8,
+        last_exit_kind: u8,
+    };
+    pub const initial_state: StateName = .watching;
+
+    pub fn init_ctx(alloc: std.mem.Allocator, ctx: *gen_statem.Context, victim: Args) !State {
+        _ = alloc;
+        ctx.link(victim);
+        _ = ctx.monitor(victim);
+        return .{ .victim = victim };
+    }
+
+    pub fn handle_event(state: StateName, data: *State, ctx: *gen_statem.Context, event: gen_statem.Event(@This())) !gen_statem.Action(StateName, Reply) {
+        _ = state;
+        _ = ctx;
+        switch (event) {
+            .call => |c| switch (c.request) {
+                .stats => return .{ .reply = .{
+                    .downs = data.downs,
+                    .exits = data.exits,
+                    .last_from = data.last_from,
+                    .last_down_kind = data.last_down_kind,
+                    .last_exit_kind = data.last_exit_kind,
+                } },
+            },
+            .down => |d| {
+                data.downs += 1;
+                data.last_from = d.from;
+                data.last_down_kind = @backingInt(d.reason.kind);
+                return .{};
+            },
+            .exit => |e| {
+                data.exits += 1;
+                data.last_from = e.from;
+                data.last_exit_kind = @backingInt(e.reason.kind);
+                return .{};
+            },
+            .cast => return .{},
+            .info => return .{},
+            .state_timeout => return .{},
+            .event_timeout => return .{},
+            .continue_ => return .{},
+        }
+        return .{};
+    }
+};
+const SubscriberMachine = gen_statem.Machine(Subscriber);
+
+test "gen_statem: down and exit events via monitor and trap_exit" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-exits");
+    defer node.deinit();
+
+    const victim = try CounterSrv.start(node, .{ .start = 0 }, .{});
+    const watcher = try SubscriberMachine.start(node, victim, .{ .trap_exit = true });
+
+    try std.testing.expectError(error.NoProcess, CounterSrv.call(node, victim, .crash, 1000));
+    waitDead(node, victim);
+
+    const crash_kind: u8 = @backingInt(ExitReason.Kind.crash);
+    var i: usize = 0;
+    var stats = Subscriber.Reply{ .downs = 0, .exits = 0, .last_from = Pid.zero, .last_down_kind = 0, .last_exit_kind = 0 };
+    while (i < 2000) : (i += 1) {
+        stats = try SubscriberMachine.call(node, watcher, .stats, 1000);
+        if (stats.downs >= 1 and stats.exits >= 1) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), stats.downs);
+    try std.testing.expectEqual(@as(u32, 1), stats.exits);
+    try std.testing.expect(stats.last_from.eql(victim));
+    try std.testing.expectEqual(crash_kind, stats.last_down_kind);
+    try std.testing.expectEqual(crash_kind, stats.last_exit_kind);
+
+    node.stop(watcher, ExitReason.shutdown);
+    waitDead(node, watcher);
+}
+
+const BadInitShared = struct {
+    touched: std.atomic.Value(bool) = .init(false),
+};
+
+const BadInitMachineImpl = struct {
+    pub const StateName = enum { only };
+    pub const State = struct { shared: *BadInitShared };
+    pub const Args = *BadInitShared;
+    pub const initial_state: StateName = .only;
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        _ = args;
+        return error.InitFailed;
+    }
+    pub fn terminate(state_name: StateName, state: *State, reason: ExitReason) void {
+        _ = state_name;
+        _ = reason;
+        state.shared.touched.store(true, .release);
+    }
+    pub fn deinit(state: *State, alloc: std.mem.Allocator) void {
+        _ = alloc;
+        state.shared.touched.store(true, .release);
+    }
+    pub fn handle_event(state: StateName, data: *State, ctx: *gen_statem.Context, event: gen_statem.Event(@This())) !gen_statem.Action(StateName, void) {
+        _ = state;
+        _ = data;
+        _ = ctx;
+        _ = event;
+        return .{};
+    }
+};
+const BadInitMachine = gen_statem.Machine(BadInitMachineImpl);
+
+test "gen_statem: failed init skips terminate and deinit" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-gs-init-fail");
+    defer node.deinit();
+
+    var shared = BadInitShared{};
+    const pid = try BadInitMachine.start(node, &shared, .{ .name = "bad-gs-init" });
+    waitDead(node, pid);
+    try std.testing.expect(!node.isAlive(pid));
+    try std.testing.expect(!shared.touched.load(.acquire));
 }

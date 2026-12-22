@@ -37,7 +37,196 @@ and a lazy slab stack pool plus chunked `Proc` allocator with a higher default
 `max_procs` (262,144) and per-spawn stack sizes have landed, including a
 100k idle-process `bench-memusage --procs 100000 --stack-bytes 4096` run.
 v0.1.0 runtime foundations are complete; tracing, profilers and Prometheus
-exposition remain for v0.5.0.
+exposition remain for v0.5.0. v0.2.0 Phase 1 (`src/gen_statem.zig`) is
+implemented and tested (typed states/events, enter/terminate callbacks,
+state/event timeouts, continue, deferred replies); Phases 2-5 below remain.
+
+## Next milestone design — v0.2.0 Behaviours & supervision
+
+v0.1.0 runtime foundations are complete and the v0.5.0 observer/introspection
+slice is in place. The next milestone is **v0.2.0**, implemented in four
+independently testable phases followed by integration/docs. Order matters:
+`gen_statem` first, then dynamic supervision (included applications and `sys`
+status depend on it), application lifecycle, and finally the `sys` protocol
+(which touches the scheduler).
+
+### Phase 1 — `gen_statem` (`src/gen_statem.zig`)
+
+Mirror the `gen_server.Server(Impl)` pattern with `gen_statem.Machine(Impl)`
+declaration type:
+
+```zig
+pub const StateName = enum { idle, busy };
+pub const State = struct { /* data */ };
+pub const Request = ...;      // optional, default void
+pub const Msg = ...;          // optional, default void
+pub const Reply = ...;        // optional, default void
+pub const Args = ...;         // optional, default void
+pub const initial_state: StateName = .idle;
+
+pub fn init(alloc, args) !State;              // or init_ctx(alloc, ctx, args)
+pub fn handle_event(state: StateName, data: *State, ctx: *Context, event: Event) !Action;
+pub fn enter(state: StateName, old: ?StateName, data: *State, ctx: *Context) !void; // optional
+pub fn handle_continue(state: StateName, data: *State, ctx: *Context) !Action;      // optional
+pub fn terminate(state: StateName, data: *State, reason: ExitReason) void;          // optional
+pub fn deinit(data: *State, alloc: Allocator) void;                                // optional
+```
+
+- `Event` is a typed union: `call {from, ref, request}`, `cast`, `info {from, msg}`,
+  `down {from, ref, reason}`, `exit {from, reason}`, `state_timeout`,
+  `event_timeout`, `continue_`.
+- `Action` fields: `state: ?StateName` (null keeps), `reply: ?Reply`,
+  `state_timeout_ms: ?u32` (null unchanged, `0` cancels, `>0` arms),
+  `event_timeout_ms: ?u32`, `continue_: bool`, `stop: ?ExitReason`.
+- Timeouts use `Node.sendAfter` to self with a private tagged payload + token
+  (stale timer messages after cancel are ignored). `state_timeout` is cancelled
+  on state change; `event_timeout` is cancelled by any event. Call timeouts
+  stay caller-side via `Machine.call(..., timeout_ms)` (late replies dropped);
+  deferred replies use `ctx.replyTo` and the stored `{from, ref}`.
+- `enter` runs after `init` (old state `null`) and on every actual state change;
+  `terminate`/`deinit` mirror gen_server ordering. `Context` reuses
+  `gen_server.Context`.
+- Export `gen_statem` from `root.zig`; add tests for transitions/enter order,
+  state vs event timeout cancel/rearm, calls/casts/infos, deferred reply,
+  continue, crash/terminate, name registration, EDF round-trips and leak checks.
+
+### Phase 2 — Supervisor dynamic specs & flags (`src/supervisor.zig`)
+
+```zig
+pub const AutoShutdown = enum { never, any_significant, all_significant };
+pub const Spec = struct { ..., auto_shutdown: AutoShutdown = .never };
+pub const ChildSpec = struct { ..., significant: bool = false };
+```
+
+- Slots become stateful (`spec`, `pid`, `mon_ref`, `dynamic`, `paused`),
+  addressable by child `id`; duplicate ids rejected (`already_present`).
+- New API (keeping existing `startChild` for `simple_one_for_one` and
+  `terminateChild` by pid compatible):
+  - `startDynamicChild(node, sup, spec, timeout_ms) !Pid` — dynamic spec under
+    `one_for_one` / `one_for_all` / `rest_for_one`.
+  - `terminateChildById(node, sup, id, timeout_ms) !void` — sets `paused`,
+    stops the child, waits up to `shutdown_ms`, then brutal `kill` and waits
+    for death before replying.
+  - `restartChild(node, sup, id, timeout_ms) !Pid` — starts a paused/undefined
+    child from its existing spec.
+  - `deleteChild(node, sup, id, timeout_ms) !void` — removes an inactive slot;
+    static and dynamic specs can be deleted in OTP style.
+- Function pointers/args cannot be EDF-encoded: add a node-local, spinlocked
+  spec handoff table (`token -> ChildSpec`). `startDynamicChild` registers a
+  token, the supervisor copies the spec (duping `id`) into the slot and removes
+  the entry; failures/timeouts and dead supervisors are swept. Document that
+  `args` must outlive the child slot.
+- Semantic changes: `terminate_child` is synchronous (child dead or killed
+  before reply); `shutdown_ms = 0` means immediate kill; supervisor escalation
+  and shutdown paths reuse the enforced stop path.
+- `auto_shutdown`: significant children tracked; `any_significant` stops the
+  supervisor (reason `shutdown`) when a significant child terminates without
+  being restarted; `all_significant` does so when the last live significant
+  child terminates without restart; a restarted significant child does not
+  trigger shutdown. Exit reason is `shutdown`, not restart-intensity.
+- Introspection: `ChildInfo`/`TreeNode` gain `significant`, `dynamic`,
+  `shutdown_ms`, `auto_shutdown`; update `inspect.zig` + observer tree labels.
+- Tests: dynamic add/terminate/restart/delete across strategies, id conflicts,
+  synchronous shutdown timeout + kill, auto_shutdown modes, significant
+  restart-vs-termination, `which_children`/`count_children` including dynamic.
+
+### Phase 3 — Application lifecycle & layered env (`src/application.zig`)
+
+- `AppState` adds `starting`; `App` adds `included: []const []const u8`,
+  `phases: []const Phase`, and optional lifecycle hooks:
+  - `Phase { name, args, run: ?fn(node, app, args) !void }`.
+  - `Hooks { ctx, start(node, app, ctx) !StartResult, prep_stop, stop,
+    start_phase(node, app, state, phase, args, ctx) }` where
+    `StartResult { top: Pid, state: ?*anyopaque }`; default start uses
+    `supervisor.Sup.start(node, app.spec, .{})`.
+- Start sequence: validate deps/include graph (cycles → `CircularDependency`),
+  start dependencies and included apps first (included in declaration order),
+  start top (`.starting`), run phases in order, then `.running`. Any failure
+  runs stop for started parts and rolls back to `.loaded`.
+- `ensureAllStarted` topologically sorts the supplied app list and starts each
+  once (idempotent); single `start` still requires deps running.
+- Stop sequence: mark `.stopping`, call `prep_stop` once, stop top supervisor
+  and wait for DOWN, call `stop`, then stop included apps in reverse order.
+  Stopping an included app directly while its parent runs returns
+  `error.IncludedApplication`. Node shutdown stops running apps in reverse
+  start order, invoking `prep_stop`/`stop` best-effort.
+- Included applications are started/stopped by the controller as a unit
+  (sibling top supervisors) — documented divergence from OTP embedding them in
+  the parent supervision tree.
+- Layered env: per-app precedence runtime override > node config >
+  `App.env` defaults (`setAppEnv(node, app, key, value, .config|.runtime)`,
+  `getAppEnv`, `loadConfig`, snapshot effective env); existing global
+  `putEnv`/`getEnv` stays compatible and app defaults are still merged there
+  on start.
+- `AppInfo`/`Snapshot` add phases completed, included / included_by, effective
+  env; observer Applications view shows phases/included.
+- Tests: phase order + failure rollback, prep_stop/stop ordering around top
+  shutdown, included start/stop + direct stop rejection + cycles, layer
+  precedence + legacy env compatibility, node shutdown hooks, topological
+  ensureAllStarted, leak checks.
+
+### Phase 4 — `sys` debug protocol & suspended processes (`src/sys.zig`, `src/runtime.zig`)
+
+- New `sys` protocol over `.system` envelopes (priority `.max`, EDF encoded
+  with a discriminator so hotload's empty system payload is unaffected):
+  `get_state`, `replace_state`, `suspend`, `resume`, `get_status`, `trace`,
+  `get_log`.
+- Runtime:
+  - `Proc` adds `suspended: bool` and a lazily allocated trace ring pointer;
+    `stateName()` reports `suspended`.
+  - Call path gains a `.system` envelope variant (`callSystem`/kind parameter
+    through `callRaw`/`fiberCall`/`externalCall`) so sys calls work while
+    suspended; `sendReply` is unchanged.
+  - `Behavior.VTable` gains optional `handle_system`; `.system` envelopes route
+    to it when present, else keep existing `handle` path (hotload compatible).
+  - Fiber loop while suspended processes only `.system`/`.stop` control
+    messages (and brutal kill), leaving normal mailboxes queued; `mbWake`
+    wakes on control messages or resume.
+  - Optional tracing appends fixed-size ring entries for receive/call/cast/
+    info/down/exit/system/suspend/resume/terminate (plus behavior state-change
+    hook); ring freed on disable or process teardown.
+- `sys.zig`: public API `getState`, `replaceState` (EDF state value or custom
+  hooks), `suspend`, `resume`, `getStatus` (pid, name, behaviour, state name,
+  suspended, mailbox length, reductions, links/monitors, trace flag),
+  `trace(node, pid, on, timeout_ms)`, `getLog`. Shared `sys.dispatch` handles
+  control ops and invokes per-behaviour state hooks; unsupported operations
+  reply `error_name = "unsupported"`.
+- Implement hook wiring plus state snapshots for `gen_server`, `gen_statem`
+  (state name + data + state transitions), `supervisor` (spec/children) and
+  the application controller; custom behaviours without hooks still get
+  suspend/resume/get_status.
+- Inspect/observer: expose `suspended` and `trace` on process info and add UI
+  badges; sys is the future manage-plane backend for observer.
+- Tests: suspend queues calls/casts and resume delivers them; sys calls succeed
+  while suspended; get/replace state on gen_server & gen_statem; status fields;
+  trace log records call/cast/state transition; unsupported hooks; kill while
+  suspended; ring leak checks.
+
+### Phase 5 — Integration & docs
+
+- `root.zig` exports `gen_statem`, `sys`; `build.zig` adds tour/example steps
+  (`05_gen_statem`, dynamic supervisor / lifecycle / sys demos); convert
+  `examples/supervisor_tree.zig` or `tour/02` to dynamic children and a tour
+  application example to phases/hooks/included/env.
+- Update `inspect.zig`, `observer.zig`, `observer_ui.html` and tests for new
+  app/supervisor/process fields; update `README.md`, `DESIGN.md` (close the
+  behaviour/supervision simplifications) and ROADMAP status/test counts.
+- Verification gate: `zig fmt --check`, `zig build`, `zig build test`, run the
+  new examples, and keep benchmark smoke runs green.
+
+### Sequencing & risks
+
+1. `gen_statem` is self-contained on the existing `Behavior` vtable.
+2. Supervisor changes are isolated to `supervisor.zig` plus inspect fields;
+   do them before application inclusion so lifecycle tests can use them.
+3. Application lifecycle depends on supervisor shutdown semantics only for
+   timeouts; hooks/env are independent.
+4. `sys` is last because suspension and system-call routing touch the scheduler
+   and must keep hotload's `.system` path intact; trace ring allocation must
+   stay lazy to preserve the 100k-process memory profile.
+5. Risk: EDF state encoding in `get_state`/`replace_state` requires state types
+   to be encodable; provide optional custom hooks (`sys_get_state` /
+   `sys_set_state`) and keep the default EDF path only for encodable states.
 
 ## Cross-cutting tracks
 
