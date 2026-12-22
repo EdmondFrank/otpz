@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const edf = @import("edf.zig");
 const runtime = @import("runtime.zig");
 const gen_server = @import("gen_server.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Pid = types.Pid;
@@ -139,6 +140,25 @@ pub const CountInfo = struct {
     workers: u32,
 };
 
+pub const ChildSnapshot = struct {
+    id: []const u8,
+    kind: []const u8,
+    restart: []const u8,
+    shutdown_ms: u64,
+    significant: bool,
+    dynamic: bool,
+    paused: bool,
+    pid: Pid,
+};
+
+pub const StateSnapshot = struct {
+    strategy: []const u8,
+    max_restarts: u32,
+    max_seconds: u64,
+    auto_shutdown: []const u8,
+    children: []const ChildSnapshot,
+};
+
 pub const Reply = union(enum) {
     children: []ChildInfo,
     count: CountInfo,
@@ -225,6 +245,7 @@ pub const Sup = struct {
         .handle_exit = handleExitFn,
         .terminate = terminateFn,
         .destroy = destroyFn,
+        .handle_system = handleSystemFn,
     };
 
     /// Start a supervisor process.
@@ -661,6 +682,43 @@ pub const Sup = struct {
                 .paused = false,
             });
         }
+    }
+
+    fn sysGetStateFn(ctx: *anyopaque, alloc: Allocator) anyerror![]u8 {
+        const self: *Sup = @ptrCast(@alignCast(ctx));
+        var children: std.ArrayList(ChildSnapshot) = .empty;
+        for (self.slots.items) |slot| {
+            try children.append(alloc, .{
+                .id = slot.spec.id,
+                .kind = @tagName(slot.spec.kind),
+                .restart = @tagName(slot.spec.restart),
+                .shutdown_ms = slot.spec.shutdown_ms,
+                .significant = slot.spec.significant,
+                .dynamic = slot.dynamic,
+                .paused = slot.paused,
+                .pid = slot.pid orelse Pid.zero,
+            });
+        }
+        const snap = StateSnapshot{
+            .strategy = @tagName(self.spec.strategy),
+            .max_restarts = self.spec.max_restarts,
+            .max_seconds = self.spec.max_seconds,
+            .auto_shutdown = self.spec.auto_shutdown.name(),
+            .children = children.items,
+        };
+        return edf.encode(alloc, snap);
+    }
+
+    fn sysStateNameFn(_: *anyopaque) []const u8 {
+        return "supervisor";
+    }
+
+    fn handleSystemFn(ctx: *anyopaque, p: *Proc, env: *types.Envelope) anyerror!void {
+        sys.dispatch(.{
+            .ctx = ctx,
+            .get_state = sysGetStateFn,
+            .state_name = sysStateNameFn,
+        }, p, env);
     }
 
     fn handleFn(ctx: *anyopaque, p: *Proc, env: *types.Envelope) anyerror!void {

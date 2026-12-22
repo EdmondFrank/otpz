@@ -17,6 +17,8 @@ src/
   application.zig  application controller: topological ensure_all_started,
                    lifecycle phases/hooks, included apps, layered env,
                    start types (permanent/transient/temporary), which_applications
+  sys.zig          sys debug protocol: get/replace state, suspend/resume,
+                   status, bounded trace ring, suspended-loop control messages
   events.zig       event pub/sub: register/monitor/send, local + distributed
                    fan-out with subscription sharing
   dist.zig         TCP wire protocol: hello/cookie handshake, deliver and event
@@ -97,7 +99,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 74 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, dist, hotload, metrics, log, observer, runtime
+zig build test    # 78 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, sys, dist, hotload, metrics, log, observer, runtime
 zig build run     # examples/demo.zig
 ```
 

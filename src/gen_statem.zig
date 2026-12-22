@@ -31,6 +31,8 @@ const std = @import("std");
 const types = @import("types.zig");
 const runtime = @import("runtime.zig");
 const gen_server = @import("gen_server.zig");
+const edf = @import("edf.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Pid = types.Pid;
@@ -123,6 +125,7 @@ pub fn Machine(comptime Impl: type) type {
             .handle_exit = handleExitFn,
             .terminate = terminateFn,
             .destroy = destroyFn,
+            .handle_system = handleSystemFn,
         };
 
         /// Spawn a new state machine process.
@@ -255,6 +258,7 @@ pub fn Machine(comptime Impl: type) type {
                         // A state change cancels the previous state timeout.
                         self.cancelTimer(.state);
                         self.state_name = next_state;
+                        sys.recordTransition(p, @tagName(old_state), @tagName(next_state));
                         if (@hasDecl(Impl, "enter")) {
                             try Impl.enter(self.state_name, old_state, &self.data, &self.ctx);
                         }
@@ -339,6 +343,70 @@ pub fn Machine(comptime Impl: type) type {
             self.ctx.node = p.node;
             const ev: EventType = .{ .exit = .{ .from = from, .reason = reason } };
             try self.dispatch(p, ev, Pid.zero, 0);
+        }
+
+        fn sysGetStateFn(ctx_ptr: *anyopaque, alloc: Allocator) anyerror![]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            if (comptime @hasDecl(Impl, "sys_get_state")) {
+                return Impl.sys_get_state(self.state_name, &self.data, alloc);
+            }
+            if (comptime sys.isEDFEncodable(State)) {
+                const snap = sys.StateSnapshot(State){
+                    .state = @tagName(self.state_name),
+                    .data = self.data,
+                };
+                return edf.encode(alloc, snap);
+            }
+            return error.Unsupported;
+        }
+
+        fn sysSetStateFn(ctx_ptr: *anyopaque, bytes: []const u8, alloc: Allocator) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            if (comptime @hasDecl(Impl, "sys_set_state")) {
+                const old = self.state_name;
+                const next = try Impl.sys_set_state(self.state_name, &self.data, bytes, alloc);
+                self.state_name = next;
+                sys.recordTransition(self.ctx.proc, @tagName(old), @tagName(next));
+                return;
+            }
+            if (comptime sys.isEDFEncodable(State)) {
+                var snap = try edf.decode(sys.StateSnapshot(State), self.alloc, bytes);
+                defer self.alloc.free(snap.state);
+                const next = std.meta.stringToEnum(StateName, snap.state) orelse {
+                    if (self.initialized) {
+                        if (comptime @hasDecl(Impl, "deinit")) Impl.deinit(&snap.data, self.alloc);
+                    }
+                    return error.InvalidState;
+                };
+                const old = self.state_name;
+                if (self.initialized) {
+                    if (comptime @hasDecl(Impl, "deinit")) Impl.deinit(&self.data, self.alloc);
+                }
+                self.data = snap.data;
+                self.state_name = next;
+                sys.recordTransition(self.ctx.proc, @tagName(old), @tagName(next));
+                return;
+            }
+            return error.Unsupported;
+        }
+
+        fn sysStateNameFn(ctx_ptr: *anyopaque) []const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            return @tagName(self.state_name);
+        }
+
+        fn handleSystemFn(ctx_ptr: *anyopaque, p: *Proc, env: *Envelope) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx.proc = p;
+            self.ctx.node = p.node;
+            const has_get = comptime (@hasDecl(Impl, "sys_get_state") or sys.isEDFEncodable(State));
+            const has_set = comptime (@hasDecl(Impl, "sys_set_state") or sys.isEDFEncodable(State));
+            sys.dispatch(.{
+                .ctx = @ptrCast(self),
+                .get_state = if (has_get) sysGetStateFn else null,
+                .replace_state = if (has_set) sysSetStateFn else null,
+                .state_name = sysStateNameFn,
+            }, p, env);
         }
 
         fn handleFn(ctx_ptr: *anyopaque, p: *Proc, env: *Envelope) anyerror!void {

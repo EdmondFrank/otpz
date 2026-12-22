@@ -24,6 +24,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const runtime = @import("runtime.zig");
 const edf = @import("edf.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Pid = types.Pid;
@@ -196,6 +197,7 @@ pub fn Server(comptime Impl: type) type {
             .handle_timeout = timeoutFn,
             .terminate = terminateFn,
             .destroy = destroyFn,
+            .handle_system = handleSystemFn,
         };
 
         /// Spawn a new server process.
@@ -319,6 +321,46 @@ pub fn Server(comptime Impl: type) type {
                     },
                 }
             }
+        }
+
+        fn sysGetStateFn(ctx_ptr: *anyopaque, alloc: Allocator) anyerror![]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            if (comptime @hasDecl(Impl, "sys_get_state")) {
+                return Impl.sys_get_state(&self.state, alloc);
+            }
+            if (comptime sys.isEDFEncodable(State)) {
+                return edf.encode(alloc, self.state);
+            }
+            return error.Unsupported;
+        }
+
+        fn sysSetStateFn(ctx_ptr: *anyopaque, bytes: []const u8, alloc: Allocator) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            if (comptime @hasDecl(Impl, "sys_set_state")) {
+                return Impl.sys_set_state(&self.state, bytes, alloc);
+            }
+            if (comptime sys.isEDFEncodable(State)) {
+                const next = try edf.decode(State, self.alloc, bytes);
+                if (self.initialized) {
+                    if (comptime @hasDecl(Impl, "deinit")) Impl.deinit(&self.state, self.alloc);
+                }
+                self.state = next;
+                return;
+            }
+            return error.Unsupported;
+        }
+
+        fn handleSystemFn(ctx_ptr: *anyopaque, p: *Proc, env: *Envelope) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
+            self.ctx.proc = p;
+            self.ctx.node = p.node;
+            const has_get = comptime (@hasDecl(Impl, "sys_get_state") or sys.isEDFEncodable(State));
+            const has_set = comptime (@hasDecl(Impl, "sys_set_state") or sys.isEDFEncodable(State));
+            sys.dispatch(.{
+                .ctx = @ptrCast(self),
+                .get_state = if (has_get) sysGetStateFn else null,
+                .replace_state = if (has_set) sysSetStateFn else null,
+            }, p, env);
         }
 
         fn handleFn(ctx_ptr: *anyopaque, p: *Proc, env: *Envelope) anyerror!void {

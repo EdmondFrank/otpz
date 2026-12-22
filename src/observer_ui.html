@@ -37,6 +37,7 @@
   .state-running, .state-runnable { color:var(--accent); }
   .state-waiting_mailbox, .state-waiting_select, .state-waiting_call { color:var(--muted); }
   .state-terminating { color:var(--err); }
+  .state-suspended { color:var(--warn); }
   .bad { color:var(--err); }
   .good { color:var(--ok); }
   #overlay { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:center; justify-content:center; z-index:5; }
@@ -214,7 +215,7 @@ async function renderProcesses() {
   const maxMem = Math.max(1, ...d.processes.map(p => p.memory_bytes || 0));
   const rows = d.processes.map(p => `<tr class="clickable" data-pid="${esc(p.pid)}">
     <td>${esc(p.pid)}</td><td>${esc(p.name || '-')}</td><td>${esc(p.kind)} · ${esc(p.behavior)}</td>
-    <td class="${stateClass(p.state)}">${esc(p.state)}</td>
+    <td class="${stateClass(p.state)}">${esc(p.state)}${p.suspended ? ' <span class="pill">suspended</span>' : ''}${p.tracing ? ' <span class="pill">tracing</span>' : ''}</td>
     <td class="${p.mailbox > 0 ? 'state-terminating' : ''}">${p.mailbox}<span class="muted"> (${p.mailbox_queues.join('/')})</span></td>
     <td>${p.total_reductions} <span class="muted">(${p.current_reductions})</span></td>
     <td><div class="bar-wrap"><div class="bar" style="width:${Math.round((p.memory_bytes || 0) * 100 / maxMem)}%"></div></div> ${fmtBytes(p.memory_bytes)}</td>
@@ -276,6 +277,7 @@ async function openProcess(pid) {
       <div class="k">stack / arena</div><div>${fmtBytes(i.stack_bytes)} / ${fmtBytes(i.arena_bytes)}</div>
       <div class="k">priority / trap_exit</div><div>${esc(i.priority)} / ${i.trap_exit}</div>
       <div class="k">timeout / stopping</div><div>${i.has_timeout} / ${i.stop_requested}</div>
+      <div class="k">suspended / tracing</div><div>${i.suspended} / ${i.tracing}</div>
       <div class="k">messages in / out</div><div>${i.messages_in} / ${i.messages_out}</div>
       <div class="k">exit reason</div><div>${esc(p.exit_kind)}${p.exit_msg ? ' · ' + esc(p.exit_msg) : ''}</div>
       <div class="k">stop reason</div><div>${esc(p.stop_kind)}${p.stop_msg ? ' · ' + esc(p.stop_msg) : ''}</div>

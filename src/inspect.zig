@@ -124,6 +124,7 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     var waiting_select: u32 = 0;
     var waiting_call: u32 = 0;
     var terminating: u32 = 0;
+    var suspended: u32 = 0;
     var total: u32 = 0;
     var alive: u32 = 0;
     var mailbox_messages: u64 = 0;
@@ -156,15 +157,18 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
             waiting_call += 1;
         } else if (std.mem.eql(u8, st, "terminating")) {
             terminating += 1;
+        } else if (std.mem.eql(u8, st, "suspended")) {
+            suspended += 1;
         }
     }
-    var states: [6]StateCount = .{
+    var states: [7]StateCount = .{
         .{ .name = "runnable", .count = runnable },
         .{ .name = "running", .count = running },
         .{ .name = "waiting_mailbox", .count = waiting_mailbox },
         .{ .name = "waiting_select", .count = waiting_select },
         .{ .name = "waiting_call", .count = waiting_call },
         .{ .name = "terminating", .count = terminating },
+        .{ .name = "suspended", .count = suspended },
     };
     const states_slice = a.dupe(StateCount, &states) catch &[_]StateCount{};
     var peers: u32 = 0;
@@ -312,6 +316,8 @@ pub const ProcessShort = struct {
     monitored: u32,
     has_timeout: bool,
     stop_requested: bool,
+    suspended: bool,
+    tracing: bool,
 };
 
 pub const ProcessList = struct {
@@ -381,6 +387,8 @@ fn shortOf(n: *Node, proc: *Proc, a: Allocator) !ProcessShort {
         .monitored = @intCast(proc.monitored.items.len),
         .has_timeout = proc.timeout_timer.pending,
         .stop_requested = proc.stop_requested,
+        .suspended = proc.suspended,
+        .tracing = proc.trace_ring != null,
     };
 }
 

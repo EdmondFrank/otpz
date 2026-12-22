@@ -5117,3 +5117,343 @@ test "gen_statem: failed init skips terminate and deinit" {
     try std.testing.expect(!node.isAlive(pid));
     try std.testing.expect(!shared.touched.load(.acquire));
 }
+// ---------------------------------------------------------------------------
+// sys debug protocol
+// ---------------------------------------------------------------------------
+
+const sys = otp.sys;
+
+const AsyncCallShared = struct {
+    started: std.atomic.Value(u32) = .init(0),
+    finished: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+    result: std.atomic.Value(i64) = .init(0),
+};
+
+const AsyncCaller = struct {
+    pub const State = struct { shared: *AsyncCallShared };
+    pub const Args = *AsyncCallShared;
+    pub const Msg = union(enum) { fetch: Pid };
+    pub const Request = void;
+    pub const Reply = void;
+
+    pub fn init(alloc: std.mem.Allocator, args: Args) !State {
+        _ = alloc;
+        return .{ .shared = args };
+    }
+
+    pub fn handle_call(state: *State, ctx: *gen_server.Context, from: Pid, ref: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        _ = state;
+        _ = ctx;
+        _ = from;
+        _ = ref;
+        _ = req;
+        return .{ .reply = {} };
+    }
+
+    pub fn handle_cast(state: *State, ctx: *gen_server.Context, msg: Msg) !gen_server.CastAction {
+        switch (msg) {
+            .fetch => |pid| {
+                _ = state.shared.started.fetchAdd(1, .monotonic);
+                const v = CounterSrv.call(ctx.node, pid, .get, 2000) catch {
+                    _ = state.shared.failed.fetchAdd(1, .monotonic);
+                    _ = state.shared.finished.fetchAdd(1, .monotonic);
+                    return .ok;
+                };
+                state.shared.result.store(v, .release);
+                _ = state.shared.finished.fetchAdd(1, .monotonic);
+            },
+        }
+        return .ok;
+    }
+};
+const AsyncCallerSrv = gen_server.Server(AsyncCaller);
+
+test "sys: suspend queues calls/casts and resume delivers them" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sys-suspend");
+    defer node.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const pid = try CounterSrv.start(node, .{ .start = 10 }, .{ .name = "suspend_counter" });
+    try std.testing.expectEqual(@as(i64, 10), try CounterSrv.call(node, pid, .get, 1000));
+
+    try sys.@"suspend"(node, pid, 1000);
+    var status = try sys.getStatus(node, pid, 1000, arena);
+    try std.testing.expect(status.suspended);
+    try std.testing.expectEqualStrings("suspended", status.state);
+    try std.testing.expectEqualStrings("suspend_counter", status.name);
+    try std.testing.expect(status.reductions > 0);
+
+    // sys calls continue to work while suspended.
+    const st = try sys.getState(node, pid, Counter.State, 1000, arena);
+    try std.testing.expectEqual(@as(i64, 10), st.n);
+
+    // A normal cast is queued.
+    try std.testing.expect(CounterSrv.cast(node, pid, .{ .add_async = 5 }));
+    // A normal call from another actor is queued and blocks its caller.
+    var shared = AsyncCallShared{};
+    const caller = try AsyncCallerSrv.start(node, &shared, .{ .name = "suspend_caller" });
+    try std.testing.expect(AsyncCallerSrv.cast(node, caller, .{ .fetch = pid }));
+    sleepMs(30);
+
+    const st2 = try sys.getState(node, pid, Counter.State, 1000, arena);
+    try std.testing.expectEqual(@as(i64, 10), st2.n);
+    status = try sys.getStatus(node, pid, 1000, arena);
+    try std.testing.expect(status.suspended);
+    try std.testing.expect(status.mailbox_len >= 2);
+    try std.testing.expectEqual(@as(u32, 1), shared.started.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), shared.finished.load(.acquire));
+
+    try sys.@"resume"(node, pid, 1000);
+    try std.testing.expectEqual(@as(i64, 15), try CounterSrv.call(node, pid, .get, 1000));
+    var tries: usize = 0;
+    while (shared.finished.load(.acquire) == 0 and tries < 500) : (tries += 1) {
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), shared.finished.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), shared.failed.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 15), shared.result.load(.acquire));
+    const after = try sys.getStatus(node, pid, 1000, arena);
+    try std.testing.expect(!after.suspended);
+
+    node.stop(pid, ExitReason.shutdown);
+    waitDead(node, pid);
+    node.stop(caller, ExitReason.shutdown);
+    waitDead(node, caller);
+}
+
+const Door = struct {
+    pub const StateName = enum { closed, open };
+    pub const State = struct { pushes: u32 = 0, ticks: u32 = 0 };
+    pub const Request = union(enum) { push, status };
+    pub const Msg = union(enum) { nudge: u32 };
+    pub const Reply = struct { state: StateName, pushes: u32, ticks: u32 };
+    pub const initial_state: StateName = .closed;
+
+    pub fn init(alloc: std.mem.Allocator, args: void) !State {
+        _ = alloc;
+        _ = args;
+        return .{};
+    }
+
+    pub fn handle_event(state: StateName, data: *State, ctx: *gen_statem.Context, event: gen_statem.Event(@This())) !gen_statem.Action(StateName, Reply) {
+        _ = ctx;
+        switch (event) {
+            .call => |c| switch (c.request) {
+                .push => {
+                    data.pushes += 1;
+                    const next: StateName = if (state == .closed) .open else .closed;
+                    return .{ .state = next, .reply = .{ .state = next, .pushes = data.pushes, .ticks = data.ticks } };
+                },
+                .status => return .{ .reply = .{ .state = state, .pushes = data.pushes, .ticks = data.ticks } },
+            },
+            .cast => |m| switch (m) {
+                .nudge => |v| {
+                    data.ticks += v;
+                    return .{};
+                },
+            },
+            else => return .{},
+        }
+    }
+};
+const DoorMachine = gen_statem.Machine(Door);
+
+test "sys: get_state and replace_state on gen_server and gen_statem" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sys-state");
+    defer node.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cpid = try CounterSrv.start(node, .{ .start = 3 }, .{ .name = "state_counter" });
+    const s1 = try sys.getState(node, cpid, Counter.State, 1000, arena);
+    try std.testing.expectEqual(@as(i64, 3), s1.n);
+    try sys.replaceState(node, cpid, Counter.State{ .n = 42 }, 1000);
+    try std.testing.expectEqual(@as(i64, 42), try CounterSrv.call(node, cpid, .get, 1000));
+    const s2 = try sys.getState(node, cpid, Counter.State, 1000, arena);
+    try std.testing.expectEqual(@as(i64, 42), s2.n);
+
+    const dpid = try DoorMachine.start(node, {}, .{ .name = "state_door" });
+    const pushed = try DoorMachine.call(node, dpid, .push, 1000);
+    try std.testing.expectEqual(Door.StateName.open, pushed.state);
+    try std.testing.expectEqual(@as(u32, 1), pushed.pushes);
+
+    const snap = try sys.getState(node, dpid, sys.StateSnapshot(Door.State), 1000, arena);
+    try std.testing.expectEqualStrings("open", snap.state);
+    try std.testing.expectEqual(@as(u32, 1), snap.data.pushes);
+
+    try sys.replaceState(node, dpid, sys.StateSnapshot(Door.State){ .state = "closed", .data = .{ .pushes = 7, .ticks = 9 } }, 1000);
+    const after = try DoorMachine.call(node, dpid, .status, 1000);
+    try std.testing.expectEqual(Door.StateName.closed, after.state);
+    try std.testing.expectEqual(@as(u32, 7), after.pushes);
+    try std.testing.expectEqual(@as(u32, 9), after.ticks);
+
+    // Invalid state name is rejected by the gen_statem hook.
+    try std.testing.expectError(error.InvalidState, sys.replaceState(node, dpid, sys.StateSnapshot(Door.State){ .state = "bogus", .data = .{} }, 1000));
+
+    node.stop(cpid, ExitReason.shutdown);
+    waitDead(node, cpid);
+    node.stop(dpid, ExitReason.shutdown);
+    waitDead(node, dpid);
+}
+
+test "sys: status fields and trace log records call/cast/state transitions" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sys-trace");
+    defer node.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dpid = try DoorMachine.start(node, {}, .{ .name = "traced_door" });
+    const watcher = try CounterSrv.start(node, .{ .start = 0 }, .{ .name = "trace_watcher" });
+    node.link(watcher, dpid);
+    const mref = node.monitor(watcher, dpid);
+
+    try sys.trace(node, dpid, true, 1000);
+    var status = try sys.getStatus(node, dpid, 1000, arena);
+    try std.testing.expect(status.tracing);
+    try std.testing.expect(!status.suspended);
+    try std.testing.expectEqualStrings("traced_door", status.name);
+    try std.testing.expectEqualStrings("actor", status.kind);
+    try std.testing.expectEqualStrings("closed", status.behavior_state);
+    try std.testing.expectEqual(@as(u32, 1), status.links);
+    try std.testing.expectEqual(@as(u32, 1), status.watchers);
+    try std.testing.expectEqual(@as(u32, 0), status.monitored);
+    const wstatus = try sys.getStatus(node, watcher, 1000, arena);
+    try std.testing.expectEqual(@as(u32, 1), wstatus.monitored);
+    _ = mref;
+
+    const reply = try DoorMachine.call(node, dpid, .push, 1000);
+    try std.testing.expectEqual(Door.StateName.open, reply.state);
+    try std.testing.expect(DoorMachine.cast(node, dpid, .{ .nudge = 2 }));
+
+    // Poll via sys.getState so the async cast is processed.
+    var ticks: u32 = 0;
+    var tries: usize = 0;
+    while (ticks != 2 and tries < 200) : (tries += 1) {
+        sleepMs(1);
+        const snap = try sys.getState(node, dpid, sys.StateSnapshot(Door.State), 1000, arena);
+        ticks = snap.data.ticks;
+    }
+    try std.testing.expectEqual(@as(u32, 2), ticks);
+
+    const events = try sys.getLog(node, dpid, 1000, arena);
+    var saw_call = false;
+    var saw_cast = false;
+    var saw_state = false;
+    var saw_transition = false;
+    for (events) |e| {
+        if (std.mem.eql(u8, e.kind, "call")) saw_call = true;
+        if (std.mem.eql(u8, e.kind, "cast")) saw_cast = true;
+        if (std.mem.eql(u8, e.kind, "state")) {
+            saw_state = true;
+            if (std.mem.eql(u8, e.detail, "closed->open")) saw_transition = true;
+        }
+    }
+    try std.testing.expect(saw_call);
+    try std.testing.expect(saw_cast);
+    try std.testing.expect(saw_state);
+    try std.testing.expect(saw_transition);
+    status = try sys.getStatus(node, dpid, 1000, arena);
+    try std.testing.expect(status.trace_entries > 0);
+
+    try sys.trace(node, dpid, false, 1000);
+    const after = try sys.getStatus(node, dpid, 1000, arena);
+    try std.testing.expect(!after.tracing);
+    try std.testing.expectEqual(@as(u32, 0), after.trace_entries);
+    const empty = try sys.getLog(node, dpid, 1000, arena);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    node.stop(dpid, ExitReason.shutdown);
+    waitDead(node, dpid);
+    node.stop(watcher, ExitReason.shutdown);
+    waitDead(node, watcher);
+}
+
+const RawProbe = struct {
+    fn initFn(_: *anyopaque, _: *runtime.Proc) anyerror!void {}
+    fn handleFn(_: *anyopaque, _: *runtime.Proc, _: *runtime.Envelope) anyerror!void {}
+    fn exitFn(_: *anyopaque, _: *runtime.Proc, _: Pid, _: ExitReason) anyerror!void {}
+    fn termFn(_: *anyopaque, _: *runtime.Proc, _: ExitReason) void {}
+    const vtable = runtime.Behavior.VTable{
+        .init = initFn,
+        .handle = handleFn,
+        .handle_exit = exitFn,
+        .terminate = termFn,
+    };
+};
+
+test "sys: unsupported hooks, generic custom behaviour and snapshots" {
+    const ta = std.testing.allocator;
+    const node = try makeTestNode(ta, "test-sys-generic");
+    defer node.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var probe_ctx: u8 = 0;
+    const raw = try node.spawn(.{
+        .ctx = @ptrCast(&probe_ctx),
+        .vtable = &RawProbe.vtable,
+        .name = "raw_probe",
+        .kind = .custom,
+    }, .{ .name = "raw_probe" });
+
+    var status = try sys.getStatus(node, raw, 1000, arena);
+    try std.testing.expectEqualStrings("raw_probe", status.name);
+    try std.testing.expectEqualStrings("raw_probe", status.behavior);
+    try std.testing.expectEqualStrings("custom", status.kind);
+    try std.testing.expect(status.state.len > 0);
+
+    try std.testing.expectError(error.Unsupported, sys.getStateRaw(node, raw, 1000, arena));
+    try std.testing.expectError(error.Unsupported, sys.replaceState(node, raw, @as(u32, 5), 1000));
+
+    try sys.@"suspend"(node, raw, 1000);
+    status = try sys.getStatus(node, raw, 1000, arena);
+    try std.testing.expect(status.suspended);
+    try sys.@"resume"(node, raw, 1000);
+    status = try sys.getStatus(node, raw, 1000, arena);
+    try std.testing.expect(!status.suspended);
+
+    // Brutal kill works while suspended.
+    try sys.@"suspend"(node, raw, 1000);
+    node.kill(raw);
+    waitDead(node, raw);
+    try std.testing.expect(!node.isAlive(raw));
+
+    // Supervisor snapshot (read-only).
+    var counter_args = Counter.Args{ .start = 4 };
+    const child = otp.supervisor.ChildSpec.worker(Counter, &counter_args);
+    var children = [_]otp.supervisor.ChildSpec{child};
+    const sup_spec = otp.supervisor.Spec{ .children = &children };
+    const sup = try otp.supervisor.Sup.start(node, sup_spec, .{ .name = "sys_sup" });
+    const sup_snap = try sys.getState(node, sup, otp.supervisor.StateSnapshot, 1000, arena);
+    try std.testing.expectEqualStrings("one_for_one", sup_snap.strategy);
+    try std.testing.expectEqual(@as(usize, 1), sup_snap.children.len);
+    try std.testing.expect(sup_snap.children[0].pid.id != 0);
+    try std.testing.expectError(error.Unsupported, sys.replaceState(node, sup, otp.supervisor.StateSnapshot{
+        .strategy = "one_for_one",
+        .max_restarts = 5,
+        .max_seconds = 5,
+        .auto_shutdown = "never",
+        .children = &.{},
+    }, 1000));
+
+    // Application controller snapshot (controller created on demand).
+    try otp.application.setAppEnv(node, "probe_app", "K", "V", .config);
+    const list = try otp.inspect.processList(node, arena, .{ .behavior = "application_controller", .limit = 10 });
+    try std.testing.expect(list.processes.len >= 1);
+    const ctrl = list.processes[0].pid;
+    const app_snap = try sys.getState(node, ctrl, otp.application.StateSnapshot, 1000, arena);
+    _ = app_snap;
+    try std.testing.expectError(error.Unsupported, sys.replaceState(node, ctrl, otp.application.StateSnapshot{ .apps = &.{} }, 1000));
+
+    node.stop(sup, ExitReason.shutdown);
+    waitDead(node, sup);
+}

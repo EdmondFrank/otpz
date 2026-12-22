@@ -10,6 +10,7 @@ const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const dist_mod = @import("dist.zig");
 const hotload_mod = @import("hotload.zig");
+const sys_mod = @import("sys.zig");
 const events_mod = @import("events.zig");
 const fiber = @import("fiber.zig");
 const pool = @import("pool.zig");
@@ -63,6 +64,10 @@ pub const Behavior = struct {
         handle_timeout: ?*const fn (ctx: *anyopaque, p: *Proc) anyerror!void = null,
         terminate: *const fn (ctx: *anyopaque, p: *Proc, reason: ExitReason) void,
         destroy: ?*const fn (ctx: *anyopaque, alloc: Allocator) void = null,
+        /// Optional sys debug protocol handler (see `sys.zig`). When null,
+        /// runtime dispatches recognized sys requests generically and falls
+        /// back to `handle` for legacy `.system` payloads (hotload).
+        handle_system: ?*const fn (ctx: *anyopaque, p: *Proc, env: *Envelope) anyerror!void = null,
     };
 };
 
@@ -390,6 +395,11 @@ pub const Proc = struct {
     stop_requested: bool = false,
     stop_reason: ExitReason = .{},
     exit_reason: ExitReason = .{},
+    /// When true, normal mailbox messages stay queued; only control messages
+    /// (`.system`, `.stop`, untrappable abnormal exit) are processed.
+    suspended: bool = false,
+    /// Lazily allocated trace ring (null when tracing is off).
+    trace_ring: ?*sys_mod.TraceRing = null,
     links: std.ArrayList(Pid) = .empty,
     watchers: std.ArrayList(Watcher) = .empty,
     monitored: std.ArrayList(Monitored) = .empty,
@@ -404,6 +414,7 @@ pub const Proc = struct {
 
     /// Name of the current process state (for introspection).
     pub fn stateName(self: *const Proc) []const u8 {
+        if (self.suspended) return "suspended";
         return switch (self.state) {
             .runnable => "runnable",
             .running => "running",
@@ -495,7 +506,7 @@ pub const Received = struct {
 
 const Command = union(enum) {
     spawn: struct { behavior: Behavior, opts: SpawnOptions, wait: *Wait(anyerror!Pid) },
-    call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall, priority: MessagePriority = .normal },
+    call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall, priority: MessagePriority = .normal, kind: MsgKind = .call },
     enqueue: struct { env: Envelope, wait: *Wait(bool) },
     deliver_env: struct { env: Envelope },
     deliver_reply: struct { ref: Ref, payload: Payload, err: ?CallError },
@@ -1343,11 +1354,52 @@ pub const Node = struct {
         p.mb_count += 1;
     }
 
+    fn isControlMsg(p: *Proc, m: *const Msg) bool {
+        return switch (m.kind) {
+            .system, .stop => true,
+            .exit => m.reason.isAbnormal() and !p.trap_exit,
+            else => false,
+        };
+    }
+
+    fn procHasControl(p: *Proc) bool {
+        var lane: usize = MessagePriority.count;
+        while (lane > 0) {
+            lane -= 1;
+            var cur = p.mb_heads[lane];
+            while (cur) |m| : (cur = m.next) {
+                if (isControlMsg(p, m)) return true;
+            }
+        }
+        return false;
+    }
+
     fn mbWake(self: *Node, p: *Proc) void {
         if (p.state == .waiting_mailbox or p.state == .waiting_select) {
+            // A suspended process only wakes for control messages; normal
+            // messages stay queued until resume.
+            if (p.suspended and !procHasControl(p)) return;
             p.state = .runnable;
             self.pushRun(p);
         }
+    }
+
+    fn mbPopSuspended(p: *Proc) ?*Msg {
+        var lane: usize = MessagePriority.count;
+        while (lane > 0) {
+            lane -= 1;
+            var prev: ?*Msg = null;
+            var cur = p.mb_heads[lane];
+            while (cur) |m| {
+                if (isControlMsg(p, m)) {
+                    unlinkMsg(p, lane, prev, m);
+                    return m;
+                }
+                prev = m;
+                cur = m.next;
+            }
+        }
+        return null;
     }
 
     fn admitMsg(self: *Node, p: *Proc) bool {
@@ -1663,7 +1715,7 @@ pub const Node = struct {
             .none => null,
             .bytes => |b| b,
         };
-        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms, .normal);
+        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms, .normal, .call);
         if (resp.lease != null) {
             const bytes = self.alloc.dupe(u8, resp.payload.bytes) catch {
                 resp.release(self);
@@ -1675,7 +1727,7 @@ pub const Node = struct {
         return resp.payload;
     }
 
-    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
+    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         _ = caller;
         if (self.onScheduler()) {
             const p = current_proc orelse {
@@ -1686,12 +1738,12 @@ pub const Node = struct {
                 self.releaseReq(req_bytes, req_lease);
                 return error.NoProcess;
             }
-            return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms, priority);
+            return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms, priority, kind);
         }
-        return self.externalCall(target, req_bytes, req_lease, timeout_ms, priority);
+        return self.externalCall(target, req_bytes, req_lease, timeout_ms, priority, kind);
     }
 
-    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, priority: MessagePriority) bool {
+    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, priority: MessagePriority, kind: MsgKind) bool {
         var heap: []u8 = &.{};
         if (req_lease != null) {
             const b = self.alloc.dupe(u8, req_bytes orelse &.{}) catch {
@@ -1704,15 +1756,15 @@ pub const Node = struct {
             heap = b;
         }
         switch (target) {
-            .name => |n| return self.dist.sendNameEnvelope(n.node, n.name, .call, from, ref, .{ .bytes = heap }),
+            .name => |n| return self.dist.sendNameEnvelope(n.node, n.name, kind, from, ref, .{ .bytes = heap }),
             .pid => |p| {
-                const env = Envelope{ .kind = .call, .from = from, .to = to_pid orelse p, .ref = ref, .priority = priority, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
+                const env = Envelope{ .kind = kind, .from = from, .to = to_pid orelse p, .ref = ref, .priority = priority, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
                 return self.dist.sendEnvelope(to_pid orelse p, env);
             },
         }
     }
 
-    fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
+    fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         var local_pid: ?Pid = null;
         var is_remote = false;
         var pending_target: Pid = Pid.zero;
@@ -1741,13 +1793,13 @@ pub const Node = struct {
             return error.NoProcess;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease, priority)) {
+            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease, priority, kind)) {
                 _ = self.pending.remove(ref);
                 return error.NoProcess;
             }
         } else {
             const to = local_pid.?;
-            const msg = self.newMsg(.call, p.pid, to, ref, req_bytes, req_lease) orelse {
+            const msg = self.newMsg(kind, p.pid, to, ref, req_bytes, req_lease) orelse {
                 _ = self.pending.remove(ref);
                 self.releaseReq(req_bytes, req_lease);
                 return error.NoProcess;
@@ -1774,14 +1826,14 @@ pub const Node = struct {
         return resp;
     }
 
-    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority) CallError!Response {
+    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         if (req_lease != null) {
             self.releaseReq(req_bytes, req_lease);
             return error.NoProcess;
         }
         const ref = self.newRef();
         var slot = PendingCall{ .ref = ref, .waiter = .external };
-        self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot, .priority = priority } });
+        self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot, .priority = priority, .kind = kind } });
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
         const io = self.io;
         slot.mu.lockUncancelable(io);
@@ -1819,7 +1871,7 @@ pub const Node = struct {
         return .{ .payload = payload, .lease = null };
     }
 
-    fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall, priority: MessagePriority) void {
+    fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall, priority: MessagePriority, kind: MsgKind) void {
         var to_pid: ?Pid = null;
         var is_remote = false;
         switch (target) {
@@ -1846,7 +1898,7 @@ pub const Node = struct {
             return;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null, priority)) {
+            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null, priority, kind)) {
                 _ = self.pending.remove(ref);
                 self.completeSlotError(slot, error.NoProcess);
                 return;
@@ -1859,7 +1911,7 @@ pub const Node = struct {
             self.completeSlotError(slot, error.NoProcess);
             return;
         };
-        const msg = self.newMsg(.call, caller, to, ref, req_bytes, null) orelse {
+        const msg = self.newMsg(kind, caller, to, ref, req_bytes, null) orelse {
             _ = self.pending.remove(ref);
             self.releaseReq(req_bytes, null);
             self.completeSlotError(slot, error.NoProcess);
@@ -2288,6 +2340,7 @@ pub const Node = struct {
         }
         p.mb_count = 0;
         self.detachTimerIfSet(&p.timeout_timer);
+        sys_mod.freeTraceRing(self.alloc, p);
         self.events.onProcExit(self, p);
         self.procExited(p);
         if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, self.alloc);
@@ -2453,7 +2506,7 @@ pub const Node = struct {
         const io = self.io;
         switch (cmd) {
             .spawn => |c| c.wait.complete(io, self.spawnDirect(c.behavior, c.opts)),
-            .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot, c.priority),
+            .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot, c.priority, c.kind),
             .enqueue => |c| c.wait.complete(io, self.enqueueEnvelopeDirect(c.env.to, c.env)),
             .deliver_env => |c| self.deliverEnvDirect(c.env),
             .deliver_reply => |c| self.completePendingByRef(c.ref, c.payload, c.err),
@@ -2575,6 +2628,79 @@ fn failProc(p: *Proc, err: anyerror) void {
     }
 }
 
+fn dispatchSystemMessage(p: *Proc, env: *Envelope) anyerror!void {
+    if (p.behavior.vtable.handle_system) |hook| {
+        try hook(p.behavior.ctx, p, env);
+        return;
+    }
+    if (sys_mod.tryDispatchDefault(p, env)) return;
+    try p.behavior.vtable.handle(p.behavior.ctx, p, env);
+}
+
+fn traceReceived(p: *Proc, msg: *const Msg) void {
+    if (p.trace_ring == null) return;
+    switch (msg.kind) {
+        .send => sys_mod.appendTrace(p, .info, msg.from, msg.ref, ""),
+        .cast => sys_mod.appendTrace(p, .cast, msg.from, msg.ref, ""),
+        .call => sys_mod.appendTrace(p, .call, msg.from, msg.ref, ""),
+        .down => sys_mod.appendTrace(p, .down, msg.from, msg.ref, ""),
+        .exit => sys_mod.appendTrace(p, .exit, msg.from, msg.ref, ""),
+        .stop => sys_mod.appendTrace(p, .exit, msg.from, msg.ref, "stop"),
+        .system => sys_mod.appendTrace(p, .system, msg.from, msg.ref, ""),
+        else => sys_mod.appendTrace(p, .receive, msg.from, msg.ref, ""),
+    }
+}
+
+/// Process one mailbox message. Returns true when the fiber should exit.
+fn handleOneMsg(p: *Proc, msg: *Msg) anyerror!bool {
+    const node = p.node;
+    const env_payload: Payload = if (msg.shared) |sp|
+        (if (sp.bytes.len > 0) .{ .bytes = sp.bytes } else .none)
+    else if (msg.payload) |b|
+        .{ .bytes = b }
+    else
+        .none;
+    var env = Envelope{
+        .kind = msg.kind,
+        .from = msg.from,
+        .to = msg.to,
+        .ref = msg.ref,
+        .priority = msg.priority,
+        .payload = env_payload,
+        .reason = msg.reason,
+        .err = msg.err,
+    };
+    switch (msg.kind) {
+        .exit => {
+            if (p.trap_exit) {
+                try p.behavior.vtable.handle_exit(p.behavior.ctx, p, msg.from, msg.reason);
+            } else if (msg.reason.isAbnormal()) {
+                p.exit_reason.deinit(node.alloc);
+                p.exit_reason = msg.reason;
+                msg.reason = .{};
+                p.stop_requested = false;
+                return true;
+            }
+        },
+        .stop => {
+            p.exit_reason.deinit(node.alloc);
+            p.exit_reason = msg.reason;
+            msg.reason = .{};
+            return true;
+        },
+        .system => try dispatchSystemMessage(p, &env),
+        else => try p.behavior.vtable.handle(p.behavior.ctx, p, &env),
+    }
+    if (p.stop_requested) {
+        p.stop_requested = false;
+        p.exit_reason.deinit(node.alloc);
+        p.exit_reason = p.stop_reason;
+        p.stop_reason = .{};
+        return true;
+    }
+    return false;
+}
+
 fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
     const p: *Proc = @ptrCast(@alignCast(ctx));
     const node = p.node;
@@ -2587,6 +2713,26 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
     };
     if (!failed) {
         loop: while (true) {
+            if (p.suspended) {
+                if (Node.mbPopSuspended(p)) |msg| {
+                    node.detachTimerIfSet(&p.timeout_timer);
+                    p.timeout_fired = false;
+                    p.messages_in += 1;
+                    _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
+                    traceReceived(p, msg);
+                    const stop = handleOneMsg(p, msg) catch |err| {
+                        node.releaseMsg(msg);
+                        failProc(p, err);
+                        break :loop;
+                    };
+                    node.releaseMsg(msg);
+                    if (stop) break :loop;
+                    continue;
+                }
+                p.state = .waiting_mailbox;
+                fiber.switchContext(&p.ctx, &node.sched_ctx);
+                continue;
+            }
             while (p.mb_count == 0) {
                 if (p.timeout_fired) {
                     p.timeout_fired = false;
@@ -2611,65 +2757,17 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
             // A message cancels any pending idle timeout.
             node.detachTimerIfSet(&p.timeout_timer);
             p.timeout_fired = false;
-            var msg = Node.mbPopHead(p).?;
+            const msg = Node.mbPopHead(p).?;
             p.messages_in += 1;
             _ = node.metrics.messages_received.fetchAdd(1, .monotonic);
-            const env_payload: Payload = if (msg.shared) |sp|
-                (if (sp.bytes.len > 0) .{ .bytes = sp.bytes } else .none)
-            else if (msg.payload) |b|
-                .{ .bytes = b }
-            else
-                .none;
-            var env = Envelope{
-                .kind = msg.kind,
-                .from = msg.from,
-                .to = msg.to,
-                .ref = msg.ref,
-                .priority = msg.priority,
-                .payload = env_payload,
-                .reason = msg.reason,
-                .err = msg.err,
-            };
-            switch (msg.kind) {
-                .exit => {
-                    if (p.trap_exit) {
-                        p.behavior.vtable.handle_exit(p.behavior.ctx, p, msg.from, msg.reason) catch |err| {
-                            node.releaseMsg(msg);
-                            failProc(p, err);
-                            break :loop;
-                        };
-                    } else if (msg.reason.isAbnormal()) {
-                        p.exit_reason.deinit(node.alloc);
-                        p.exit_reason = msg.reason;
-                        msg.reason = .{};
-                        p.stop_requested = false;
-                        node.releaseMsg(msg);
-                        break :loop;
-                    }
-                },
-                .stop => {
-                    p.exit_reason.deinit(node.alloc);
-                    p.exit_reason = msg.reason;
-                    msg.reason = .{};
-                    node.releaseMsg(msg);
-                    break :loop;
-                },
-                else => {
-                    p.behavior.vtable.handle(p.behavior.ctx, p, &env) catch |err| {
-                        node.releaseMsg(msg);
-                        failProc(p, err);
-                        break :loop;
-                    };
-                },
-            }
-            node.releaseMsg(msg);
-            if (p.stop_requested) {
-                p.stop_requested = false;
-                p.exit_reason.deinit(node.alloc);
-                p.exit_reason = p.stop_reason;
-                p.stop_reason = .{};
+            traceReceived(p, msg);
+            const stop = handleOneMsg(p, msg) catch |err| {
+                node.releaseMsg(msg);
+                failProc(p, err);
                 break :loop;
-            }
+            };
+            node.releaseMsg(msg);
+            if (stop) break :loop;
             // Reduction-budget preemption: after enough work, requeue the
             // fiber behind other runnable processes.
             p.total_reductions +|= 1;
@@ -2685,6 +2783,7 @@ fn procFiberMain(ctx: *anyopaque) callconv(.withStackAlign(.c, 16)) noreturn {
         }
     }
     p.state = .terminating;
+    sys_mod.appendTrace(p, .terminate, Pid.zero, 0, "");
     p.behavior.vtable.terminate(p.behavior.ctx, p, p.exit_reason);
     p.state = .finished;
     fiber.switchContext(&p.ctx, &node.sched_ctx);
@@ -2988,7 +3087,20 @@ pub fn call(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc
 pub fn callPriority(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator, priority: MessagePriority) !ReplyT {
     const node = lookupNode(to.node) orelse return error.NoProcess;
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, priority);
+    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, priority, .call);
+    defer resp.release(node);
+    switch (resp.payload) {
+        .none => return error.NoProcess,
+        .bytes => |b| return try edf.decode(ReplyT, alloc, b),
+    }
+}
+
+/// Synchronous system-priority call (`.system` envelope, priority `.max`)
+/// used by the `sys` protocol so requests work while a process is suspended.
+pub fn callSystemValue(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
+    const node = lookupNode(to.node) orelse return error.NoProcess;
+    const buf = try node.encodeValue(req);
+    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, .max, .system);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,
@@ -3012,7 +3124,7 @@ pub fn sendByName(node: *Node, remote_node: u32, name: []const u8, kind: MsgKind
 
 pub fn callByName(node: *Node, remote_node: u32, name: []const u8, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms, currentSendPriority(node));
+    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms, currentSendPriority(node), .call);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,

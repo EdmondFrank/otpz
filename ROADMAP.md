@@ -46,7 +46,13 @@ paths, and inspect/observer tree metadata. Phase 3 (`src/application.zig`) is
 implemented and tested: start phases and lifecycle hooks, included applications
 with cycle detection and direct-stop guard, layered env (runtime > config >
 defaults), topological `ensureAllStarted`, failure rollback, and node-shutdown
-hooks in reverse start order; Phases 4-5 below remain.
+hooks in reverse start order. Phase 4 (`src/sys.zig`) is implemented and
+tested: `.system`-envelope debug protocol with magic discriminator,
+suspend/resume with control-only fiber wakeups, get/replace state hooks for
+gen_server/gen_statem plus read-only snapshots for supervisors and the
+application controller, lazy bounded trace rings (call/cast/state/suspend/
+resume/terminate), generic runtime dispatch for custom behaviours, and
+inspect/observer suspended+tracing metadata; Phase 5 remains.
 
 ## Next milestone design — v0.2.0 Behaviours & supervision
 

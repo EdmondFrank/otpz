@@ -88,6 +88,16 @@
   trigger `code_change`/`migrate` and registry bookkeeping; `purge` removes
   versions with no live processes.
 
+- **Sys debug protocol**: `.system` envelopes (priority `.max`, EDF wire
+  with a magic discriminator, leaving hotload's empty system payload intact)
+  carry `get_status`/`get_state`/`replace_state`/`suspend`/`resume`/`trace`/
+  `get_log`. `Behavior.VTable.handle_system` lets behaviours answer; generic
+  control ops dispatch at runtime for behaviours without hooks. Suspended
+  processes dequeue only control messages (`.system`, `.stop`, untrappable
+  exit) while normal mailboxes stay queued. State hooks cover `gen_server`
+  (EDF state or `sys_get_state`/`sys_set_state`), `gen_statem` (state name +
+  data + transition trace), supervisors and the application controller.
+  Trace rings are lazily allocated and freed on disable or process exit.
 - **Observer**: `inspect.zig` takes scheduler-consistent, schema-versioned
   snapshots of the process table (including cumulative reductions, estimated
   memory, mailbox lanes and link/monitor/child relations), applications,

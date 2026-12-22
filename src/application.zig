@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const edf = @import("edf.zig");
 const runtime = @import("runtime.zig");
 const supervisor = @import("supervisor.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 const Node = runtime.Node;
@@ -78,6 +79,23 @@ pub const AppInfo = struct {
     effective_env: []const EnvEntry = &.{},
 };
 
+pub const AppSnapshot = struct {
+    name: []const u8,
+    description: []const u8,
+    version: []const u8,
+    state: []const u8,
+    start_type: []const u8,
+    top: Pid,
+    phases_completed: u32,
+    phases_total: u32,
+    included: []const []const u8,
+    included_by: []const u8,
+};
+
+pub const StateSnapshot = struct {
+    apps: []const AppSnapshot,
+};
+
 pub const Request = union(enum) {
     which_applications,
 };
@@ -123,6 +141,7 @@ pub const Controller = struct {
         .handle_exit = handleExitFn,
         .terminate = terminateFn,
         .destroy = destroyFn,
+        .handle_system = handleSystemFn,
     };
 
     fn findRecord(self: *Controller, name: []const u8) ?*Record {
@@ -135,6 +154,41 @@ pub const Controller = struct {
     fn initFn(ctx: *anyopaque, p: *Proc) anyerror!void {
         const self: *Controller = @ptrCast(@alignCast(ctx));
         self.pid = p.pid;
+    }
+
+    fn sysGetStateFn(ctx: *anyopaque, alloc: Allocator) anyerror![]u8 {
+        const self: *Controller = @ptrCast(@alignCast(ctx));
+        var apps: std.ArrayList(AppSnapshot) = .empty;
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        for (self.records.items) |*r| {
+            try apps.append(alloc, .{
+                .name = r.def.name,
+                .description = r.def.description,
+                .version = r.def.version,
+                .state = @tagName(r.state),
+                .start_type = @tagName(r.def.start_type),
+                .top = r.top orelse Pid.zero,
+                .phases_completed = r.phases_completed,
+                .phases_total = @intCast(r.def.phases.len),
+                .included = r.def.included,
+                .included_by = r.included_by orelse "",
+            });
+        }
+        const snap = StateSnapshot{ .apps = apps.items };
+        return edf.encode(alloc, snap);
+    }
+
+    fn sysStateNameFn(_: *anyopaque) []const u8 {
+        return "application";
+    }
+
+    fn handleSystemFn(ctx: *anyopaque, p: *Proc, env: *types.Envelope) anyerror!void {
+        sys.dispatch(.{
+            .ctx = ctx,
+            .get_state = sysGetStateFn,
+            .state_name = sysStateNameFn,
+        }, p, env);
     }
 
     fn handleFn(ctx: *anyopaque, p: *Proc, env: *types.Envelope) anyerror!void {
