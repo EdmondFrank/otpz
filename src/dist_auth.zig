@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const version = 1;
-const required_caps: u32 = 3; // HMAC-SHA256 and lifecycle
+const required_caps: u32 = 7; // HMAC-SHA256, lifecycle and process relations
 const prefix = 55;
 pub const max_hello = prefix + 1024;
 pub const hello_type = 1;

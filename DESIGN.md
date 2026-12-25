@@ -36,7 +36,7 @@ observe at each limit.
 ### Distributed failure semantics (v0.3.0)
 
 Peer lifecycle and pending-call cleanup are implemented. Remote process
-relations and higher-level RPC remain design targets.
+relations are supported; higher-level RPC remains planned.
 
 | OTP reference | otpz target | Failure contract |
 |---|---|---|
@@ -148,8 +148,8 @@ the handshake proves cookie possession but does not secure later traffic.
 No protocol or transport fallback is permitted.
 
 1. Dialer sends hello (1); acceptor replies with its own. Body: `OTPZ`,
-   `u8 version=1`, `u32 capabilities` (bits 0 and 1 required for HMAC and
-   lifecycle, respectively), `u32 max_frame`, 32 secure random bytes, `u16 name_len`, `u64 incarnation`,
+   `u8 version=1`, `u32 capabilities` (bits 0–2 required for HMAC,
+   lifecycle and process relations), `u32 max_frame`, 32 secure random bytes, `u16 name_len`, `u64 incarnation`,
    1–1024 name bytes. The smaller advertised frame limit wins.
 2. Dialer sends proof (8), then acceptor verifies and responds with proof (8).
    Each body is a 32-byte HMAC-SHA256 keyed by the cookie over `otpz/client`
@@ -160,6 +160,12 @@ No protocol or transport fallback is permitted.
    use `u16 len` and bytes. Send prepends `u32 node, u64 pid` and appends
    `u32 payload_len` plus EDF bytes. Empty ping (9) and pong (10) are handled
    by peer readers. Unknown types close the connection.
+4. Relation (11), operation (12) and result (13) carry EDF `Signal`,
+   `{ref, op}` and `{ref, result}` respectively. See `src/remote.zig`. Terminal
+   signals must match a live relation. The scheduler installs a spawned child's
+   relation before the child runs, and the caller's half before waking it.
+   A control timeout closes the session to clean up uncertain relations; it
+   does not imply rollback of a remote operation.
 
 An authenticated peer has a stable name hash, a random startup incarnation
 and a connection reference local to each endpoint. PID and reference counters
@@ -193,6 +199,7 @@ layered env, and the `sys` protocol). Remaining simplifications:
 - EDF v1 supports `std.StringHashMap` and `std.StringHashMapUnmanaged`.
   Other key types need entry lists. Order is unspecified; duplicate keys are
   rejected. Release borrowed decodes with `edf.deinitBorrowed`.
-- Remote monitors/links and remote stop are not implemented.
+- Remote process operations require a direct connection. The receiving node
+  explicitly authorizes spawn and stop; neither can be sent as mailbox control.
 - `gen_server` sends decode failures silently (no reply → caller times out)
   rather than crashing the server.

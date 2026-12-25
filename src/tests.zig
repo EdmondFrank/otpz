@@ -5727,7 +5727,7 @@ test "dist: mutual TLS verifies trust and DNS on both sides without downgrade" {
     for (0..2) |i| try std.testing.expect(otpz_test_identity(&cert[i], &key[i], 4096) == 1);
     const server_cfg = otp.dist.Tls{ .ca = pem(&cert[1]), .certificate = pem(&cert[0]), .private_key = pem(&key[0]), .peer_dns = "loop.test" };
     const client_cfg = otp.dist.Tls{ .ca = server_cfg.certificate, .certificate = server_cfg.ca, .private_key = pem(&key[1]), .peer_dns = "loop.test" };
-    const server = try Node.init(a, io, "tls-server", .{ .cookie = "test-only", .listen = addr, .distribution = .{ .tls = server_cfg }, .log_sink = .none });
+    const server = try Node.init(a, io, "tls-server", .{ .cookie = "test-only", .listen = addr, .distribution = .{ .tls = server_cfg, .remote = .{ .factories = RemoteFixture.policy.factories, .allow_spawn = RemoteFixture.allowSpawn, .allow_stop = RemoteFixture.allowStop } }, .log_sink = .none });
     defer server.deinit();
     _ = try CounterSrv.start(server, .{ .start = 42 }, .{ .name = "counter" });
     var bad_name = client_cfg;
@@ -5742,10 +5742,13 @@ test "dist: mutual TLS verifies trust and DNS on both sides without downgrade" {
         try std.testing.expectError(error.HandshakeFailed, bad.dist.connect(addr));
         try std.testing.expect(!server.dist.connected(bad.id));
     }
-    const client = try Node.init(a, io, "tls-client", .{ .cookie = "test-only", .distribution = .{ .tls = client_cfg }, .log_sink = .none });
+    const client = try Node.init(a, io, "operator", .{ .cookie = "test-only", .distribution = .{ .tls = client_cfg }, .log_sink = .none });
     defer client.deinit();
     const id = try client.dist.connect(addr);
     const get: Counter.Request = .get;
+    const spawned = try client.dist.spawn(id, "counter", Counter.Args{}, 1000);
+    try client.dist.stop(spawned, true, 1000);
+    try std.testing.expect(runtime.waitDead(server, spawned, 1000));
     for (0..8) |_| try std.testing.expectEqual(42, try client.dist.callByName(id, "counter", get, i64, 2000, a));
 }
 
@@ -5984,4 +5987,148 @@ test "dist: silent authenticated peer expires without TCP EOF" {
     t.join();
     try result;
     try std.testing.expect(capture.verified);
+}
+
+const RelationProbe = struct {
+    pub const State = struct { downs: u32 = 0, exits: u32 = 0, last: otp.Ref = 0, disconnected: bool = false, killed: bool = false };
+    pub const Reply = State;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return .{};
+    }
+    pub fn handle_call(st: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(State) {
+        return .{ .reply = st.* };
+    }
+    pub fn handle_down(st: *State, _: *gen_server.Context, _: Pid, ref: otp.Ref, reason: ExitReason) !gen_server.CastAction {
+        st.downs += 1;
+        st.last = ref;
+        st.disconnected = std.mem.eql(u8, reason.msg, "noconnection");
+        st.killed = reason.kind == .killed;
+        return .ok;
+    }
+    pub fn handle_exit(st: *State, _: *gen_server.Context, _: Pid, _: ExitReason) !gen_server.CastAction {
+        st.exits += 1;
+        return .ok;
+    }
+};
+const RelationSrv = gen_server.Server(RelationProbe);
+fn awaitRelations(node: *Node, watch: Pid, downs: u32, exits: u32) !RelationProbe.State {
+    for (0..500) |_| {
+        const got = try RelationSrv.call(node, watch, {}, 1000);
+        if (got.downs == downs and got.exits == exits) return got;
+        sleepMs(2);
+    }
+    return error.MissingRelationSignal;
+}
+
+const RemoteFixture = struct {
+    fn start(n: *Node, bytes: []const u8) !Pid {
+        const args = try edf.decode(Counter.Args, n.alloc, bytes);
+        return CounterSrv.start(n, args, .{});
+    }
+    fn allowSpawn(peer: []const u8, _: []const u8) bool {
+        return std.mem.eql(u8, peer, "operator");
+    }
+    fn allowStop(peer: []const u8, _: Pid, brutal: bool) bool {
+        return brutal and std.mem.eql(u8, peer, "operator");
+    }
+    const policy = otp.dist.remote.Policy{ .allow_unencrypted_control = true, .factories = &.{.{ .name = "counter", .start = start }}, .allow_spawn = allowSpawn, .allow_stop = allowStop };
+};
+
+test "dist: registered remote spawn, spawnMonitor, spawnLink and independent stop policy" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49651";
+    const server = try Node.init(a, io, "factory", .{ .cookie = "test-only", .listen = addr, .log_sink = .none, .distribution = .{ .remote = RemoteFixture.policy } });
+    defer server.deinit();
+    const client = try Node.init(a, io, "operator", .{ .cookie = "test-only", .log_sink = .none });
+    defer client.deinit();
+    const other = try Node.init(a, io, "unauthorized", .{ .cookie = "test-only", .log_sink = .none });
+    defer other.deinit();
+    const id = try client.dist.connect(addr);
+    _ = try other.dist.connect(addr);
+    const owner = try RelationSrv.start(client, {}, .{ .trap_exit = true });
+    const args = Counter.Args{ .start = 12 };
+    var protected_policy = RemoteFixture.policy;
+    protected_policy.allow_unencrypted_control = false;
+    const protected = try Node.init(a, io, "protected", .{ .cookie = "test-only", .listen = "127.0.0.1:49653", .log_sink = .none, .distribution = .{ .remote = protected_policy } });
+    defer protected.deinit();
+    _ = try client.dist.connect("127.0.0.1:49653");
+    try std.testing.expectError(error.Unauthorized, client.dist.spawn(protected.id, "counter", args, 1000));
+    try std.testing.expectEqual(0, protected.snapshot().spawned);
+    const before = server.snapshot().spawned;
+    try std.testing.expectError(error.Unauthorized, other.dist.spawn(id, "counter", args, 1000));
+    try std.testing.expectError(error.Unauthorized, client.dist.spawn(id, "unregistered", args, 1000));
+    try std.testing.expectError(error.SpawnFailed, client.dist.spawn(id, "counter", false, 1000));
+    try std.testing.expectError(error.NoProcess, client.dist.spawnMonitor(id, Pid.zero, "counter", args, 1000));
+    try std.testing.expectEqual(before, server.snapshot().spawned);
+    const pid = try client.dist.spawn(id, "counter", args, 1000);
+    try std.testing.expectError(error.Unauthorized, other.dist.stop(pid, true, 1000));
+    try std.testing.expectError(error.Unauthorized, client.dist.stop(pid, false, 1000));
+    const get: Counter.Request = .get;
+    var reply = try client.callPayload(runtime.currentPid(client), pid, .{ .bytes = try edf.encode(a, get) }, 1000);
+    defer reply.deinit(a);
+    try std.testing.expectEqual(12, try edf.decode(i64, a, reply.bytes));
+    try client.dist.stop(pid, true, 1000);
+    try std.testing.expect(runtime.waitDead(server, pid, 1000));
+    try std.testing.expectError(error.NoProcess, client.dist.stop(pid, true, 1000));
+    const watched = try client.dist.spawnMonitor(id, owner, "counter", args, 1000);
+    const linked = try client.dist.spawnLink(id, owner, "counter", args, 1000);
+    try client.dist.stop(watched.pid, true, 1000);
+    try client.dist.stop(linked, true, 1000);
+    const got = try awaitRelations(client, owner, 1, 1);
+    try std.testing.expect(got.killed);
+    try std.testing.expectEqual(watched.ref, got.last);
+}
+
+test "dist: cancel, unlink, trap_exit, stale DOWN and competing exit/disconnect" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49652";
+    const server = try Node.init(a, io, "relation-server", .{ .cookie = "test-only", .listen = addr, .log_sink = .none });
+    defer server.deinit();
+    const client = try Node.init(a, io, "relation-client", .{ .cookie = "test-only", .log_sink = .none });
+    defer client.deinit();
+    const watch = try RelationSrv.start(client, {}, .{ .trap_exit = true });
+    const barrier = try CounterSrv.start(server, .{}, .{ .name = "barrier" });
+    const get: Counter.Request = .get;
+    const id = try client.dist.connect(addr);
+    try std.testing.expectError(error.Unauthorized, client.dist.stop(barrier, true, 1000));
+    try std.testing.expectError(error.Unauthorized, client.dist.spawn(id, "counter", {}, 1000));
+    const cancelled = client.monitor(watch, barrier);
+    client.link(watch, barrier);
+    client.demonitor(cancelled);
+    client.unlink(watch, barrier);
+    _ = try client.dist.callByName(id, "barrier", get, i64, 1000, a);
+    const target = try CounterSrv.start(server, .{}, .{});
+    const ref = client.monitor(watch, target);
+    client.link(watch, target);
+    client.link(watch, target);
+    _ = try client.dist.callByName(id, "barrier", get, i64, 1000, a);
+    server.kill(target);
+    const got = try awaitRelations(client, watch, 1, 1);
+    try std.testing.expect(got.killed and got.last == ref);
+    try std.testing.expect(server.dist.signal(.{ .kind = .down, .from = target, .to = watch, .ref = ref }));
+    const untrapped = try CounterSrv.start(client, .{}, .{});
+    const opposite = try CounterSrv.start(server, .{}, .{});
+    client.link(untrapped, opposite);
+    const ref2 = client.monitor(watch, barrier);
+    _ = try client.dist.callByName(id, "barrier", get, i64, 1000, a);
+    server.dist.disconnect(client.id);
+    const lost = try awaitRelations(client, watch, 2, 1);
+    try std.testing.expect(lost.disconnected and lost.last == ref2);
+    try std.testing.expect(runtime.waitDead(client, untrapped, 1000));
+    try std.testing.expect(runtime.waitDead(server, opposite, 1000));
+    for (0..5) |i| {
+        _ = try client.dist.connect(addr);
+        const child = try CounterSrv.start(server, .{}, .{});
+        const r = client.monitor(watch, child);
+        _ = try client.dist.callByName(id, "barrier", get, i64, 1000, a);
+        server.kill(child);
+        server.dist.disconnect(client.id);
+        const final = try awaitRelations(client, watch, @intCast(i + 3), 1);
+        try std.testing.expectEqual(r, final.last);
+        try awaitPeer(client, id, false);
+    }
+    sleepMs(30);
+    try std.testing.expectEqual(7, (try RelationSrv.call(client, watch, {}, 1000)).downs);
 }

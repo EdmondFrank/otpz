@@ -27,6 +27,7 @@ pub const ExitReason = types.ExitReason;
 
 const net = std.Io.net;
 
+pub const remote = @import("remote.zig");
 pub const auth = @import("dist_auth.zig");
 pub const tls_enabled = @import("otpz_options").tls;
 /// Borrowed, NUL-terminated PEM data (not filenames) and an exact DNS SAN.
@@ -44,6 +45,7 @@ pub const Options = struct {
     connect_ms: u32 = 5000,
     handshake_ms: u32 = 5000,
     tls: ?Tls = null,
+    remote: remote.Policy = .{},
     heartbeat_ms: u32 = 5000,
     peer_timeout_ms: u32 = 15000,
     reconnect: bool = false,
@@ -58,6 +60,11 @@ const ftype_deliver: u8 = 2;
 const ftype_bye: u8 = 3;
 const ping = 9;
 const pong = 10;
+const relation_frame = 11;
+const operation_frame = 12;
+const result_frame = 13;
+const ControlRequest = struct { ref: Ref, op: remote.Operation };
+const Reply = struct { ref: Ref, result: remote.Result };
 
 pub const NodeEvent = struct {
     kind: enum { nodeup, nodedown },
@@ -426,12 +433,98 @@ pub const Manager = struct {
         return id;
     }
 
+    pub fn abortPeer(self: *Manager, id: u32) void {
+        const peer = self.findPeer(id) orelse return;
+        defer peer.release();
+        self.peerClosed(peer);
+    }
+
+    pub fn signal(self: *Manager, sig: remote.Signal) bool {
+        const peer = self.findPeer(sig.to.node) orelse return false;
+        defer peer.release();
+        const bytes = edf.encode(self.node.alloc, sig) catch return false;
+        defer self.node.alloc.free(bytes);
+        writeFrame(peer, relation_frame, bytes) catch return false;
+        return true;
+    }
+
+    fn operation(self: *Manager, id: u32, op: remote.Operation, timeout_ms: u32) !remote.SpawnResult {
+        const n = self.node;
+        const bytes = try edf.encode(n.alloc, op);
+        var answer = try n.controlCall(id, bytes, timeout_ms);
+        defer answer.deinit(n.alloc);
+        const reply = try edf.decode(Reply, n.alloc, answer.bytes);
+        return switch (reply.result.status) {
+            .ok => .{ .pid = reply.result.pid, .ref = reply.ref },
+            .denied => error.Unauthorized,
+            .missing => error.NoProcess,
+            .failed => error.SpawnFailed,
+        };
+    }
+
+    fn spawnWith(self: *Manager, id: u32, owner: Pid, name: []const u8, args: anytype, mode: remote.SpawnMode, timeout_ms: u32) !remote.SpawnResult {
+        const encoded = try edf.encode(self.node.alloc, args);
+        defer self.node.alloc.free(encoded);
+        return self.operation(id, .{ .spawn = .{ .name = name, .owner = owner, .args = encoded, .mode = mode } }, timeout_ms);
+    }
+
+    pub fn spawn(self: *Manager, id: u32, name: []const u8, args: anytype, timeout_ms: u32) !Pid {
+        return (try self.spawnWith(id, runtime.currentPid(self.node), name, args, .plain, timeout_ms)).pid;
+    }
+    pub fn spawnLink(self: *Manager, id: u32, owner: Pid, name: []const u8, args: anytype, timeout_ms: u32) !Pid {
+        return (try self.spawnWith(id, owner, name, args, .link, timeout_ms)).pid;
+    }
+    pub fn spawnMonitor(self: *Manager, id: u32, owner: Pid, name: []const u8, args: anytype, timeout_ms: u32) !remote.SpawnResult {
+        return self.spawnWith(id, owner, name, args, .monitor, timeout_ms);
+    }
+    pub fn stop(self: *Manager, target: Pid, brutal: bool, timeout_ms: u32) !void {
+        _ = try self.operation(target.node, .{ .stop = .{ .pid = target, .brutal = brutal } }, timeout_ms);
+    }
+
+    fn control(self: *Manager, peer: *Peer, kind: u8, body: []const u8) !void {
+        const node = self.node;
+        var arena = std.heap.ArenaAllocator.init(node.alloc);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        switch (kind) {
+            relation_frame => remote.receive(node, peer.node_id, try edf.decodeBorrowed(remote.Signal, alloc, body)),
+            operation_frame => {
+                const req = try edf.decodeBorrowed(ControlRequest, alloc, body);
+                if (req.ref == 0) return error.BadFrame;
+                const result = remote.execute(node, peer.node_id, peer.name, req.ref, req.op);
+                const bytes = try edf.encode(alloc, Reply{ .ref = req.ref, .result = result });
+                try writeFrame(peer, result_frame, bytes);
+            },
+            result_frame => {
+                const reply = try edf.decode(Reply, alloc, body);
+                node.controlReply(peer.node_id, peer.connection, reply.ref, reply.result);
+            },
+            else => unreachable,
+        }
+    }
+
     /// Pin the pending call to the very session used for its write.
     pub fn sendCall(self: *Manager, slot: *runtime.PendingCall, from: Pid, ref: Ref, kind: MsgKind, bytes: []u8, target: Target) bool {
         defer self.node.alloc.free(bytes);
         const peer = self.findPeer(slot.target.node) orelse return false;
         defer peer.release();
         slot.connection = peer.connection;
+        if (kind == .system) {
+            if (slot.target.id != 0) return false;
+            const op = edf.decodeBorrowed(remote.Operation, self.node.alloc, bytes) catch return false;
+            defer edf.deinitBorrowed(remote.Operation, self.node.alloc, op);
+            slot.control = switch (op) {
+                .spawn => |req| blk: {
+                    if (req.mode != .plain and !self.node.isAlive(req.owner)) return false;
+                    break :blk .{ .owner = req.owner, .mode = req.mode };
+                },
+                .stop => .{ .owner = from, .mode = .plain },
+            };
+            const request = edf.encode(self.node.alloc, ControlRequest{ .ref = ref, .op = op }) catch return false;
+            defer self.node.alloc.free(request);
+            writeFrame(peer, operation_frame, request) catch return false;
+            return true;
+        }
         if (bytes.len > peer.limit) return false;
         const body = buildDeliver(self.node.alloc, kind, from, ref, target, 0, .{}, bytes) catch return false;
         defer self.node.alloc.free(body);
@@ -853,16 +946,16 @@ fn exchange(peer: *Peer, client: bool) !void {
     const local = try auth.hello(node.alloc, node.io, node.name, peer.limit, node.incarnation);
     defer node.alloc.free(local);
     if (client) try writeFrameRaw(peer, auth.hello_type, local);
-    const remote = try readFrame(peer, auth.max_hello);
-    defer node.alloc.free(remote.body);
-    if (remote.ftype != auth.hello_type) return error.BadHello;
-    const hello = try auth.parse(remote.body);
+    const received = try readFrame(peer, auth.max_hello);
+    defer node.alloc.free(received.body);
+    if (received.ftype != auth.hello_type) return error.BadHello;
+    const hello = try auth.parse(received.body);
     peer.incarnation = hello.incarnation;
     peer.node_id = runtime.nodeId(hello.name);
     if (peer.node_id == node.id) return error.SelfConnection;
     if (!client) try writeFrameRaw(peer, auth.hello_type, local);
-    const first = if (client) local else remote.body;
-    const second = if (client) remote.body else local;
+    const first = if (client) local else received.body;
+    const second = if (client) received.body else local;
     const mine = auth.proof(node.cookie, client, first, second);
     if (client) try writeFrameRaw(peer, auth.proof_type, &mine);
     const reply = try readFrame(peer, 32);
@@ -886,6 +979,7 @@ const Incoming = struct {
         if (!p.alive.load(.acquire)) return;
         const mgr = &node.dist;
         switch (frame.kind) {
+            relation_frame, operation_frame, result_frame => mgr.control(p, frame.kind, frame.body) catch mgr.peerClosed(p),
             ftype_deliver => mgr.handleDeliver(p, frame.body),
             ftype_event_sub => mgr.handleEventSub(p, frame.body),
             ftype_event_unsub => mgr.handleEventUnsub(p, frame.body),
@@ -906,7 +1000,7 @@ fn peerReaderLoop(peer: *Peer) void {
         switch (frame.ftype) {
             ping => if (frame.body.len != 0) break else writeFrame(peer, pong, "") catch break,
             pong => if (frame.body.len != 0) break,
-            ftype_deliver, ftype_event_sub, ftype_event_unsub, ftype_event_send, ftype_event_sub_ack => {
+            relation_frame, operation_frame, result_frame, ftype_deliver, ftype_event_sub, ftype_event_unsub, ftype_event_send, ftype_event_sub_ack => {
                 var incoming = Incoming{ .peer = peer, .body = frame.body, .kind = frame.ftype };
                 node.runOnScheduler(Incoming.deliver, &incoming);
             },

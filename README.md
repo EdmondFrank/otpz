@@ -134,7 +134,16 @@ an authenticated connection drops (jittered exponential backoff; defaults
 local retries. `heartbeat_ms` must be positive and below `peer_timeout_ms`.
 
 Every payload is EDF-encoded, so local and remote messaging share one path.
-Monitors/links are local-only in this version.
+`node.monitor`, `demonitor`, `link` and `unlink` also work with remote PIDs.
+Disconnection ends these relations with `noconnection`; reconnect does not
+recreate them. Linked processes use the same `trap_exit` rules as local links.
+
+`dist.spawn`, `spawnLink`, `spawnMonitor` and `stop` require explicit server
+policy (`distribution.remote`). Supply named `otp.dist.remote.Factory` entries
+and independent `allow_spawn` and `allow_stop` callbacks. Factory arguments
+are borrowed EDF bytes: decode or copy before returning a newly spawned PID.
+Callbacks run on the scheduler; never block them. Stop acknowledges a request,
+not process death. Monitor first if you need to wait for termination.
 
 ## Hot code loading
 
@@ -198,7 +207,7 @@ sender count), `--help`.
 
 Differences from the Go upstream: the scheduler is a single cooperative
 thread, so senders yield every 64 messages (the scheduler's per-turn receive
-budget) and check the pong's count at the end. otpz has no remote spawn, so
+budget) and check the pong's count at the end. To exclude startup time,
 network pongs are pre-registered on the server node (`pong_0..`) and
 addressed by name over the TCP wire protocol; a `count` call after each
 2048-message batch is both the completion check and a FIFO barrier that keeps
@@ -307,8 +316,10 @@ here to register the process name and to open the results collector's file).
   alone does not enable TLS.
 - Messages must be EDF-serializable. Pass typed values to `call`/`send`
   (`anytype` parameters do not coerce enum literals — use `const r: Req = .get;`).
-- Monitors/links across nodes, remote process spawning, and remote stop are not
-  implemented; they report `NoProcess`/DOWN immediately.
+- Spawn/stop require TLS unless `allow_unencrypted_control` is explicitly
+  enabled for isolated tests. All cookie holders are trusted cluster members;
+  a node name is not an independent credential. Restrict certificates and
+  cookies to a single trust domain.
 - Preemption is cooperative and reduction-based: a CPU-bound loop that never
   calls runtime functions should call `runtime.bumpReductions`/`runtime.yield`.
   Fiber stacks are pooled lazily by size and do not grow mid-execution; pass
@@ -340,11 +351,10 @@ phases/included apps and tree badges for dynamic, significant and
 
 **Completed:** v0.1.0 runtime foundations and v0.2.0 behaviours & supervision.
 Named remote calls, PID routing, distributed events and the embedded observer
-are available today. v0.3.0 Phases 1–2 add authenticated distribution,
-optional mutual TLS, transport limits, EDF string maps and peer lifecycle.
+are available today. v0.3.0 Phases 1–3 add authenticated distribution,
+optional mutual TLS, transport limits, EDF string maps, peer lifecycle and remote process operations.
 
-- **Next — v0.3.0:** remote
-  monitors, links, spawn, stop and typed RPC.
+- **Next — v0.3.0:** typed RPC, request collection and integration tours.
 - **v0.4.0–v0.6.0:** cluster coordination and failover, shared storage and
   standard behaviours, then diagnostics and metrics export.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,

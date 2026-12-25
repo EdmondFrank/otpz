@@ -260,7 +260,7 @@ pub const ChildSpec = struct { ..., significant: bool = false };
 
 Today `src/dist.zig` supports named calls and sends, remote PID routing and
 pub/sub over TCP. Phase 1 implements [wire v1](DESIGN.md#distribution-wire-v1).
-Use verified TLS outside trusted networks. Phases 3–4 remain planned.
+Use verified TLS outside trusted networks. Phase 4 remains planned.
 
 ### Phase 1 — Wire protocol and security (complete)
 
@@ -284,7 +284,7 @@ Use verified TLS outside trusted networks. Phases 3–4 remain planned.
 - Reconnect with bounded exponential backoff and jitter. Test delayed frames
   and stale disconnect callbacks against a replacement connection.
 
-### Phase 3 — Remote process operations
+### Phase 3 — Remote process operations (complete)
 
 - Implement remote `monitor`/`demonitor` and `link`/`unlink` with `DOWN` and
   `EXIT` propagation. Reuse local trap-exit and kill semantics. Test process
@@ -308,10 +308,10 @@ Use verified TLS outside trusted networks. Phases 3–4 remain planned.
 - [x] Captured handshakes contain no plaintext cookie. Bad credentials,
       untrusted certificates and incompatible versions fail closed.
 - [x] Oversized frames, stalled handshakes and full queues respect limits.
-- [ ] Each active monitor gets one terminal notification even if exit races
+- [x] Each active monitor gets one terminal notification even if exit races
       disconnect. Remote links honor `trap_exit`.
-- [ ] Unauthorized spawn and stop requests have no side effects.
-- [ ] Reconnect neither replays messages nor revives stale PIDs. Repeated
+- [x] Unauthorized spawn and stop requests have no side effects.
+- [x] Reconnect neither replays messages nor revives stale PIDs. Repeated
       partitions leave no pending calls or monitors from the lost connection.
 - [ ] Two- and three-node tests, examples and local regression benchmarks pass.
 

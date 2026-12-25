@@ -8,6 +8,7 @@ const types = @import("types.zig");
 const edf = @import("edf.zig");
 const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
+const remote = @import("remote.zig");
 const dist_mod = @import("dist.zig");
 const hotload_mod = @import("hotload.zig");
 const sys_mod = @import("sys.zig");
@@ -347,6 +348,7 @@ pub const CallError = error{ NoProcess, Timeout, TargetDown };
 
 pub const PendingCall = struct {
     connection: u64 = 0,
+    control: ?remote.Attachment = null,
     ref: Ref = 0,
     target: Pid = Pid.zero,
     done: bool = false,
@@ -1586,7 +1588,10 @@ pub const Node = struct {
     }
 
     fn pushMsgLocal(self: *Node, p: *Proc, msg: *Msg) bool {
-        if (!self.admitMsg(p)) {
+        // Remote terminal signals are backed by an existing relation, not
+        // ordinary traffic. Losing one leaves a supervisor waiting forever.
+        const terminal = (msg.kind == .down or msg.kind == .exit) and msg.from.node != self.id;
+        if (!terminal and !self.admitMsg(p)) {
             self.releaseMsg(msg);
             return false;
         }
@@ -1743,7 +1748,7 @@ pub const Node = struct {
             .reply => {
                 if (connection != 0) {
                     const slot = self.pending.get(env.ref) orelse return env.deinit(self.alloc);
-                    if (slot.target.node != env.from.node or slot.connection != connection) return env.deinit(self.alloc);
+                    if (slot.control != null or slot.target.node != env.from.node or slot.connection != connection) return env.deinit(self.alloc);
                 }
                 const err: ?CallError = if (env.err != 0) error.NoProcess else null;
                 const payload = env.payload;
@@ -1821,6 +1826,34 @@ pub const Node = struct {
             return .{ .bytes = bytes };
         }
         return resp.payload;
+    }
+
+    /// A dedicated frame, never a user-addressable mailbox name. Only the
+    /// distribution manager can interpret the payload as a control request.
+    pub fn controlCall(self: *Node, id: u32, bytes: []u8, timeout_ms: u32) !Payload {
+        if (id == self.id) {
+            self.alloc.free(bytes);
+            return error.InvalidTarget;
+        }
+        const resp = try self.callRaw(currentPid(self), .{ .pid = .{ .node = id } }, bytes, null, timeout_ms, .normal, .system);
+        return resp.payload;
+    }
+
+    pub fn controlReply(self: *Node, peer: u32, connection: u64, ref: Ref, result: remote.Result) void {
+        const slot = self.pending.get(ref) orelse return;
+        if (slot.connection != connection or slot.target.node != peer) return;
+        const attachment = slot.control orelse return;
+        if (result.status == .ok and (result.pid.node != peer or result.pid.id == 0)) return;
+        const bytes = edf.encode(self.alloc, .{ .ref = ref, .result = result }) catch {
+            self.dist.abortPeer(peer);
+            return self.completePendingByRef(ref, .none, error.TargetDown);
+        };
+        if (result.status == .ok) remote.attach(self, attachment, result.pid, ref) catch {
+            self.alloc.free(bytes);
+            self.dist.abortPeer(peer);
+            return self.completePendingByRef(ref, .none, error.TargetDown);
+        };
+        self.completePendingByRef(ref, .{ .bytes = bytes }, null);
     }
 
     fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
@@ -2158,6 +2191,7 @@ pub const Node = struct {
     pub fn peerChange(self: *Node, change: dist_mod.NodeEvent) void {
         std.debug.assert(self.onScheduler());
         if (change.kind == .nodedown) {
+            remote.disconnected(self, change.node_id);
             var it = self.pending.iterator();
             while (it.next()) |entry| {
                 const slot = entry.value_ptr.*;
@@ -2280,6 +2314,10 @@ pub const Node = struct {
     }
 
     fn linkDirect(self: *Node, a: Pid, b: Pid) void {
+        if (a.node != self.id or b.node != self.id) {
+            if (a.node == self.id) remote.link(self, a, b, true) else if (b.node == self.id) remote.link(self, b, a, true);
+            return;
+        }
         const pa = self.procs.get(a.id);
         const pb = self.procs.get(b.id);
         if (pa == null or pb == null or !pa.?.alive.load(.acquire) or !pb.?.alive.load(.acquire)) {
@@ -2293,6 +2331,10 @@ pub const Node = struct {
     pub fn unlink(self: *Node, a: Pid, b: Pid) void {
         if (!self.onScheduler()) {
             self.post(.{ .unlink = .{ .a = a, .b = b } });
+            return;
+        }
+        if (a.node != self.id or b.node != self.id) {
+            if (a.node == self.id) remote.link(self, a, b, false) else if (b.node == self.id) remote.link(self, b, a, false);
             return;
         }
         if (self.procs.get(a.id)) |pa| removePid(&pa.links, b);
@@ -2310,8 +2352,9 @@ pub const Node = struct {
 
     fn monitorDirect(self: *Node, watcher: Pid, target: Pid) Ref {
         const ref = self.newRef();
+        if (watcher.node != self.id) return ref;
         if (target.node != self.id) {
-            self.sendDownNoproc(watcher, target, ref);
+            remote.monitor(self, watcher, target, ref);
             return ref;
         }
         const pt = self.procs.get(target.id);
@@ -2344,7 +2387,10 @@ pub const Node = struct {
     fn demonitorDirect(self: *Node, ref: Ref) void {
         var it = self.procs.valueIterator();
         while (it.next()) |pp| {
-            removeWatcherByRef(&pp.*.watchers, ref);
+            for (pp.*.monitored.items) |m| {
+                if (m.ref == ref and m.pid.node != self.id) remote.cancel(self, pp.*.pid, m);
+            }
+            removeWatcherByRef(&pp.*.watchers, self.id, ref);
             removeMonitoredByRef(&pp.*.monitored, ref);
         }
     }
@@ -2363,18 +2409,30 @@ pub const Node = struct {
         const links = self.alloc.dupe(Pid, p.links.items) catch &[_]Pid{};
         defer self.alloc.free(links);
         for (p.monitored.items) |m| {
-            if (self.procs.get(m.pid.id)) |other| removeWatcherByRef(&other.watchers, m.ref);
+            if (m.pid.node != self.id) {
+                remote.cancel(self, p.pid, m);
+                continue;
+            }
+            if (self.procs.get(m.pid.id)) |other| removeWatcherByRef(&other.watchers, self.id, m.ref);
         }
         for (links) |l| {
+            if (l.node != self.id) {
+                remote.terminal(self, p.pid, l, 0, reason);
+                continue;
+            }
             if (self.procs.get(l.id)) |other| removePid(&other.links, p.pid);
         }
         p.watchers.clearRetainingCapacity();
         p.monitored.clearRetainingCapacity();
         p.links.clearRetainingCapacity();
         for (watchers) |w| {
-            if (w.pid.node != self.id) continue;
+            if (w.pid.node != self.id) {
+                remote.terminal(self, p.pid, w.pid, w.ref, reason);
+                continue;
+            }
+            if (self.lookupProc(w.pid)) |watcher| removeMonitoredByRef(&watcher.monitored, w.ref);
             const msg = self.newMsg(.down, p.pid, w.pid, w.ref, null, null) orelse continue;
-            msg.reason = reason.dupe(self.alloc) catch reason;
+            msg.reason = reason.dupe(self.alloc) catch ExitReason.crash("out_of_memory");
             _ = self.enqueueMsgLocal(w.pid, msg);
         }
         for (links) |l| self.exitSignal(p.pid, l, reason);
@@ -2544,6 +2602,7 @@ pub const Node = struct {
                         if (self.pending.fetchRemove(slot.ref)) |kv| {
                             if (kv.value == slot) {
                                 _ = self.metrics.call_timeouts.fetchAdd(1, .monotonic);
+                                if (slot.control != null) self.dist.abortPeer(slot.target.node);
                                 self.completeSlotError(slot, error.Timeout);
                             }
                         }
@@ -2638,7 +2697,9 @@ pub const Node = struct {
                 c.wait.complete(io, {});
             },
             .cancel_pending => |c| {
-                _ = self.pending.remove(c.ref);
+                if (self.pending.fetchRemove(c.ref)) |kv| {
+                    if (kv.value.control != null) self.dist.abortPeer(kv.value.target.node);
+                }
                 c.wait.complete(io, {});
             },
             .event_register => |c| c.wait.complete(io, self.events.register(self, c.name, c.owner)),
@@ -2919,10 +2980,10 @@ fn removePid(list: *std.ArrayList(Pid), pid: Pid) void {
     }
 }
 
-fn removeWatcherByRef(list: *std.ArrayList(Watcher), ref: Ref) void {
+fn removeWatcherByRef(list: *std.ArrayList(Watcher), owner: u32, ref: Ref) void {
     var i: usize = 0;
     while (i < list.items.len) {
-        if (list.items[i].ref == ref) {
+        if (list.items[i].pid.node == owner and list.items[i].ref == ref) {
             _ = list.orderedRemove(i);
         } else i += 1;
     }
