@@ -23,6 +23,8 @@ src/
                    fan-out with subscription sharing
   dist.zig         TCP wire protocol: versioned HMAC handshake, deliver and event
                    frames, send/cast/call by registered name, remote pid routing
+  remote.zig       process relations and remote operation policy
+  rpc.zig          typed calls, casts, request handles and multicall
   hotload.zig      two-version module registry: load / start / upgrade / purge
   log.zig          level-filtered logger (stderr / capture sink)
   metrics.zig      atomic counters + named counter/gauge registry
@@ -144,6 +146,26 @@ and independent `allow_spawn` and `allow_stop` callbacks. Factory arguments
 are borrowed EDF bytes: decode or copy before returning a newly spawned PID.
 Callbacks run on the scheduler; never block them. Stop acknowledges a request,
 not process death. Monitor first if you need to wait for termination.
+
+### Typed RPC
+
+```zig
+const rpc = otp.rpc;
+var pending = try rpc.request(node, remote_id, "counter", get_req, i64, 1000);
+defer pending.deinit(); // also cancels an uncollected request locally
+const count = try pending.collect(alloc);
+const results = try rpc.multicall(node, ids, "counter", get_req, i64, 1000, alloc);
+defer rpc.freeOutcomes(i64, alloc, results);
+```
+
+`rpc.call` submits and collects one request. `rpc.cast` confirms admission,
+not execution. `multicall` submits all calls before waiting and preserves input
+order, including duplicates. Each `result` is a Zig error union: distinguish
+`Timeout`, `Transport`, `NoProcess`, `RemoteFailure` (remote handler threw) and
+`InvalidReply`. A deadline of zero waits indefinitely. Deadlines run from
+submission. Request handles are single-owner: do not copy or concurrently use
+them. Collect or deinit before node teardown. Free owned single replies with
+`otp.edf.deinit`. Cancellation and timeout never roll back remote work.
 
 ## Hot code loading
 
@@ -276,6 +298,8 @@ zig build run-tour-05   # gen_statem: states, transitions, state/event timeouts
 zig build run-tour-06   # dynamic children by id, auto_shutdown and significant children
 zig build run-tour-07   # application phases, hooks, included apps, layered env
 zig build run-tour-08   # sys debug protocol: state, trace and suspend/resume
+zig build run-tour-09   # authorized remote spawn, monitor and shutdown
+zig build run-tour-10   # async RPC and partial results across three nodes
 ```
 
 - `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
@@ -349,14 +373,12 @@ phases/included apps and tree badges for dynamic, significant and
 
 ## Roadmap
 
-**Completed:** v0.1.0 runtime foundations and v0.2.0 behaviours & supervision.
-Named remote calls, PID routing, distributed events and the embedded observer
-are available today. v0.3.0 Phases 1–3 add authenticated distribution,
-optional mutual TLS, transport limits, EDF string maps, peer lifecycle and remote process operations.
+**Implemented through v0.3.0:** runtime foundations, behaviours and supervision,
+authenticated distribution, optional mutual TLS, peer lifecycle, remote process
+operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
-- **Next — v0.3.0:** typed RPC, request collection and integration tours.
-- **v0.4.0–v0.6.0:** cluster coordination and failover, shared storage and
-  standard behaviours, then diagnostics and metrics export.
+- **Next — v0.4.0:** cluster coordination, discovery and application failover.
+- **v0.5.0–v0.6.0:** shared storage, standard behaviours and diagnostics.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.
 

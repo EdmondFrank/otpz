@@ -54,6 +54,8 @@ pub fn build(b: *std.Build) void {
         .{ .step = "run-tour-06", .file = "examples/tour/06_dynamic_supervisor.zig", .exe = "otpz-tour-06", .desc = "Tour 06: dynamic children by id, auto_shutdown" },
         .{ .step = "run-tour-07", .file = "examples/tour/07_application_lifecycle.zig", .exe = "otpz-tour-07", .desc = "Tour 07: application phases, hooks, included apps, layered env" },
         .{ .step = "run-tour-08", .file = "examples/tour/08_sys.zig", .exe = "otpz-tour-08", .desc = "Tour 08: sys get/replace state, trace and suspend/resume" },
+        .{ .step = "run-tour-09", .file = "examples/tour/09_remote.zig", .exe = "otpz-tour-09", .desc = "Tour 09: authorized remote spawn, monitor and stop" },
+        .{ .step = "run-tour-10", .file = "examples/tour/10_rpc.zig", .exe = "otpz-tour-10", .desc = "Tour 10: split-phase RPC and partial multicall results" },
         .{ .step = "run-observer", .file = "examples/observer.zig", .exe = "otpz-observer", .desc = "Run the observer demo (embedded HTTP UI/API)" },
     };
     for (examples) |ex| {

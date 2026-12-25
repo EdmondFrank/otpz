@@ -1,5 +1,37 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.3.0 distribution phase checks (otpz only)
+
+Zig 0.17.0, macOS arm64, ReleaseFast benchmarks over authenticated loopback
+TCP without TLS. These are short regression checks, not cross-runtime or TLS
+throughput claims. Counts are tests passed with TLS enabled in Debug and
+ReleaseSafe. Throughputs are ops/s. Baseline: one sample; phases: median of
+three runs, except the additional phase 3 pub/sub check below.
+
+| Revision | Tests | Local 1:1 | Network 1:1 | Pub/sub (3,000) |
+|---|---:|---:|---:|---:|
+| Before phase 1 | — | 11,148,169 | 224,693 | 8,102,633 |
+| Wire and security | 87 | 31,031,008 | 227,576 | 8,695,652 |
+| Peer lifecycle | 90 | 39,097,505 | 406,918 | 9,387,233 |
+| Remote processes | 92 | 37,081,672 | 386,472 | 3,401,523 |
+| RPC and integration | 94 | 22,686,458 | 400,336 | 9,602,550 |
+
+Phase 3's low pub/sub result did not repeat: seven more runs of the built
+binary had a median of 9,742,885 ops/s. Local 1:1 was also noisy (11.1–39.0M
+ops/s in phase 4); do not infer a stable speedup. Phase 4 delivered all 100,000
+messages in the four-sender network check (420,172 ops/s) and reached 10,809,837
+deliveries/s in the 100,000-subscriber smoke test. The ping and pub/sub checks
+measure existing message paths, not RPC latency or connection setup.
+
+```sh
+zig build bench-ping -- --local11 --network11 --messages 100000
+zig build bench-ping -- --networkNN --senders 4 --messages 25000
+zig build bench-pubsub -- --nodes 3 --per-node 1000
+zig build bench-pubsub -- --quick
+```
+
+## v0.2.0 cross-runtime comparison
+
 Measured on **Apple M4** (Darwin arm64, macOS 26.5.2), 3 runs per stack,
 median reported. Each micro-benchmark case has a 25 ms warmup and a ~200 ms
 measurement window. Ping cases are one-shot (elapsed to deliver all messages).

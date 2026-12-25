@@ -1,9 +1,8 @@
 # otpz Roadmap
 
-**Next: v0.3.0 — secure distribution & remote processes.** Runtime foundations
-(v0.1.0) and behaviours & supervision (v0.2.0) are complete. We need to know
-what happens to a call, link or monitor when a connection breaks before we
-build discovery and failover on top of it.
+**Next: v0.4.0 — cluster coordination & discovery.** The four v0.3.0 phases
+are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
+verification scope. Milestone completion does not imply a published release.
 
 The [Erlang/OTP documentation](https://www.erlang.org/doc/readme.html) and
 [OTP Design Principles](https://www.erlang.org/doc/system/design_principles.html)
@@ -256,11 +255,11 @@ pub const ChildSpec = struct { ..., significant: bool = false };
    to be encodable; provide optional custom hooks (`sys_get_state` /
    `sys_set_state`) and keep the default EDF path only for encodable states.
 
-## Next milestone design — v0.3.0 Secure distribution & remote processes
+## Completed milestone design — v0.3.0 Secure distribution & remote processes
 
 Today `src/dist.zig` supports named calls and sends, remote PID routing and
 pub/sub over TCP. Phase 1 implements [wire v1](DESIGN.md#distribution-wire-v1).
-Use verified TLS outside trusted networks. Phase 4 remains planned.
+Use verified TLS outside trusted networks. See tours 09 and 10.
 
 ### Phase 1 — Wire protocol and security (complete)
 
@@ -293,7 +292,7 @@ Use verified TLS outside trusted networks. Phase 4 remains planned.
   behaviours. Establish links or monitors before reporting spawn success.
   Authorize remote spawn and stop separately from peer authentication.
 
-### Phase 4 — RPC and integration
+### Phase 4 — RPC and integration (complete)
 
 - Add typed `rpc.call`, `rpc.cast`, `rpc.multicall`, asynchronous request
   handles and response collection. Distinguish timeout, transport failure and
@@ -313,11 +312,9 @@ Use verified TLS outside trusted networks. Phase 4 remains planned.
 - [x] Unauthorized spawn and stop requests have no side effects.
 - [x] Reconnect neither replays messages nor revives stale PIDs. Repeated
       partitions leave no pending calls or monitors from the lost connection.
-- [ ] Two- and three-node tests, examples and local regression benchmarks pass.
+- [x] Two- and three-node tests, examples and local regression benchmarks pass.
 
-## Follow-on milestones
-
-### v0.4.0 — Cluster coordination & discovery
+## Next milestone design — v0.4.0 Cluster coordination & discovery
 
 Start with static peers and pluggable discovery. Add distributed names with
 explicit conflict resolution and process groups with membership subscriptions
@@ -326,6 +323,8 @@ explicit conflict resolution and process groups with membership subscriptions
 partition guarantees before adding multi-hop routes where needed. Exercise
 application start/stop, takeover and failover under partition and rejoin;
 a lost connection alone is not proof that the old owner stopped.
+
+## Follow-on milestones
 
 ### v0.5.0 — Shared storage & standard behaviours
 

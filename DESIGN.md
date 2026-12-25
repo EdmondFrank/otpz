@@ -35,8 +35,12 @@ observe at each limit.
 
 ### Distributed failure semantics (v0.3.0)
 
-Peer lifecycle and pending-call cleanup are implemented. Remote process
-relations are supported; higher-level RPC remains planned.
+`rpc.zig` uses heap-stable runtime pending slots and the existing timer heap,
+not one thread per call. External collectors wait on a condition; process
+collectors yield their fiber. The scheduler unregisters the reference and timer
+before freeing a cancelled slot. Late replies are discarded. Deliver reply
+error byte 1 means no process, 2 means a remote callback failed; exception
+text is not exposed.
 
 | OTP reference | otpz target | Failure contract |
 |---|---|---|

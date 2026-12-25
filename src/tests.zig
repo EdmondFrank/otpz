@@ -6132,3 +6132,92 @@ test "dist: cancel, unlink, trap_exit, stale DOWN and competing exit/disconnect"
     sleepMs(30);
     try std.testing.expectEqual(7, (try RelationSrv.call(client, watch, {}, 1000)).downs);
 }
+
+test "rpc: ordered mixed outcomes, fanout deadlines, cancellation and late replies" {
+    const rpc = otp.rpc;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49661";
+    const n = try Node.init(a, io, "rpc-caller", .{ .cookie = "test-only", .log_sink = .none });
+    defer n.deinit();
+    const b = try Node.init(a, io, "rpc-server", .{ .cookie = "test-only", .listen = addr, .log_sink = .none });
+    defer b.deinit();
+    const id = try n.dist.connect(addr);
+    const get: Counter.Request = .get;
+    _ = try CounterSrv.start(b, .{ .start = 10 }, .{ .name = "counter" });
+    _ = try CounterSrv.start(n, .{ .start = 7 }, .{ .name = "counter" });
+    try rpc.cast(n, id, "counter", Counter.Msg{ .add_async = 2 });
+    const out = try rpc.multicall(n, &.{ id, n.id, id, id +% 1 }, "counter", get, i64, 1000, a);
+    defer rpc.freeOutcomes(i64, a, out);
+    try std.testing.expectEqual(12, try out[0].result);
+    try std.testing.expectEqual(7, try out[1].result);
+    try std.testing.expectEqual(12, try out[2].result);
+    try std.testing.expectError(error.Transport, out[3].result);
+    const empty = try rpc.multicall(n, &.{}, "counter", get, i64, 1000, a);
+    defer rpc.freeOutcomes(i64, a, empty);
+    try std.testing.expectEqual(0, empty.len);
+    try std.testing.expectError(error.InvalidReply, rpc.call(n, id, "counter", get, bool, 1000, a));
+    try std.testing.expectError(error.NoProcess, rpc.call(n, id, "missing", get, i64, 1000, a));
+    var received = std.atomic.Value(u32).init(0);
+    _ = try gen_server.Server(PendingProbe).start(b, &received, .{ .name = "wait" });
+    var slow = try rpc.request(n, id, "wait", {}, void, 40);
+    defer slow.deinit();
+    var fast = try rpc.request(n, id, "counter", get, i64, 1000);
+    defer fast.deinit();
+    try std.testing.expectEqual(12, try fast.collect(a));
+    try std.testing.expectError(error.AlreadyCollected, fast.collect(a));
+    sleepMs(70);
+    try std.testing.expect(slow.ready());
+    try std.testing.expectError(error.Timeout, slow.collect(a));
+    for (0..20) |_| {
+        var cancelled = try rpc.request(n, id, "counter", get, i64, 1000);
+        cancelled.deinit();
+        cancelled.deinit();
+    }
+    try std.testing.expectError(error.NoProcess, rpc.call(n, n.id, "missing", get, i64, 1000, a));
+    _ = try CounterSrv.start(b, .{}, .{ .name = "crasher" });
+    const crash: Counter.Request = .crash;
+    try std.testing.expectError(error.RemoteFailure, rpc.call(n, id, "crasher", crash, i64, 1000, a));
+    var pending = try rpc.request(n, id, "wait", {}, void, 2000);
+    defer pending.deinit();
+    try std.testing.expectEqual(12, try rpc.call(n, id, "counter", get, i64, 1000, a));
+    b.dist.disconnect(n.id);
+    try std.testing.expectError(error.Transport, pending.collect(a));
+    try std.testing.expectError(error.Transport, rpc.cast(n, id, "counter", Counter.Msg.reset));
+}
+
+test "rpc: fiber collection yields, returns owned data and times out without blocking local dispatch" {
+    const a = std.testing.allocator;
+    const n = try makeTestNode(a, "rpc-fiber");
+    defer n.deinit();
+    const Text = struct {
+        pub const State = void;
+        pub const Reply = []const u8;
+        pub fn init(_: std.mem.Allocator, _: void) !State {}
+        pub fn handle_call(_: *void, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(Reply) {
+            return .{ .reply = "owned" };
+        }
+    };
+    const Collect = struct {
+        pub const State = void;
+        pub const Reply = bool;
+        pub fn init(_: std.mem.Allocator, _: void) !State {}
+        pub fn handle_call(_: *void, ctx: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(bool) {
+            const node = ctx.node;
+            const rpc = otp.rpc;
+            var req = try rpc.request(node, node.id, "wait", {}, void, 30);
+            defer req.deinit();
+            const all = try rpc.multicall(node, &.{ node.id, node.id }, "text", {}, []const u8, 1000, node.alloc);
+            defer rpc.freeOutcomes([]const u8, node.alloc, all);
+            for (all) |entry| if (!std.mem.eql(u8, try entry.result, "owned")) return error.InvalidReply;
+            if (req.collect(node.alloc)) |_| return error.UnexpectedReply else |err| return .{ .reply = err == error.Timeout };
+        }
+    };
+    var received = std.atomic.Value(u32).init(0);
+    _ = try gen_server.Server(PendingProbe).start(n, &received, .{ .name = "wait" });
+    _ = try gen_server.Server(Text).start(n, {}, .{ .name = "text" });
+    const Srv = gen_server.Server(Collect);
+    const pid = try Srv.start(n, {}, .{});
+    try std.testing.expect(try Srv.call(n, pid, {}, 2000));
+    try std.testing.expectEqual(1, received.load(.acquire));
+}

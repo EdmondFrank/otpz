@@ -349,6 +349,8 @@ pub const CallError = error{ NoProcess, Timeout, TargetDown };
 pub const PendingCall = struct {
     connection: u64 = 0,
     control: ?remote.Attachment = null,
+    transport_failed: bool = false,
+    remote_failed: bool = false,
     ref: Ref = 0,
     target: Pid = Pid.zero,
     done: bool = false,
@@ -1749,6 +1751,7 @@ pub const Node = struct {
                 if (connection != 0) {
                     const slot = self.pending.get(env.ref) orelse return env.deinit(self.alloc);
                     if (slot.control != null or slot.target.node != env.from.node or slot.connection != connection) return env.deinit(self.alloc);
+                    slot.remote_failed = env.err == 2;
                 }
                 const err: ?CallError = if (env.err != 0) error.NoProcess else null;
                 const payload = env.payload;
@@ -1952,6 +1955,70 @@ pub const Node = struct {
         return resp;
     }
 
+    /// Heap-stable pending slot for split-phase calls. Admission is synchronous
+    /// so neither the target name nor any caller stack memory escapes.
+    pub fn requestStart(self: *Node, target: SendTarget, bytes: []u8, timeout_ms: u32) !*PendingCall {
+        const slot = self.alloc.create(PendingCall) catch |err| {
+            self.alloc.free(bytes);
+            return err;
+        };
+        slot.* = .{ .ref = self.newRef() };
+        const Start = struct {
+            slot: *PendingCall,
+            caller: Pid,
+            target: SendTarget,
+            bytes: []u8,
+            deadline: ?i96,
+            fn run(n: *Node, opaque_ctx: *anyopaque) void {
+                const start: *@This() = @ptrCast(@alignCast(opaque_ctx));
+                const pending = start.slot;
+                n.startExternalCall(start.caller, start.target, pending.ref, start.bytes, pending, .normal, .call);
+                if (!pending.done) if (start.deadline) |deadline| {
+                    pending.timer = .{ .deadline_ns = deadline, .ptr = @ptrCast(pending) };
+                    n.pushTimer(&pending.timer);
+                    if (pending.timer.heap_index == std.math.maxInt(usize)) {
+                        _ = n.pending.remove(pending.ref);
+                        n.completeSlotError(pending, error.Timeout);
+                    }
+                };
+            }
+        };
+        var start = Start{ .slot = slot, .caller = currentPid(self), .target = target, .bytes = bytes, .deadline = if (timeout_ms == 0) null else nowNs(self) + @as(i96, timeout_ms) * std.time.ns_per_ms };
+        self.runOnScheduler(Start.run, &start);
+        _ = self.metrics.calls.fetchAdd(1, .monotonic);
+        return slot;
+    }
+
+    pub fn requestWait(self: *Node, slot: *PendingCall) !void {
+        if (self.onScheduler()) {
+            if (slot.done) return;
+            const p = current_proc orelse return error.NotInProcess;
+            slot.waiter = .{ .fiber = p };
+            while (!slot.done) {
+                p.state = .waiting_call;
+                fiber.switchContext(&p.ctx, &self.sched_ctx);
+            }
+            return;
+        }
+        slot.mu.lockUncancelable(self.io);
+        defer slot.mu.unlock(self.io);
+        while (!slot.done) slot.cond.waitUncancelable(self.io, &slot.mu);
+    }
+
+    pub fn requestFree(self: *Node, slot: *PendingCall) void {
+        const Cleanup = struct {
+            fn run(n: *Node, raw: *anyopaque) void {
+                const s: *PendingCall = @ptrCast(@alignCast(raw));
+                _ = n.pending.remove(s.ref);
+                n.detachTimerIfSet(&s.timer);
+                var response = Response{ .payload = s.payload, .lease = s.lease };
+                response.release(n);
+                n.alloc.destroy(s);
+            }
+        };
+        self.runOnScheduler(Cleanup.run, slot);
+    }
+
     fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         if (req_lease != null) {
             self.releaseReq(req_bytes, req_lease);
@@ -2025,6 +2092,7 @@ pub const Node = struct {
         };
         if (is_remote) {
             if (!self.remoteCallSend(slot, target, caller, ref, req_bytes, null, kind)) {
+                slot.transport_failed = true;
                 _ = self.pending.remove(ref);
                 self.completeSlotError(slot, error.NoProcess);
                 return;
@@ -2860,7 +2928,10 @@ fn handleOneMsg(p: *Proc, msg: *Msg) anyerror!bool {
             return true;
         },
         .system => try dispatchSystemMessage(p, &env),
-        else => try p.behavior.vtable.handle(p.behavior.ctx, p, &env),
+        else => p.behavior.vtable.handle(p.behavior.ctx, p, &env) catch |err| {
+            if (msg.kind == .call and msg.from.node != node.id) node.dist.handlerFailed(msg.from, msg.ref);
+            return err;
+        },
     }
     if (p.stop_requested) {
         p.stop_requested = false;

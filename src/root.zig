@@ -9,6 +9,7 @@ pub const gen_statem = @import("gen_statem.zig");
 pub const supervisor = @import("supervisor.zig");
 pub const application = @import("application.zig");
 pub const sys = @import("sys.zig");
+pub const rpc = @import("rpc.zig");
 pub const dist = @import("dist.zig");
 pub const hotload = @import("hotload.zig");
 pub const fiber = @import("fiber.zig");

@@ -685,8 +685,15 @@ pub const Manager = struct {
         self.node.eventRemoteSend(peer.node_id, from, name, payload);
     }
 
-    fn sendErrorReply(self: *Manager, peer: *Peer, to: Pid, ref: Ref) void {
-        const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, 1, .{}, "") catch return;
+    /// Report callback failure without exposing the remote exception text.
+    pub fn handlerFailed(self: *Manager, to: Pid, ref: Ref) void {
+        const peer = self.findPeer(to.node) orelse return;
+        defer peer.release();
+        self.sendFailure(peer, to, ref, 2);
+    }
+
+    fn sendFailure(self: *Manager, peer: *Peer, to: Pid, ref: Ref, code: u8) void {
+        const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, code, .{}, "") catch return;
         defer self.node.alloc.free(body);
         writeFrame(peer, ftype_deliver, body) catch {};
     }
@@ -739,20 +746,20 @@ pub const Manager = struct {
         var to: Pid = tpid;
         if (tname) |name| {
             to = node.whereis(name) orelse {
-                if (kind == .call) self.sendErrorReply(peer, from, ref);
+                if (kind == .call) self.sendFailure(peer, from, ref, 1);
                 env.deinit(node.alloc);
                 return;
             };
         } else {
             if (to.node != node.id or !node.isAlive(to)) {
-                if (kind == .call) self.sendErrorReply(peer, from, ref);
+                if (kind == .call) self.sendFailure(peer, from, ref, 1);
                 env.deinit(node.alloc);
                 return;
             }
         }
         env.to = to;
         if (!node.enqueueLocal(to, env)) {
-            if (kind == .call) self.sendErrorReply(peer, from, ref);
+            if (kind == .call) self.sendFailure(peer, from, ref, 1);
         }
     }
 };
