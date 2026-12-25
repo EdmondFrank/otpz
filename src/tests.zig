@@ -2799,6 +2799,46 @@ fn httpRequest(alloc: std.mem.Allocator, addr_text: []const u8, req_text: []cons
     return out.toOwnedSlice(alloc);
 }
 
+test "inspect: decode capacity retention and scheduler pool usage" {
+    const Probe = struct {
+        pub const State = void;
+        pub const Args = void;
+        // []const u8 is borrowed by EDF and would bypass the arena.
+        pub const Request = []u8;
+        pub const Reply = u32;
+        pub fn init(_: std.mem.Allocator, _: Args) !State {
+            return {};
+        }
+        pub fn handle_call(_: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+            return .{ .reply = @intCast(req.len) };
+        }
+    };
+    const Server = gen_server.Server(Probe);
+    const ta = std.testing.allocator;
+    var snapshots = std.heap.ArenaAllocator.init(ta);
+    defer snapshots.deinit();
+    const alloc = snapshots.allocator();
+    const large = try alloc.alloc(u8, 128 * 1024);
+    @memset(large, 'a');
+    for ([_]?usize{ null, 0, 4096 }) |limit| {
+        const node = try Node.init(ta, std.testing.io, "test-retain", .{ .log_sink = .none, .message_arena_retain_bytes = limit });
+        defer node.deinit();
+        const pid = try Server.spawn(node, {}, .{});
+        try std.testing.expectEqual(large.len, try Server.call(node, pid, large, 1000));
+        try std.testing.expectEqual(@as(u32, 1), try Server.call(node, pid, large[0..1], 1000));
+        const info = (try otp.inspect.processInfo(node, alloc, pid)).?.info;
+        try std.testing.expect(info.arena_high_water_bytes >= large.len);
+        if (limit) |cap| {
+            try std.testing.expect(info.arena_bytes <= cap);
+        } else {
+            try std.testing.expect(info.arena_bytes >= large.len);
+        }
+        const pool = (try otp.inspect.nodeInfo(node, alloc)).payload_pool;
+        try std.testing.expect(pool.classes[0].peak > 0);
+        for (pool.classes) |class| try std.testing.expectEqual(0, class.in_use);
+    }
+}
+
 test "inspect: node, processes, tree, metrics, logs" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -5193,6 +5233,9 @@ test "sys: suspend queues calls/casts and resume delivers them" {
 
     // A normal cast is queued.
     try std.testing.expect(CounterSrv.cast(node, pid, .{ .add_async = 5 }));
+    const queued = (try otp.inspect.processInfo(node, arena, pid)).?.info;
+    try std.testing.expect(queued.mailbox_payload_bytes > 0);
+    try std.testing.expectEqual(queued.mailbox_payload_bytes, (try otp.inspect.nodeInfo(node, arena)).mailbox_payload_bytes);
     // A normal call from another actor is queued and blocks its caller.
     var shared = AsyncCallShared{};
     const caller = try AsyncCallerSrv.start(node, &shared, .{ .name = "suspend_caller" });
@@ -5218,6 +5261,7 @@ test "sys: suspend queues calls/casts and resume delivers them" {
     try std.testing.expectEqual(@as(i64, 15), shared.result.load(.acquire));
     const after = try sys.getStatus(node, pid, 1000, arena);
     try std.testing.expect(!after.suspended);
+    try std.testing.expectEqual(0, (try otp.inspect.processInfo(node, arena, pid)).?.info.mailbox_payload_bytes);
 
     node.stop(pid, ExitReason.shutdown);
     waitDead(node, pid);

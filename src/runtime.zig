@@ -147,6 +147,9 @@ const BufferClass = struct {
     mem: []align(16) u8 = &.{},
     next: []u32 = &.{},
     free_head: u32 = pool.sentinel_none,
+    in_use: u32 = 0,
+    peak: u32 = 0,
+    exhausted: u64 = 0,
 
     fn init(alloc: Allocator, block_size: u32, count: u32) !BufferClass {
         const mem = try alloc.alignedAlloc(u8, .@"16", @as(usize, block_size) * count);
@@ -164,13 +167,18 @@ const BufferClass = struct {
 
     fn acquire(self: *BufferClass) ?u32 {
         const idx = self.free_head;
-        if (idx == pool.sentinel_none) return null;
+        if (idx == pool.sentinel_none) {
+            self.exhausted +%= 1;
+            return null;
+        }
+        self.in_use += 1;
+        if (self.in_use > self.peak) self.peak = self.in_use;
         self.free_head = self.next[idx];
-        self.next[idx] = pool.sentinel_none;
         return idx;
     }
 
     fn release(self: *BufferClass, idx: u32) void {
+        self.in_use -= 1;
         self.next[idx] = self.free_head;
         self.free_head = idx;
     }
@@ -183,11 +191,29 @@ const BufferClass = struct {
 
 const AcquiredBuf = struct { buf: []u8, lease: BufferLease };
 
+pub const BufferClassStats = struct {
+    block_bytes: u32,
+    capacity: u32,
+    in_use: u32,
+    peak: u32,
+    exhausted: u64,
+};
+
+pub const PayloadPoolStats = struct {
+    classes: [BufferPool.sizes.len]BufferClassStats,
+    fallback_allocations: u64,
+    fallback_bytes: u64,
+    envelope_exhausted: u64,
+};
+
 const BufferPool = struct {
+    const sizes = [_]u32{ 512, 4096, 65536, 1024 * 1024 };
+    fallback_allocations: u64 = 0,
+    fallback_bytes: u64 = 0,
+    envelope_exhausted: u64 = 0,
     classes: []BufferClass = &.{},
 
     fn init(alloc: Allocator) !BufferPool {
-        const sizes = [_]u32{ 512, 4096, 65536, 1024 * 1024 };
         const counts = [_]u32{ 1024, 128, 8, 2 };
         const classes = try alloc.alloc(BufferClass, sizes.len);
         errdefer alloc.free(classes);
@@ -309,6 +335,11 @@ const Msg = struct {
     lease: ?BufferLease = null,
     shared: ?*SharedPayload = null,
     pooled: bool = true,
+
+    fn payloadLen(self: *const Msg) usize {
+        if (self.payload) |bytes| return bytes.len;
+        return if (self.shared) |sp| sp.bytes.len else 0;
+    }
 };
 
 const MsgPool = pool.Pool(Msg);
@@ -382,6 +413,8 @@ pub const Proc = struct {
     fiber_entry: fiber.Entry = undefined,
     stack: []align(16) u8 = &.{},
     arena_state: std.heap.ArenaAllocator = undefined,
+    arena_high_water_bytes: usize = 0,
+    mailbox_payload_bytes: u64 = 0,
     mb_heads: [MessagePriority.count]?*Msg = @splat(null),
     mb_tails: [MessagePriority.count]?*Msg = @splat(null),
     mb_counts: [MessagePriority.count]u32 = @splat(0),
@@ -412,6 +445,23 @@ pub const Proc = struct {
     timeout_timer: Timer = .{ .kind = .proc_timeout, .pending = false },
     timeout_fired: bool = false,
 
+    pub inline fn resetMessageArena(self: *Proc) void {
+        const arena = &self.arena_state;
+        // Borrowed and scalar messages commonly need no arena storage.
+        if (arena.state.used_list == null and arena.state.free_list == null) return;
+        self.resetAllocatedArena();
+    }
+
+    noinline fn resetAllocatedArena(self: *Proc) void {
+        const arena = &self.arena_state;
+        self.arena_high_water_bytes = @max(self.arena_high_water_bytes, arena.queryCapacity());
+        if (self.node.options.message_arena_retain_bytes) |limit| {
+            _ = arena.reset(.{ .retain_with_limit = limit });
+        } else {
+            _ = arena.reset(.retain_capacity);
+        }
+    }
+
     /// Name of the current process state (for introspection).
     pub fn stateName(self: *const Proc) []const u8 {
         if (self.suspended) return "suspended";
@@ -437,6 +487,9 @@ pub const NodeOptions = struct {
     mailbox_max: u32 = 4096,
     mailbox_overflow: MailboxOverflow = .drop_new,
     envelope_max: u32 = 4096,
+    /// Capacity to keep between callbacks, not a limit on decoding a message.
+    /// null preserves the previous high-water retention policy.
+    message_arena_retain_bytes: ?usize = null,
     /// Reductions (messages sent/received/calls/timer ops) a process may spend
     /// before the scheduler requeues it. 0 disables reduction accounting.
     reduction_budget: u32 = 4000,
@@ -693,12 +746,12 @@ pub const ProcStats = struct {
 };
 
 /// Estimated memory attributed to a process: the proc struct itself, its fiber
-/// stack, arena capacity and mailbox envelope overhead. Message payloads are
-/// not included.
+/// stack, arena capacity, envelopes and logical queued bytes. Shared payloads
+/// count once per queued delivery; this is not a measurement of physical RSS.
 pub fn procMemoryEstimate(p: *const Proc) u64 {
     const arena_bytes: u64 = p.arena_state.queryCapacity();
     return @sizeOf(Proc) + @as(u64, p.stack.len) + arena_bytes +
-        @as(u64, p.mb_count) * @sizeOf(Msg) +
+        @as(u64, p.mb_count) * @sizeOf(Msg) + p.mailbox_payload_bytes +
         @as(u64, p.links.items.len) * @sizeOf(Pid);
 }
 
@@ -1122,6 +1175,20 @@ pub const Node = struct {
         return p.pid;
     }
 
+    /// Scheduler-only snapshot. External callers use inspect.nodeInfo.
+    pub fn payloadPoolStats(self: *const Node) PayloadPoolStats {
+        var stats = PayloadPoolStats{
+            .classes = undefined,
+            .fallback_allocations = self.buffers.fallback_allocations,
+            .fallback_bytes = self.buffers.fallback_bytes,
+            .envelope_exhausted = self.buffers.envelope_exhausted,
+        };
+        for (&stats.classes, self.buffers.classes) |*out, c| {
+            out.* = .{ .block_bytes = c.block_size, .capacity = @intCast(c.next.len), .in_use = c.in_use, .peak = c.peak, .exhausted = c.exhausted };
+        }
+        return stats;
+    }
+
     pub fn stackStats(self: *const Node) StackStats {
         return .{
             .slabs = self.stack_pool.slab_count,
@@ -1292,6 +1359,7 @@ pub const Node = struct {
             m.* = .{ .kind = kind, .from = from, .to = to, .ref = ref, .payload = payload, .lease = lease, .pooled = true };
             return m;
         }
+        self.buffers.envelope_exhausted +%= 1;
         const m = self.alloc.create(Msg) catch return null;
         m.* = .{ .kind = kind, .from = from, .to = to, .ref = ref, .payload = payload, .lease = lease, .pooled = false };
         return m;
@@ -1310,6 +1378,7 @@ pub const Node = struct {
                 if (p.mb_heads[i] == null) p.mb_tails[i] = null;
                 p.mb_counts[i] -= 1;
                 p.mb_count -= 1;
+                p.mailbox_payload_bytes -= m.payloadLen();
                 m.next = null;
                 return m;
             }
@@ -1325,6 +1394,7 @@ pub const Node = struct {
                 if (p.mb_heads[i] == null) p.mb_tails[i] = null;
                 p.mb_counts[i] -= 1;
                 p.mb_count -= 1;
+                p.mailbox_payload_bytes -= m.payloadLen();
                 m.next = null;
                 return m;
             }
@@ -1343,6 +1413,7 @@ pub const Node = struct {
         p.mb_tails[lane] = msg;
         p.mb_counts[lane] += 1;
         p.mb_count += 1;
+        p.mailbox_payload_bytes += msg.payloadLen();
     }
 
     fn mbPushHead(p: *Proc, msg: *Msg) void {
@@ -1352,6 +1423,7 @@ pub const Node = struct {
         if (p.mb_tails[lane] == null) p.mb_tails[lane] = msg;
         p.mb_counts[lane] += 1;
         p.mb_count += 1;
+        p.mailbox_payload_bytes += msg.payloadLen();
     }
 
     fn isControlMsg(p: *Proc, m: *const Msg) bool {
@@ -1429,6 +1501,7 @@ pub const Node = struct {
         if (p.mb_heads[lane] == null) p.mb_tails[lane] = null;
         p.mb_counts[lane] -= 1;
         p.mb_count -= 1;
+        p.mailbox_payload_bytes -= m.payloadLen();
         m.next = null;
     }
 
@@ -1689,11 +1762,14 @@ pub const Node = struct {
         }
         const size = try edf.encodedSize(value);
         if (self.buffers.acquireAtLeast(size)) |ab| {
+            errdefer self.buffers.release(ab.lease);
             const bytes = try edf.encodeInto(ab.buf, value);
             return .{ .bytes = bytes, .lease = ab.lease };
         }
         const buf = try self.alloc.alloc(u8, size);
         errdefer self.alloc.free(buf);
+        self.buffers.fallback_allocations +%= 1;
+        self.buffers.fallback_bytes +%= size;
         _ = try edf.encodeInto(buf, value);
         return .{ .bytes = buf, .lease = null };
     }
@@ -2339,6 +2415,7 @@ pub const Node = struct {
             p.mb_counts[lane] = 0;
         }
         p.mb_count = 0;
+        p.mailbox_payload_bytes = 0;
         self.detachTimerIfSet(&p.timeout_timer);
         sys_mod.freeTraceRing(self.alloc, p);
         self.events.onProcExit(self, p);

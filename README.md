@@ -322,3 +322,18 @@ foundations through v1.0.0 stabilization).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Message memory
+
+`NodeOptions.message_arena_retain_bytes` controls the capacity kept per GenServer or GenStatem after a callback. The default `null` keeps capacity as before. Set `0` to release it, or e.g. `64 * 1024` to target 64 KiB per process. This does not cap a single decode. Copy retained data out of the callback arena.
+
+`inspect.processInfo(...).info` exposes `arena_bytes`, `arena_high_water_bytes` (capacity sampled before reset) and `mailbox_payload_bytes`. The memory estimate includes logical queued payload bytes, including each shared delivery, not physical RSS. `inspect.nodeInfo` reports aggregate queued bytes and `payload_pool`: per-class block size, capacity, occupancy, peak and failed acquisition attempts, plus envelope exhaustion and cumulative scheduler encoding fallback allocations/bytes (not off-scheduler traffic). Do not add pool capacity to logical mailbox bytes to estimate RSS.
+
+### Retention benchmark
+
+```sh
+zig build bench-memusage -Doptimize=ReleaseSafe -- --retention
+zig build bench-memusage -Doptimize=ReleaseSafe -- --retention --retain-bytes 65536
+```
+
+Compare separate runs on the same idle host. Each run warms 256 GenServers with 64-byte mutable payloads, sends one 256 KiB request per actor, measures 8,192 small calls, then repeats the burst. Each phase reports external call latency in nanoseconds, process RSS and total retained message arena capacity in MiB. RSS includes allocator and runtime overhead; capacity is not physical memory. Omit `--retain-bytes` for the default, or pass `0` to release after every callback. The idle benchmark's `--procs` and `--stack-bytes` flags do not apply here.

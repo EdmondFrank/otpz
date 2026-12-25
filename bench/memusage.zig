@@ -8,6 +8,7 @@
 //! both OS resident memory (touched pages) and virtual address space (the
 //! fiber stack reservation), plus the static per-process struct sizes.
 //!
+//! Retention: `zig build bench-memusage -- --retention [--retain-bytes N]`.
 //! Run with: `zig build bench-memusage -- [--procs N] [--stack-bytes N]`.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,6 +104,8 @@ fn usage() void {
         \\usage: zig build bench-memusage -- [flags]
         \\  --procs N        number of idle processes to spawn (default 10000)
         \\  --stack-bytes N  per-process fiber stack reservation (default 16384)
+        \\  --retention     run the 256-actor burst and recovery workload instead
+        \\  --retain-bytes N  per-actor retention in burst mode (default unlimited)
         \\  --help           show this help
         \\
     , .{});
@@ -118,17 +121,28 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
 
     var opts = Options{};
+    var retention = false;
+    var limit: ?usize = null;
+    var idle_options = false;
     var arg_i: usize = 1;
     while (arg_i < argv.len) : (arg_i += 1) {
         const arg = argv[arg_i];
         if (std.mem.eql(u8, arg, "--procs")) {
             arg_i += 1;
             if (arg_i >= argv.len) return error.MissingArgument;
+            idle_options = true;
             opts.procs = try std.fmt.parseInt(u32, argv[arg_i], 10);
         } else if (std.mem.eql(u8, arg, "--stack-bytes")) {
             arg_i += 1;
             if (arg_i >= argv.len) return error.MissingArgument;
+            idle_options = true;
             opts.stack_bytes = try std.fmt.parseInt(u32, argv[arg_i], 10);
+        } else if (std.mem.eql(u8, arg, "--retention")) {
+            retention = true;
+        } else if (std.mem.eql(u8, arg, "--retain-bytes")) {
+            arg_i += 1;
+            if (arg_i >= argv.len) return error.MissingArgument;
+            limit = try std.fmt.parseInt(usize, argv[arg_i], 10);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             usage();
             return;
@@ -138,6 +152,11 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArgument;
         }
     }
+    if (retention) {
+        if (idle_options) return error.InvalidArgument;
+        return benchRetention(io, limit);
+    }
+    if (limit != null) return error.InvalidArgument;
     if (opts.procs == 0 or opts.stack_bytes == 0) return error.InvalidArgument;
     if (opts.procs > (1 << 24)) return error.TooManyProcesses;
 
@@ -212,4 +231,66 @@ pub fn main(init: std.process.Init) !void {
     });
     std.debug.print("-------------------------- MEMORY USAGE (end) ----------------------------------\n", .{});
     std.debug.print("\ndone.\n", .{});
+}
+
+// Mutable slices force a decode allocation; EDF borrows immutable bytes.
+const Probe = struct {
+    pub const State = void;
+    pub const Args = void;
+    pub const Request = []u8;
+    pub const Reply = u32;
+
+    pub fn init(_: Allocator, _: Args) !State {
+        return {};
+    }
+
+    pub fn handle_call(_: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        return .{ .reply = @intCast(req.len) };
+    }
+};
+const ProbeSrv = gen_server.Server(Probe);
+const actor_count = 256;
+
+fn reportRetention(node: *Node, io: std.Io, label: []const u8, times: []u64, limit: ?usize) !void {
+    const mem = try readMem(io, std.heap.c_allocator);
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const list = try otp.inspect.processList(node, arena.allocator(), .{ .limit = actor_count });
+    if (list.processes.len != actor_count) return error.ProcessCount;
+    var bytes: u64 = 0;
+    for (list.processes) |proc| {
+        if (limit) |cap| if (proc.arena_bytes > cap) return error.RetentionExceeded;
+        bytes += proc.arena_bytes;
+    }
+    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    std.debug.print("{s} calls={d} p50_ns={d} p99_ns={d} rss_mib={d:.3} arena_mib={d:.3}\n", .{
+        label, times.len, times[times.len / 2], times[times.len * 99 / 100], mib(mem.resident), mib(bytes),
+    });
+}
+
+fn benchRetention(io: std.Io, limit: ?usize) !void {
+    const alloc = std.heap.c_allocator;
+    const node = try Node.init(alloc, io, "bench-retain", .{ .log_sink = .none, .message_arena_retain_bytes = limit });
+    defer node.deinit();
+    var ids: [actor_count]Pid = undefined;
+    const buf = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(buf);
+    @memset(buf, 42);
+    for (&ids) |*pid| pid.* = try ProbeSrv.spawn(node, {}, .{});
+    var times: [8192]u64 = undefined;
+    const Phase = struct { name: []const u8, size: usize, count: usize = actor_count };
+    for ([_]Phase{
+        .{ .name = "warm", .size = 64 },
+        .{ .name = "burst", .size = buf.len },
+        .{ .name = "small", .size = 64, .count = times.len },
+        .{ .name = "repeat", .size = buf.len },
+    }) |phase| {
+        for (times[0..phase.count], 0..) |*elapsed, i| {
+            const start = std.Io.Timestamp.now(io, .awake);
+            const len = try ProbeSrv.call(node, ids[i % ids.len], buf[0..phase.size], 3000);
+            elapsed.* = @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+            if (len != phase.size) return error.WrongLength;
+        }
+        try reportRetention(node, io, phase.name, times[0..phase.count], limit);
+    }
 }

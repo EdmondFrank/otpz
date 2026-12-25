@@ -413,8 +413,8 @@ pub fn Machine(comptime Impl: type) type {
             const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             self.ctx.proc = p;
             self.ctx.node = p.node;
-            _ = p.arena_state.reset(.retain_capacity);
-            defer _ = p.arena_state.reset(.retain_capacity);
+
+            defer p.resetMessageArena();
             const arena = p.arena_state.allocator();
 
             switch (env.kind) {

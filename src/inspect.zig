@@ -93,6 +93,8 @@ pub const NodeInfo = struct {
     named_timers: u32,
     pending_calls: u32,
     mailbox_messages: u64,
+    mailbox_payload_bytes: u64,
+    payload_pool: runtime.PayloadPoolStats,
     memory_estimate_bytes: u64,
     total_reductions: u64,
     total_links: u64,
@@ -128,6 +130,7 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     var total: u32 = 0;
     var alive: u32 = 0;
     var mailbox_messages: u64 = 0;
+    var mailbox_payload_bytes: u64 = 0;
     var memory_estimate_bytes: u64 = 0;
     var total_reductions: u64 = 0;
     var total_links: u64 = 0;
@@ -139,6 +142,7 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         total += 1;
         if (proc.alive.load(.acquire)) alive += 1;
         mailbox_messages += @as(u64, proc.mb_count);
+        mailbox_payload_bytes += proc.mailbox_payload_bytes;
         if (proc.state != .finished) memory_estimate_bytes +|= runtime.procMemoryEstimate(proc);
         total_reductions +|= proc.total_reductions;
         total_links += @as(u64, proc.links.items.len);
@@ -210,6 +214,8 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         .named_timers = @intCast(n.named_timers.count()),
         .pending_calls = @intCast(n.pending.count()),
         .mailbox_messages = mailbox_messages,
+        .mailbox_payload_bytes = mailbox_payload_bytes,
+        .payload_pool = n.payloadPoolStats(),
         .memory_estimate_bytes = memory_estimate_bytes,
         .total_reductions = total_reductions,
         .total_links = total_links,
@@ -310,6 +316,8 @@ pub const ProcessShort = struct {
     current_reductions: u32,
     stack_bytes: u32,
     arena_bytes: u64,
+    arena_high_water_bytes: u64,
+    mailbox_payload_bytes: u64,
     memory_bytes: u64,
     links: u32,
     watchers: u32,
@@ -381,6 +389,8 @@ fn shortOf(n: *Node, proc: *Proc, a: Allocator) !ProcessShort {
         .current_reductions = proc.reductions,
         .stack_bytes = @intCast(proc.stack.len),
         .arena_bytes = @intCast(proc.arena_state.queryCapacity()),
+        .arena_high_water_bytes = proc.arena_high_water_bytes,
+        .mailbox_payload_bytes = proc.mailbox_payload_bytes,
         .memory_bytes = runtime.procMemoryEstimate(proc),
         .links = @intCast(proc.links.items.len),
         .watchers = @intCast(proc.watchers.items.len),
