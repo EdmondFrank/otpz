@@ -20,6 +20,35 @@
 | logger, metrics                              | `log.Logger` (levels, fields, capture sink, ring buffer), `metrics.Metrics` |
 | observer (inspect/manage + HTTP UI)          | `inspect.zig` snapshots, `observer.zig` embedded HTTP server + UI |
 
+## Architectural boundaries
+
+otpz follows [OTP Design Principles](https://www.erlang.org/doc/system/design_principles.html)
+without emulating BEAM. Keep the core Zig-native and std-only by default;
+isolate optional integrations. EDF is the native codec, not an Erlang ETF or
+Go Ergo wire compatibility promise. A distributed database, SNMP, ASN.1 and
+standalone GUI tooling are outside the current roadmap.
+
+New APIs must identify who owns decoded messages, shared table entries and
+migrated state, including cleanup on cancellation or failure. Make mailbox,
+connection, frame, trace and cache limits configurable and specify what callers
+observe at each limit.
+
+### Planned distributed failure semantics (v0.3.0)
+
+These are design targets, not guarantees of the current TCP implementation.
+
+| OTP reference | otpz target | Failure contract |
+|---|---|---|
+| `net_kernel`, node monitoring | Peer lifecycle in `dist.zig` | Emit one down transition per lost connection. Ignore late events from superseded connections. |
+| Process monitors | Remote monitor references | Exit or disconnect completes an active monitor once. A lost connection reports `DOWN` with `noconnection`, not confirmed process death. |
+| Process links | Remote links in the runtime | Propagate `noconnection` through ordinary exit handling, including `trap_exit`. |
+| `rpc`, `erpc` | Typed requests and response handles | Timeout or disconnect ends the local wait, not necessarily remote execution. Discard late replies; never retry implicitly. |
+
+A reconnect creates a new connection, not a replay of the old one. A restarted
+node has a new incarnation, so a reused process slot cannot receive messages
+addressed to its predecessor. Cluster membership and application failover
+(v0.4.0) must distinguish network isolation from confirmed termination.
+
 ## Runtime model
 
 - **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and

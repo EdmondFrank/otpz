@@ -1,21 +1,27 @@
 # otpz Roadmap
 
-Baseline at time of writing: `gen_server`, 4-strategy supervisors, application
-controller, local + distributed events, TCP distribution, in-process hot
-loading, basic logging and metrics, and the existing `zig build test` suite.
+**Next: v0.3.0 — secure distribution & remote processes.** Runtime foundations
+(v0.1.0) and behaviours & supervision (v0.2.0) are complete. We need to know
+what happens to a call, link or monitor when a connection breaks before we
+build discovery and failover on top of it.
 
-The plan closes the gaps identified against Erlang/OTP and Ergo Framework
-v3.3, ordered by dependency and risk.
+The [Erlang/OTP documentation](https://www.erlang.org/doc/readme.html) and
+[OTP Design Principles](https://www.erlang.org/doc/system/design_principles.html)
+guide behaviour and failure semantics. Ergo v3.3 informs the Zig API and EDF.
+See [DESIGN.md](DESIGN.md) for current mappings and architectural boundaries.
 
 | Milestone | Theme | Key deliverables | Exit criteria |
 |---|---|---|---|
 | **v0.1.0** | Runtime foundations | Time-slice / reduction-budget preemption in the scheduler (yield CPU-bound fibers); lazy/pooled small fiber stacks with optional growth and a higher `max_procs`; mailbox priority envelopes, selective receive with timeout, configurable bound + overflow policy; actor timer API (`sendAfter`, named timers) on the timer heap; untrappable brutal `kill`; `gen_server` `handle_continue`, timeout return actions, `process_info`-style introspection | A CPU-bound fiber cannot starve siblings; 100k idle-process benchmark; preemption and selective-receive tests; existing benchmarks hold |
 | **v0.2.0** | Behaviours & supervision | `gen_statem` (states, events, state/call timeouts, enter/terminate callbacks); dynamic supervisor specs (`deleteChild`, `restartChild` / replace spec, `auto_shutdown`, significant children, enforced `shutdown_ms`); application lifecycle (start phases, `prep_stop`/`stop`, included applications, layered env/config); `sys` debug protocol (get/replace state, suspend/resume, lifecycle trace) | State-machine and dynamic-supervision test suites; examples converted to use them |
-| **v0.3.0** | Distribution & clustering | Remote monitor/link, remote spawn, remote stop, remote application start; automatic reconnect with backoff and node up/down events; multi-hop routing, static routes and registrar-style discovery; cookie challenge-response, optional TLS, frame compression, configurable limits; distributed name lookup and process groups; EDF HashMap/map support; documented wire format | Two-node and three-node mesh tests; disconnect/reconnect test; bad-cookie and plaintext regression test; remote-spawn and remote-monitor examples |
-| **v0.4.0** | Hot code loading & releases | Hot upgrade integrated with `gen_server`/`gen_statem` (`code_change` callbacks, suspend/resume during upgrade); version registry lifecycle (old/current, sticky modules, purge rules); appup-style release plans (application upgrade/downgrade); pluggable native module loader interface; distributed application controller (takeover/failover) | Upgrade test with live callers across versions; appup upgrade example; downgrade test |
-| **v0.5.0** | Observability & ops | Logger handlers/filters, JSON output, per-module levels, file sink with rotation, crash/SASL-style reports; metrics histograms/summaries, Prometheus exposition and minimal HTTP endpoint; process send/receive/call tracing with ring buffer; node/process introspection API, crash dumps, observer/CLI consumer | Metrics endpoint and tracing tests; logging handler tests; refreshed benchmark regression report |
-| **v0.6.0** | Ecosystem & Ergo parity extras | Worker pool (`act.Pool`-like) and meta process layer; in-memory key-value store / `persistent_term`-like config cache; meta components (cron, lock manager, leaderboard, node monitor); pipeline/stage and saga helpers; JSON codec alongside EDF; scaffolding CLI / example project template | Each component has tests and a tour example; API docs published |
-| **v1.0.0** | Stabilization | API freeze and semver policy; wire-format v1 freeze; packaging and docs site; full benchmark matrix (local, network, memory, pub/sub); portability CI matrix (macOS/Linux, x86_64/aarch64) | No P0/P1 gaps from the comparison remain; benchmarks published; docs reviewed |
+| **v0.3.0** | Secure distribution & remote processes | Versioned transport, authentication, TLS, node lifecycle, remote monitors/links, spawn, stop and typed RPC | Two- and three-node failure tests pass without stale references or leaked calls |
+| **v0.4.0** | Cluster coordination & discovery | Distributed names, groups, peer discovery, routing and application failover | Partition and rejoin tests demonstrate documented membership and conflict policies |
+| **v0.5.0** | Shared storage & standard behaviours | Typed tables, read-mostly configuration, event handlers, registry and worker pools | Ownership transfer, cleanup and overload tests pass |
+| **v0.6.0** | Observability & diagnostics | Structured logging, crash reports, tracing, metrics export and inspection CLI | Diagnose restart loops, mailbox growth and memory pressure without application changes |
+| **v0.7.0** | Hot upgrades & release management | State migration, release plans, rollback and rolling upgrades | Upgrade and downgrade with live callers; recover from a failed migration |
+| **v0.8.0** | Testing & fault injection | Reusable multi-node harness, test clock, fault injection, fuzzing and soak tests | Reproduce a seeded failure and verify resource cleanup |
+| **v0.9.0** | Ecosystem & performance | Pipelines, sagas, JSON, scaffolding, scheduler and allocator tuning | Run generated examples and publish throughput and tail-latency comparisons |
+| **v1.0.0** | Production stabilization | API and wire stability, packaging, portability, security review and deployment guides | Compatibility, platform and performance gates pass; publish docs and benchmarks |
 
 Status: the node/process introspection API and embedded observer (JSON API,
 single-page UI, read/manage planes) landed in `src/inspect.zig` and
@@ -37,7 +43,7 @@ and a lazy slab stack pool plus chunked `Proc` allocator with a higher default
 `max_procs` (262,144) and per-spawn stack sizes have landed, including a
 100k idle-process `bench-memusage --procs 100000 --stack-bytes 4096` run.
 v0.1.0 runtime foundations are complete; tracing, profilers and Prometheus
-exposition remain for v0.5.0. v0.2.0 Phase 1 (`src/gen_statem.zig`) is
+exposition remain for v0.6.0. v0.2.0 Phase 1 (`src/gen_statem.zig`) is
 implemented and tested (typed states/events, enter/terminate callbacks,
 state/event timeouts, continue, deferred replies). Phase 2 (`src/supervisor.zig`)
 is implemented and tested: dynamic child specs by id (start/terminate/restart/
@@ -250,44 +256,120 @@ pub const ChildSpec = struct { ..., significant: bool = false };
    to be encodable; provide optional custom hooks (`sys_get_state` /
    `sys_set_state`) and keep the default EDF path only for encodable states.
 
-## Next milestone design — v0.3.0 Distribution & clustering
+## Next milestone design — v0.3.0 Secure distribution & remote processes
 
-v0.1.0 runtime foundations and v0.2.0 behaviours/supervision are complete.
-The next milestone hardens distribution beyond the current plain-TCP
-hello/deliver/event_* frames.
+Today `src/dist.zig` supports named calls and sends, remote PID routing and
+pub/sub over TCP. The hello frame carries a cleartext cookie. Use trusted
+networks only. The following phases are planned, not current guarantees.
 
-### Phase 1 — Wire security, framing and limits
+### Phase 1 — Wire protocol and security
 
-- Version the wire header (`[u32 len][u8 ftype][body]`) and document the frame
-  catalogue; add cookie challenge-response (nonce/HMAC, no cleartext cookie),
-  optional TLS, optional frame compression, and configurable frame size / peer
-  / queue limits with clear error frames.
-- Keep `dist.callByName`/`sendByName` and remote pid routing compatible where
-  possible; add bad-cookie and plaintext-regression tests.
+- Document the existing `[u32 len][u8 ftype][body]` framing. Version the
+  handshake and negotiate capabilities before adding control frames. Reject
+  unsupported versions without falling back to cleartext cookies.
+- Authenticate both peers with fresh nonces and HMAC. Use verified TLS for
+  transport confidentiality and integrity; cookie authentication alone does
+  not protect subsequent traffic.
+- Bound frame size, peers, queued bytes and connection/handshake duration.
+  Reject oversized frames before allocation. Add EDF map/HashMap round trips.
+- Preserve `callByName`, `sendByName`, remote PID routing and event delivery
+  at the API level. Document wire incompatibilities separately.
 
-### Phase 2 — Remote process operations
+### Phase 2 — Node lifecycle
 
-- Remote `monitor`/`demonitor` and `link`/`unlink` with DOWN/EXIT propagation
-  and disconnect handling; remote spawn (registered spawnable modules), remote
-  stop and remote application start/stop control frames.
+- Distinguish a node's identity, its incarnation after restart and each peer
+  connection. Use heartbeats and deadlines to detect unresponsive peers.
+- Add node subscriptions and `nodeup`/`nodedown` transitions. On disconnect,
+  fail pending calls promptly and release connection-owned resources.
+- Reconnect with bounded exponential backoff and jitter. Test delayed frames
+  and stale disconnect callbacks against a replacement connection.
 
-### Phase 3 — Topology and discovery
+### Phase 3 — Remote process operations
 
-- Automatic reconnect with backoff, node-up/node-down events and peer liveness;
-  multi-hop routing with static routes and registrar-style discovery;
-  distributed name lookup and process groups.
-- Two-node and three-node mesh tests plus disconnect/reconnect coverage.
+- Implement remote `monitor`/`demonitor` and `link`/`unlink` with `DOWN` and
+  `EXIT` propagation. Reuse local trap-exit and kill semantics. Test process
+  exit racing disconnect, monitor cancellation and unlink.
+- Add `spawn`, `spawn_link` and `spawn_monitor` for explicitly registered
+  behaviours. Establish links or monitors before reporting spawn success.
+  Authorize remote spawn and stop separately from peer authentication.
 
-### Phase 4 — Codec, integration and docs
+### Phase 4 — RPC and integration
 
-- EDF HashMap/map support and a documented wire format; remote-spawn and
-  remote-monitor examples; refresh cross-runtime and distributed pub/sub
-  benchmarks; update README/DESIGN/ROADMAP status.
+- Add typed `rpc.call`, `rpc.cast`, `rpc.multicall`, asynchronous request
+  handles and response collection. Distinguish timeout, transport failure and
+  remote errors; report multicall outcomes per node.
+- Add remote spawn and monitor tours. Run two-node disconnect tests and
+  three-node tests where one peer fails while another continues serving calls.
+- Refresh network and distributed pub/sub benchmarks and document the wire
+  format, upgrade requirements and failure semantics.
 
-### Risks
+### Release acceptance criteria
 
-- Wire changes must be versioned before frames grow; reconnect must not
-  duplicate delivery; remote monitors/links depend on v0.1 kill/exit semantics.
+- [ ] Captured handshakes contain no plaintext cookie. Bad credentials,
+      untrusted certificates and incompatible versions fail closed.
+- [ ] Oversized frames, stalled handshakes and full queues respect limits.
+- [ ] Each active monitor gets one terminal notification even if exit races
+      disconnect. Remote links honor `trap_exit`.
+- [ ] Unauthorized spawn and stop requests have no side effects.
+- [ ] Reconnect neither replays messages nor revives stale PIDs. Repeated
+      partitions leave no pending calls or monitors from the lost connection.
+- [ ] Two- and three-node tests, examples and local regression benchmarks pass.
+
+## Follow-on milestones
+
+### v0.4.0 — Cluster coordination & discovery
+
+Start with static peers and pluggable discovery. Add distributed names with
+explicit conflict resolution and process groups with membership subscriptions
+([global](https://www.erlang.org/doc/apps/kernel/global.html),
+[pg](https://www.erlang.org/doc/apps/kernel/pg.html)). Document topology and
+partition guarantees before adding multi-hop routes where needed. Exercise
+application start/stop, takeover and failover under partition and rejoin;
+a lost connection alone is not proof that the old owner stopped.
+
+### v0.5.0 — Shared storage & standard behaviours
+
+Build [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)-inspired typed
+concurrent tables with permissions, atomic updates, owner transfer and cleanup
+on exit. Add a read-mostly configuration cache, local registry metadata and
+subscriptions, stateful supervised event handlers and bounded worker pools.
+Test concurrent readers during owner exit and backpressure under saturation.
+
+### v0.6.0 — Observability & diagnostics
+
+Extend `inspect.zig` and the embedded observer rather than duplicating their
+snapshots. Expose scheduler load, mailbox pressure and arena retention alongside
+histograms and Prometheus metrics. Add filtered JSON logging, rotating sinks,
+supervisor and application crash reports, bounded message tracing, a CLI and
+crash dumps. Keep diagnostic data bounded and redact sensitive values.
+
+### v0.7.0 — Hot upgrades & release management
+
+Combine the existing two-version registry and `sys` suspension with `code_change`
+for `gen_server` and `gen_statem`. Specify state ownership, purge rules and
+rollback on migration failure. Order declarative upgrade/downgrade plans by
+application dependencies. Test mixed-version rolling upgrades; keep native
+loading pluggable. See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
+
+### v0.8.0 — Testing & fault injection
+
+Generalize the v0.3.0 failure tests into a reusable harness with a deterministic
+clock, message delays and drops, partitions, crashes and restart injection.
+Add mailbox/timer assertions, seeded lifecycle tests, wire decoder fuzzing and
+leak-checked soak runs. Record seeds and event sequences for reproduction.
+
+### v0.9.0 — Ecosystem & performance
+
+Add pipeline stages, saga helpers, JSON alongside EDF and a project generator
+with runnable examples. Profile scheduler and allocator changes against local
+and distributed workloads; report tail latency as well as throughput.
+
+### v1.0.0 — Production stabilization
+
+Freeze the public API and wire v1 with semver and cross-version tests. Review
+security defaults and resource limits, set benchmark regression budgets and
+verify macOS/Linux on x86_64/aarch64. Publish packages, API documentation,
+migration guides, deployment instructions and the full benchmark matrix.
 
 ## Cross-cutting tracks
 
@@ -302,14 +384,3 @@ hello/deliver/event_* frames.
   README caveats per release.
 - **Compatibility:** fiber assembly stays x86_64/aarch64; version the wire
   format before v0.3 adds frames.
-
-## Sequencing and dependencies
-
-1. **v0.1.0 and v0.2.0** are complete; **v0.3.0** is the next milestone.
-2. **v0.3.0** depends on v0.1 exit semantics (remote links/monitors need
-   trap-exit/kill) and a stable mailbox.
-3. **v0.4.0** depends on v0.2 behaviour hooks and v0.3 remote control frames.
-4. **v0.5.0 / v0.6.0** can interleave once the runtime is stable.
-5. **Risks:** Zig 0.17 API churn; stack growth and context-switch portability;
-   time-slice preemption is cooperative (not hard real-time); interoperability
-   with Erlang ETF or Go Ergo wire formats is out of scope unless requested.

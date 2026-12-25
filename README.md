@@ -316,8 +316,20 @@ phases/included apps and tree badges for dynamic, significant and
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the milestone plan (v0.1.0 runtime
-foundations through v1.0.0 stabilization).
+**Completed:** v0.1.0 runtime foundations and v0.2.0 behaviours & supervision.
+Named remote calls, PID routing, distributed events and the embedded observer
+are available today. The current TCP transport still sends cookies in cleartext.
+
+- **Next — v0.3.0:** authenticated distribution, TLS, reconnect, remote
+  monitors, links, spawn, stop and typed RPC.
+- **v0.4.0–v0.6.0:** cluster coordination and failover, shared storage and
+  standard behaviours, then diagnostics and metrics export.
+- **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
+  ecosystem tools, performance tuning and API/wire stabilization.
+
+See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)
+for the mapping to [Erlang/OTP](https://www.erlang.org/doc/readme.html) and
+[OTP Design Principles](https://www.erlang.org/doc/system/design_principles.html).
 
 ## License
 
