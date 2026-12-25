@@ -33,9 +33,10 @@ migrated state, including cleanup on cancellation or failure. Make mailbox,
 connection, frame, trace and cache limits configurable and specify what callers
 observe at each limit.
 
-### Planned distributed failure semantics (v0.3.0)
+### Distributed failure semantics (v0.3.0)
 
-These are design targets, not guarantees of the current TCP implementation.
+Peer lifecycle and pending-call cleanup are implemented. Remote process
+relations and higher-level RPC remain design targets.
 
 | OTP reference | otpz target | Failure contract |
 |---|---|---|
@@ -147,8 +148,8 @@ the handshake proves cookie possession but does not secure later traffic.
 No protocol or transport fallback is permitted.
 
 1. Dialer sends hello (1); acceptor replies with its own. Body: `OTPZ`,
-   `u8 version=1`, `u32 capabilities` (bit 0 required for HMAC-SHA256, other
-   bits ignored), `u32 max_frame`, 32 secure random bytes, `u16 name_len`,
+   `u8 version=1`, `u32 capabilities` (bits 0 and 1 required for HMAC and
+   lifecycle, respectively), `u32 max_frame`, 32 secure random bytes, `u16 name_len`, `u64 incarnation`,
    1–1024 name bytes. The smaller advertised frame limit wins.
 2. Dialer sends proof (8), then acceptor verifies and responds with proof (8).
    Each body is a 32-byte HMAC-SHA256 keyed by the cookie over `otpz/client`
@@ -157,7 +158,17 @@ No protocol or transport fallback is permitted.
 3. Application frames: deliver (2, layout in `src/dist.zig`), bye (3), event
    subscribe (4), unsubscribe (5), send (6), subscription ack (7). Event names
    use `u16 len` and bytes. Send prepends `u32 node, u64 pid` and appends
-   `u32 payload_len` plus EDF bytes. Unknown types close the connection.
+   `u32 payload_len` plus EDF bytes. Empty ping (9) and pong (10) are handled
+   by peer readers. Unknown types close the connection.
+
+An authenticated peer has a stable name hash, a random startup incarnation
+and a connection reference local to each endpoint. PID and reference counters
+start in randomized ranges to avoid reuse across restarts without widening EDF.
+Treat these IDs as opaque, not sequential across boots. Publication, delivery
+and withdrawal run on the scheduler. Only the current session can withdraw
+its peer; replacement fails the old calls before notifying local subscribers.
+The dialer optionally retries the same address and node ID. It never replays
+messages. Event subscriptions are renewed, not event history.
 
 `NodeOptions.distribution` defaults to `max_frame` 16 MiB per body, `max_peers`
 256 including handshakes, `max_queued_bytes` 32 MiB per peer including active

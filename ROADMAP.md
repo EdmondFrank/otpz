@@ -260,7 +260,7 @@ pub const ChildSpec = struct { ..., significant: bool = false };
 
 Today `src/dist.zig` supports named calls and sends, remote PID routing and
 pub/sub over TCP. Phase 1 implements [wire v1](DESIGN.md#distribution-wire-v1).
-Use verified TLS outside trusted networks. Phases 2–4 remain planned.
+Use verified TLS outside trusted networks. Phases 3–4 remain planned.
 
 ### Phase 1 — Wire protocol and security (complete)
 
@@ -275,7 +275,7 @@ Use verified TLS outside trusted networks. Phases 2–4 remain planned.
 - Preserve `callByName`, `sendByName`, remote PID routing and event delivery
   at the API level. Document wire incompatibilities separately.
 
-### Phase 2 — Node lifecycle
+### Phase 2 — Node lifecycle (complete)
 
 - Distinguish a node's identity, its incarnation after restart and each peer
   connection. Use heartbeats and deadlines to detect unresponsive peers.

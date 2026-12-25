@@ -2,15 +2,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const version = 1;
-const required_caps: u32 = 1; // HMAC-SHA256
-const prefix = 47;
+const required_caps: u32 = 3; // HMAC-SHA256 and lifecycle
+const prefix = 55;
 pub const max_hello = prefix + 1024;
 pub const hello_type = 1;
 pub const proof_type = 8;
 
-pub const Hello = struct { name: []const u8, frame_limit: u32 };
+pub const Hello = struct { name: []const u8, incarnation: u64, frame_limit: u32 };
 
-pub fn hello(alloc: Allocator, io: std.Io, name: []const u8, limit: u32) ![]u8 {
+pub fn hello(alloc: Allocator, io: std.Io, name: []const u8, limit: u32, incarnation: u64) ![]u8 {
     if (name.len == 0 or name.len > max_hello - prefix) return error.InvalidNodeName;
     const b = try alloc.alloc(u8, prefix + name.len);
     errdefer alloc.free(b);
@@ -20,6 +20,7 @@ pub fn hello(alloc: Allocator, io: std.Io, name: []const u8, limit: u32) ![]u8 {
     std.mem.writeInt(u32, b[9..13], limit, .little);
     try io.randomSecure(b[13..45]);
     std.mem.writeInt(u16, b[45..47], @intCast(name.len), .little);
+    std.mem.writeInt(u64, b[47..55], incarnation, .little);
     @memcpy(b[prefix..], name);
     return b;
 }
@@ -29,7 +30,9 @@ pub fn parse(b: []const u8) !Hello {
     const caps = std.mem.readInt(u32, b[5..9], .little);
     const limit = std.mem.readInt(u32, b[9..13], .little);
     if (caps & required_caps != required_caps or limit == 0 or std.mem.readInt(u16, b[45..47], .little) != b.len - prefix) return error.BadHello;
-    return .{ .name = b[prefix..], .frame_limit = limit };
+    const incarnation = std.mem.readInt(u64, b[47..55], .little);
+    if (incarnation == 0) return error.BadHello;
+    return .{ .incarnation = incarnation, .name = b[prefix..], .frame_limit = limit };
 }
 
 pub fn proof(cookie: []const u8, client: bool, first: []const u8, second: []const u8) [32]u8 {

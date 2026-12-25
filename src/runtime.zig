@@ -346,6 +346,7 @@ const MsgPool = pool.Pool(Msg);
 pub const CallError = error{ NoProcess, Timeout, TargetDown };
 
 pub const PendingCall = struct {
+    connection: u64 = 0,
     ref: Ref = 0,
     target: Pid = Pid.zero,
     done: bool = false,
@@ -562,7 +563,7 @@ const Command = union(enum) {
     spawn: struct { behavior: Behavior, opts: SpawnOptions, wait: *Wait(anyerror!Pid) },
     call: struct { caller: Pid, target: SendTarget, ref: Ref, payload: ?[]u8, slot: *PendingCall, priority: MessagePriority = .normal, kind: MsgKind = .call },
     enqueue: struct { env: Envelope, wait: *Wait(bool) },
-    deliver_env: struct { env: Envelope },
+    deliver_env: struct { env: Envelope, connection: u64 },
     deliver_reply: struct { ref: Ref, payload: Payload, err: ?CallError },
     stop: struct { pid: Pid, reason: ExitReason },
     kill: struct { pid: Pid },
@@ -790,6 +791,7 @@ pub const Node = struct {
     timers: std.ArrayList(*Timer) = .empty,
     send_timers: std.AutoHashMapUnmanaged(Ref, *SendTimer) = .empty,
     named_timers: std.StringHashMapUnmanaged(*SendTimer) = .empty,
+    incarnation: u64,
     next_pid: u64 = 1,
     next_ref: std.atomic.Value(u64) = .init(1),
     stopping: bool = false,
@@ -798,6 +800,9 @@ pub const Node = struct {
 
     pub fn init(alloc: Allocator, io: std.Io, name: []const u8, opts: NodeOptions) !*Node {
         if (opts.stack_bytes < 1024 or opts.stack_bytes % 16 != 0) return error.InvalidArgument;
+        var seed: [8]u8 = undefined;
+        try io.randomSecure(&seed);
+        const incarnation = std.mem.readInt(u64, &seed, .little) | 1;
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
         const cookie_copy = try alloc.dupe(u8, opts.cookie);
@@ -808,6 +813,11 @@ pub const Node = struct {
             .alloc = alloc,
             .io = io,
             .id = nodeId(name),
+            .incarnation = incarnation,
+            // Randomize the counter ranges across restarts without changing
+            // Pid or EDF layout. Leave the high bit free for counter growth.
+            .next_pid = incarnation >> 1 | 1,
+            .next_ref = .init(incarnation >> 1 | 1),
             .name = name_copy,
             .cookie = cookie_copy,
             .options = opts,
@@ -855,6 +865,7 @@ pub const Node = struct {
 
     pub fn deinit(self: *Node) void {
         self.shutting_down.store(true, .release);
+        self.dist.beginShutdown();
         if (self.sched_thread) |t| {
             var w: Wait(void) = .{};
             self.post(.{ .shutdown = .{ .wait = &w } });
@@ -1714,18 +1725,26 @@ pub const Node = struct {
     }
 
     pub fn deliverIncoming(self: *Node, env: Envelope) void {
-        _ = self.metrics.remote_received.fetchAdd(1, .monotonic);
-        if (self.onScheduler()) {
-            self.deliverEnvDirect(env);
-            return;
-        }
-        self.post(.{ .deliver_env = .{ .env = env } });
+        self.deliverOnConnection(env, 0);
     }
 
-    fn deliverEnvDirect(self: *Node, env_in: Envelope) void {
+    pub fn deliverOnConnection(self: *Node, env: Envelope, connection: u64) void {
+        _ = self.metrics.remote_received.fetchAdd(1, .monotonic);
+        if (self.onScheduler()) {
+            self.deliverEnvDirect(env, connection);
+            return;
+        }
+        self.post(.{ .deliver_env = .{ .env = env, .connection = connection } });
+    }
+
+    fn deliverEnvDirect(self: *Node, env_in: Envelope, connection: u64) void {
         var env = env_in;
         switch (env.kind) {
             .reply => {
+                if (connection != 0) {
+                    const slot = self.pending.get(env.ref) orelse return env.deinit(self.alloc);
+                    if (slot.target.node != env.from.node or slot.connection != connection) return env.deinit(self.alloc);
+                }
                 const err: ?CallError = if (env.err != 0) error.NoProcess else null;
                 const payload = env.payload;
                 env.payload = .none;
@@ -1820,7 +1839,7 @@ pub const Node = struct {
         return self.externalCall(target, req_bytes, req_lease, timeout_ms, priority, kind);
     }
 
-    fn remoteCallSend(self: *Node, target: SendTarget, to_pid: ?Pid, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, priority: MessagePriority, kind: MsgKind) bool {
+    fn remoteCallSend(self: *Node, slot: *PendingCall, target: SendTarget, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, kind: MsgKind) bool {
         var heap: []u8 = &.{};
         if (req_lease != null) {
             const b = self.alloc.dupe(u8, req_bytes orelse &.{}) catch {
@@ -1832,13 +1851,10 @@ pub const Node = struct {
         } else if (req_bytes) |b| {
             heap = b;
         }
-        switch (target) {
-            .name => |n| return self.dist.sendNameEnvelope(n.node, n.name, kind, from, ref, .{ .bytes = heap }),
-            .pid => |p| {
-                const env = Envelope{ .kind = kind, .from = from, .to = to_pid orelse p, .ref = ref, .priority = priority, .payload = if (heap.len > 0) .{ .bytes = heap } else .none };
-                return self.dist.sendEnvelope(to_pid orelse p, env);
-            },
-        }
+        return self.dist.sendCall(slot, from, ref, kind, heap, switch (target) {
+            .name => |n| .{ .name = n.name },
+            .pid => |p| .{ .pid = p },
+        });
     }
 
     fn fiberCall(self: *Node, p: *Proc, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
@@ -1870,7 +1886,7 @@ pub const Node = struct {
             return error.NoProcess;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, local_pid, p.pid, ref, req_bytes, req_lease, priority, kind)) {
+            if (!self.remoteCallSend(&slot, target, p.pid, ref, req_bytes, req_lease, kind)) {
                 _ = self.pending.remove(ref);
                 return error.NoProcess;
             }
@@ -1975,7 +1991,7 @@ pub const Node = struct {
             return;
         };
         if (is_remote) {
-            if (!self.remoteCallSend(target, null, caller, ref, req_bytes, null, priority, kind)) {
+            if (!self.remoteCallSend(slot, target, caller, ref, req_bytes, null, kind)) {
                 _ = self.pending.remove(ref);
                 self.completeSlotError(slot, error.NoProcess);
                 return;
@@ -2056,10 +2072,9 @@ pub const Node = struct {
                     slot.payload = if (owned) |b| .{ .bytes = b } else .none;
                     slot.lease = null;
                 }
+                if (accept) slot.cond.signal(self.io);
                 slot.mu.unlock(self.io);
-                if (accept) {
-                    slot.cond.signal(self.io);
-                } else {
+                if (!accept) {
                     if (owned) |b| {
                         if (b.len > 0) self.alloc.free(b);
                     }
@@ -2085,8 +2100,8 @@ pub const Node = struct {
                     slot.err = err;
                     slot.payload = .none;
                 }
-                slot.mu.unlock(self.io);
                 if (accept) slot.cond.signal(self.io);
+                slot.mu.unlock(self.io);
             },
         }
     }
@@ -2137,6 +2152,22 @@ pub const Node = struct {
         }
         _ = self.completePendingByRefBuf(ref, .{ .bytes = bytes, .lease = null });
         return true;
+    }
+
+    /// Called only on the scheduler by distribution publication/withdrawal.
+    pub fn peerChange(self: *Node, change: dist_mod.NodeEvent) void {
+        std.debug.assert(self.onScheduler());
+        if (change.kind == .nodedown) {
+            var it = self.pending.iterator();
+            while (it.next()) |entry| {
+                const slot = entry.value_ptr.*;
+                if (slot.connection != change.connection or slot.target.node != change.node_id) continue;
+                _ = self.pending.remove(entry.key_ptr.*);
+                self.detachTimerIfSet(&slot.timer);
+                self.completeSlotError(slot, error.TargetDown);
+            }
+        }
+        self.dist.notify(change);
     }
 
     fn failPendingFor(self: *Node, pid: Pid) void {
@@ -2419,6 +2450,7 @@ pub const Node = struct {
         p.mailbox_payload_bytes = 0;
         self.detachTimerIfSet(&p.timeout_timer);
         sys_mod.freeTraceRing(self.alloc, p);
+        self.dist.unsubscribe(p.pid);
         self.events.onProcExit(self, p);
         self.procExited(p);
         if (p.behavior.vtable.destroy) |d| d(p.behavior.ctx, self.alloc);
@@ -2586,7 +2618,7 @@ pub const Node = struct {
             .spawn => |c| c.wait.complete(io, self.spawnDirect(c.behavior, c.opts)),
             .call => |c| self.startExternalCall(c.caller, c.target, c.ref, c.payload, c.slot, c.priority, c.kind),
             .enqueue => |c| c.wait.complete(io, self.enqueueEnvelopeDirect(c.env.to, c.env)),
-            .deliver_env => |c| self.deliverEnvDirect(c.env),
+            .deliver_env => |c| self.deliverEnvDirect(c.env, c.connection),
             .deliver_reply => |c| self.completePendingByRef(c.ref, c.payload, c.err),
             .stop => |c| self.stopOwned(c.pid, c.reason),
             .kill => |c| self.killOwned(c.pid),

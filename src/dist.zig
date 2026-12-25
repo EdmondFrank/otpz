@@ -44,6 +44,11 @@ pub const Options = struct {
     connect_ms: u32 = 5000,
     handshake_ms: u32 = 5000,
     tls: ?Tls = null,
+    heartbeat_ms: u32 = 5000,
+    peer_timeout_ms: u32 = 15000,
+    reconnect: bool = false,
+    retry_min_ms: u32 = 100,
+    retry_max_ms: u32 = 10000,
 };
 const Session = opaque {};
 extern fn otpz_tls_open(fd: c_int, client: c_int, ca: [*:0]const u8, cert: [*:0]const u8, key: [*:0]const u8, dns: [*:0]const u8) ?*Session;
@@ -51,6 +56,26 @@ extern fn otpz_tls_free(session: *Session) void;
 extern fn otpz_tls_transfer(session: *Session, writing: c_int, buf: [*]const u8, len: usize) c_int;
 const ftype_deliver: u8 = 2;
 const ftype_bye: u8 = 3;
+const ping = 9;
+const pong = 10;
+
+pub const NodeEvent = struct {
+    kind: enum { nodeup, nodedown },
+    node_id: u32,
+    incarnation: u64,
+    connection: u64,
+};
+
+fn millis(node: *Node) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(node.io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
+const Retry = struct {
+    address: net.IpAddress,
+    due: i64,
+    delay: u32,
+    dialing: bool = false,
+};
 const ftype_event_sub: u8 = 4;
 const ftype_event_unsub: u8 = 5;
 const ftype_event_send: u8 = 6;
@@ -63,6 +88,13 @@ const Peer = struct {
     node_id: u32,
     name: []const u8 = "", // owned
     limit: u32,
+    incarnation: u64 = 0,
+    connection: u64 = 0,
+    last_rx: std.atomic.Value(i64) = .init(0),
+    last_ping: i64 = 0,
+    address: ?net.IpAddress = null,
+    retrying: bool = false,
+
     tls: ?*Session = null,
     queued: std.atomic.Value(usize) = .init(0),
     refs: std.atomic.Value(usize) = .init(1),
@@ -71,6 +103,10 @@ const Peer = struct {
     rbuf: []u8 = &.{},
     wmu: std.Io.Mutex = .init,
     alive: std.atomic.Value(bool) = .init(true),
+
+    fn event(self: *Peer, up: bool) NodeEvent {
+        return .{ .kind = if (up) .nodeup else .nodedown, .node_id = self.node_id, .incarnation = self.incarnation, .connection = self.connection };
+    }
 
     fn release(self: *Peer) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
@@ -103,6 +139,13 @@ pub const Manager = struct {
     accept_running: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init, // guards peer publication, admission and shutdown
     peers: std.AutoHashMapUnmanaged(u32, *Peer) = .empty,
+    // Subscriptions live on the scheduler. The maintenance thread owns no
+    // peer pointers across unlocks without taking a reference first.
+    subscribers: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    retries: std.AutoHashMapUnmanaged(u32, Retry) = .empty,
+    maintenance: ?std.Thread = null,
+    halt: std.Io.Event = .unset,
+    workers: usize = 0,
     active: usize = 0,
     stopping: bool = false,
     idle: std.Io.Condition = .init,
@@ -110,7 +153,7 @@ pub const Manager = struct {
     fn reserve(self: *Manager) !void {
         self.mu.lockUncancelable(self.node.io);
         defer self.mu.unlock(self.node.io);
-        if (self.stopping) return error.ShuttingDown;
+        if (self.stopping or self.node.shutting_down.load(.acquire)) return error.ShuttingDown;
         if (self.node.cookie.len == 0) return error.EmptyCookie;
         if (self.active >= self.node.options.distribution.max_peers) return error.PeerLimit;
         self.active += 1;
@@ -127,6 +170,7 @@ pub const Manager = struct {
     pub fn init(self: *Manager, node: *Node, listen: ?[]const u8) !void {
         self.* = .{ .node = node };
         const opts = node.options.distribution;
+        if (opts.heartbeat_ms == 0 or opts.peer_timeout_ms <= opts.heartbeat_ms or opts.retry_min_ms == 0 or opts.retry_max_ms < opts.retry_min_ms) return error.InvalidDistributionLimits;
         if (opts.tls != null and !tls_enabled) return error.TlsUnavailable;
         if (opts.max_frame == 0 or opts.handshake_ms == 0 or opts.connect_ms == 0) return error.InvalidDistributionLimits;
         if (opts.tls) |cfg| {
@@ -142,9 +186,23 @@ pub const Manager = struct {
         self.accept_thread = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, acceptLoop, .{self});
     }
 
+    // Wake blocked writers and indefinite remote calls before waiting for
+    // local fibers to terminate. Reader withdrawal still needs the scheduler.
+    pub fn beginShutdown(self: *Manager) void {
+        const io = self.node.io;
+        self.mu.lockUncancelable(io);
+        self.stopping = true;
+        self.halt.set(io);
+        var live = self.peers.valueIterator();
+        while (live.next()) |p| self.closeLocked(p.*);
+        self.mu.unlock(io);
+    }
+
     pub fn deinit(self: *Manager) void {
         const node = self.node;
         const io = node.io;
+        self.beginShutdown();
+        if (self.maintenance) |t| t.join();
         self.accept_running.store(false, .release);
         // On Linux, closing a listening socket does not unblock a thread stuck
         // in accept(), so wake the accept loop with a throwaway connection.
@@ -164,11 +222,11 @@ pub const Manager = struct {
         }
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        self.stopping = true;
-        var it = self.peers.valueIterator();
-        while (it.next()) |p| self.closeLocked(p.*);
-        while (self.active != 0) self.idle.waitUncancelable(io, &self.mu);
+
+        while (self.active != 0 or self.workers != 0) self.idle.waitUncancelable(io, &self.mu);
         self.peers.deinit(node.alloc);
+        self.subscribers.deinit(node.alloc);
+        self.retries.deinit(node.alloc);
     }
 
     fn findPeer(self: *Manager, node_id: u32) ?*Peer {
@@ -185,6 +243,61 @@ pub const Manager = struct {
         const p = self.findPeer(remote_node) orelse return false;
         p.release();
         return true;
+    }
+
+    pub fn session(self: *Manager, id: u32) ?NodeEvent {
+        const p = self.findPeer(id) orelse return null;
+        defer p.release();
+        return p.event(true);
+    }
+
+    pub fn subscribe(self: *Manager, watcher: Pid) !void {
+        const Request = struct {
+            pid: Pid,
+            result: anyerror!void = {},
+            fn run(node: *Node, raw: *anyopaque) void {
+                const req: *@This() = @ptrCast(@alignCast(raw));
+                if (!node.isAlive(req.pid)) {
+                    req.result = error.NoProcess;
+                    return;
+                }
+                req.result = node.dist.subscribers.put(node.alloc, req.pid.id, {});
+            }
+        };
+        var request = Request{ .pid = watcher };
+        self.node.runOnScheduler(Request.run, &request);
+        try request.result;
+    }
+
+    pub fn unsubscribe(self: *Manager, watcher: Pid) void {
+        if (watcher.node != self.node.id) return;
+        const Request = struct {
+            fn run(node: *Node, raw: *anyopaque) void {
+                const pid: *Pid = @ptrCast(@alignCast(raw));
+                _ = node.dist.subscribers.remove(pid.id);
+            }
+        };
+        var pid = watcher;
+        self.node.runOnScheduler(Request.run, &pid);
+    }
+
+    pub fn notify(self: *Manager, change: NodeEvent) void {
+        const node = self.node;
+        var it = self.subscribers.keyIterator();
+        while (it.next()) |id| {
+            const to = Pid{ .node = node.id, .id = id.* };
+            const bytes = edf.encode(node.alloc, change) catch continue;
+            _ = node.enqueueLocal(to, .{ .kind = .send, .from = .{ .node = change.node_id }, .to = to, .payload = .{ .bytes = bytes } });
+        }
+        if (change.kind == .nodeup) {
+            var subs = node.events.subscribed.keyIterator();
+            while (subs.next()) |key| {
+                if (key.node == change.node_id) _ = self.sendEventSub(key.node, key.name);
+            }
+        } else {
+            var owned = node.events.owned.keyIterator();
+            while (owned.next()) |name| node.events.remoteUnsub(node, change.node_id, name.*);
+        }
     }
 
     pub const ConnectionInfo = struct { node_id: u32, name: []const u8 };
@@ -208,14 +321,69 @@ pub const Manager = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    // Publication and withdrawal are serialized with calls on the scheduler.
+    // Never post to the scheduler while holding the peer table lock.
     fn registerPeer(self: *Manager, peer: *Peer) !void {
+        const Request = struct {
+            peer: *Peer,
+            result: anyerror!void = {},
+            fn run(n: *Node, raw: *anyopaque) void {
+                const req: *@This() = @ptrCast(@alignCast(raw));
+                req.result = n.dist.publish(req.peer);
+            }
+        };
+        var request = Request{ .peer = peer };
+        self.node.runOnScheduler(Request.run, &request);
+        try request.result;
+    }
+
+    fn publish(self: *Manager, peer: *Peer) !void {
         const node = self.node;
-        self.mu.lockUncancelable(node.io);
-        defer self.mu.unlock(node.io);
-        if (self.stopping) return error.ShuttingDown;
-        const entry = try self.peers.getOrPut(node.alloc, peer.node_id);
-        if (entry.found_existing) self.closeLocked(entry.value_ptr.*);
-        entry.value_ptr.* = peer;
+        const previous = blk: {
+            self.mu.lockUncancelable(node.io);
+            defer self.mu.unlock(node.io);
+            if (self.stopping or node.shutting_down.load(.acquire)) return error.ShuttingDown;
+            if (self.maintenance == null) self.maintenance = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, maintain, .{self});
+            const old = self.peers.get(peer.node_id);
+            if (peer.retrying and (old != null or !self.retries.contains(peer.node_id))) return error.RetryCancelled;
+            if (old) |p| if (!std.mem.eql(u8, p.name, peer.name)) return error.NodeIdCollision;
+            try self.peers.ensureUnusedCapacity(node.alloc, 1);
+            const opts = node.options.distribution;
+            if (opts.reconnect) if (peer.address) |address| {
+                if (!self.retries.contains(peer.node_id) and self.retries.count() >= opts.max_peers) return error.PeerLimit;
+                try self.retries.put(node.alloc, peer.node_id, .{ .address = address, .due = 0, .delay = opts.retry_min_ms });
+            };
+            peer.connection = node.newRef();
+            peer.last_ping = millis(node);
+            peer.last_rx.store(peer.last_ping, .release);
+            if (old) |p| self.closeLocked(p);
+            self.peers.putAssumeCapacity(peer.node_id, peer);
+            break :blk old;
+        };
+        if (previous) |p| node.peerChange(p.event(false));
+        node.peerChange(peer.event(true));
+    }
+
+    fn withdraw(node: *Node, raw: *anyopaque) void {
+        const peer: *Peer = @ptrCast(@alignCast(raw));
+        const self = &node.dist;
+        {
+            self.mu.lockUncancelable(node.io);
+            defer self.mu.unlock(node.io);
+            self.closeLocked(peer);
+            if (self.peers.get(peer.node_id) != peer) return;
+            _ = self.peers.remove(peer.node_id);
+            if (self.retries.getPtr(peer.node_id)) |retry| schedule(node, retry);
+        }
+        node.peerChange(peer.event(false));
+    }
+
+    /// Stop automatic retries and close the current session, if present.
+    pub fn disconnect(self: *Manager, id: u32) void {
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        _ = self.retries.remove(id);
+        if (self.peers.get(id)) |peer| self.closeLocked(peer);
     }
 
     fn closeLocked(self: *Manager, peer: *Peer) void {
@@ -226,14 +394,16 @@ pub const Manager = struct {
         self.mu.lockUncancelable(self.node.io);
         defer self.mu.unlock(self.node.io);
         self.closeLocked(peer);
-        if (self.peers.get(peer.node_id) == peer) _ = self.peers.remove(peer.node_id);
     }
 
     /// Authenticate before publishing. A reservation includes the TCP dial,
     /// handshake and all outstanding writers, not just live readers.
     pub fn connect(self: *Manager, addr_text: []const u8) !u32 {
+        return self.connectAddress(try net.IpAddress.parseLiteral(addr_text), null);
+    }
+
+    fn connectAddress(self: *Manager, addr: net.IpAddress, expected: ?u32) !u32 {
         const node = self.node;
-        const addr = try net.IpAddress.parseLiteral(addr_text);
         const peer = blk: {
             try self.reserve();
             errdefer self.unreserve();
@@ -244,11 +414,29 @@ pub const Manager = struct {
         errdefer peer.release();
         try handshake(peer, true);
         const id = peer.node_id;
+        if (expected) |wanted| {
+            if (id != wanted) return error.WrongNode;
+            peer.retrying = true;
+        }
+        peer.address = addr;
         try self.registerPeer(peer);
-        errdefer self.peerClosed(peer);
+        errdefer node.runOnScheduler(withdraw, peer);
         const t = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, peerReaderLoop, .{peer});
         t.detach();
         return id;
+    }
+
+    /// Pin the pending call to the very session used for its write.
+    pub fn sendCall(self: *Manager, slot: *runtime.PendingCall, from: Pid, ref: Ref, kind: MsgKind, bytes: []u8, target: Target) bool {
+        defer self.node.alloc.free(bytes);
+        const peer = self.findPeer(slot.target.node) orelse return false;
+        defer peer.release();
+        slot.connection = peer.connection;
+        if (bytes.len > peer.limit) return false;
+        const body = buildDeliver(self.node.alloc, kind, from, ref, target, 0, .{}, bytes) catch return false;
+        defer self.node.alloc.free(body);
+        writeFrame(peer, ftype_deliver, body) catch return false;
+        return true;
     }
 
     /// Send an envelope to a remote pid. Always consumes `env`.
@@ -404,9 +592,7 @@ pub const Manager = struct {
         self.node.eventRemoteSend(peer.node_id, from, name, payload);
     }
 
-    fn sendErrorReply(self: *Manager, to: Pid, ref: Ref) void {
-        const peer = self.findPeer(to.node) orelse return;
-        defer peer.release();
+    fn sendErrorReply(self: *Manager, peer: *Peer, to: Pid, ref: Ref) void {
         const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, 1, .{}, "") catch return;
         defer self.node.alloc.free(body);
         writeFrame(peer, ftype_deliver, body) catch {};
@@ -454,26 +640,26 @@ pub const Manager = struct {
         var env = Envelope{ .kind = kind, .from = from, .ref = ref, .err = err, .payload = .{ .bytes = payload_dup }, .reason = reason };
 
         if (kind == .reply) {
-            node.deliverIncoming(env);
+            node.deliverOnConnection(env, peer.connection);
             return;
         }
         var to: Pid = tpid;
         if (tname) |name| {
             to = node.whereis(name) orelse {
-                if (kind == .call) self.sendErrorReply(from, ref);
+                if (kind == .call) self.sendErrorReply(peer, from, ref);
                 env.deinit(node.alloc);
                 return;
             };
         } else {
             if (to.node != node.id or !node.isAlive(to)) {
-                if (kind == .call) self.sendErrorReply(from, ref);
+                if (kind == .call) self.sendErrorReply(peer, from, ref);
                 env.deinit(node.alloc);
                 return;
             }
         }
         env.to = to;
         if (!node.enqueueLocal(to, env)) {
-            if (kind == .call) self.sendErrorReply(from, ref);
+            if (kind == .call) self.sendErrorReply(peer, from, ref);
         }
     }
 };
@@ -491,6 +677,91 @@ fn wakeAddress(addr: net.IpAddress) net.IpAddress {
         else
             addr,
     };
+}
+
+fn schedule(node: *Node, retry: *Retry) void {
+    var noise: [4]u8 = undefined;
+    node.io.random(&noise);
+    const half = retry.delay / 2;
+    retry.due = millis(node) + retry.delay - half + std.mem.readInt(u32, &noise, .little) % (half + 1);
+    retry.delay = @min(retry.delay *| 2, node.options.distribution.retry_max_ms);
+}
+
+fn retryDial(mgr: *Manager, id: u32, addr: net.IpAddress) void {
+    defer {
+        const io = mgr.node.io;
+        mgr.mu.lockUncancelable(io);
+        mgr.workers -= 1;
+        mgr.idle.signal(io);
+        mgr.mu.unlock(io);
+    }
+    _ = mgr.connectAddress(addr, id) catch {
+        const node = mgr.node;
+        mgr.mu.lockUncancelable(node.io);
+        defer mgr.mu.unlock(node.io);
+        if (mgr.retries.getPtr(id)) |r| {
+            r.dialing = false;
+            schedule(node, r);
+        }
+        return;
+    };
+}
+
+fn maintain(mgr: *Manager) void {
+    const node = mgr.node;
+    const opts = node.options.distribution;
+    const tick = @max(1, @min(opts.heartbeat_ms / 2, opts.retry_min_ms, (opts.peer_timeout_ms - opts.heartbeat_ms) / 2, 250));
+    var due: std.ArrayList(*Peer) = .empty;
+    defer due.deinit(node.alloc);
+    while (true) {
+        mgr.halt.waitTimeout(node.io, timeout(tick)) catch |err| switch (err) {
+            error.Timeout => {},
+            else => return,
+        };
+        mgr.mu.lockUncancelable(node.io);
+        if (mgr.stopping) {
+            mgr.mu.unlock(node.io);
+            return;
+        }
+        const now = millis(node);
+        var peers = mgr.peers.valueIterator();
+        while (peers.next()) |ptr| {
+            const p = ptr.*;
+            if (!p.alive.load(.acquire)) continue;
+            if (now - p.last_rx.load(.acquire) >= opts.peer_timeout_ms) {
+                mgr.closeLocked(p);
+            } else if (now - p.last_ping >= opts.heartbeat_ms) {
+                due.append(node.alloc, p) catch continue;
+                _ = p.refs.fetchAdd(1, .monotonic);
+                p.last_ping = now;
+            }
+        }
+        var retries = mgr.retries.iterator();
+        while (retries.next()) |entry| {
+            const r = entry.value_ptr;
+            if (r.dialing or r.due > now or mgr.peers.contains(entry.key_ptr.*)) continue;
+            r.dialing = true;
+            mgr.workers += 1;
+            const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, retryDial, .{ mgr, entry.key_ptr.*, r.address }) catch {
+                mgr.workers -= 1;
+                r.dialing = false;
+                schedule(node, r);
+                continue;
+            };
+            t.detach();
+        }
+        mgr.mu.unlock(node.io);
+        for (due.items) |peer| {
+            // Never wait for a writer on the liveness thread. A failed
+            // tryLock means ordinary data is already being sent.
+            if (peer.wmu.tryLock()) {
+                if (peer.alive.load(.acquire)) writeFrameRaw(peer, ping, "") catch mgr.peerClosed(peer);
+                peer.wmu.unlock(node.io);
+            }
+            peer.release();
+        }
+        due.clearRetainingCapacity();
+    }
 }
 
 fn acceptLoop(self: *Manager) void {
@@ -579,13 +850,14 @@ fn exchange(peer: *Peer, client: bool) !void {
     if (tls_enabled) if (node.options.distribution.tls) |cfg| {
         peer.tls = otpz_tls_open(peer.stream.socket.handle, @intFromBool(client), cfg.ca.ptr, cfg.certificate.ptr, cfg.private_key.ptr, cfg.peer_dns.ptr) orelse return error.TlsFailed;
     };
-    const local = try auth.hello(node.alloc, node.io, node.name, peer.limit);
+    const local = try auth.hello(node.alloc, node.io, node.name, peer.limit, node.incarnation);
     defer node.alloc.free(local);
     if (client) try writeFrameRaw(peer, auth.hello_type, local);
     const remote = try readFrame(peer, auth.max_hello);
     defer node.alloc.free(remote.body);
     if (remote.ftype != auth.hello_type) return error.BadHello;
     const hello = try auth.parse(remote.body);
+    peer.incarnation = hello.incarnation;
     peer.node_id = runtime.nodeId(hello.name);
     if (peer.node_id == node.id) return error.SelfConnection;
     if (!client) try writeFrameRaw(peer, auth.hello_type, local);
@@ -602,23 +874,46 @@ fn exchange(peer: *Peer, client: bool) !void {
     if (!client) try writeFrameRaw(peer, auth.proof_type, &mine);
 }
 
+// Keep validation and delivery in the same scheduler turn as peer replacement.
+// The reader owns frame memory until runOnScheduler returns.
+const Incoming = struct {
+    peer: *Peer,
+    kind: u8,
+    body: []const u8,
+    fn deliver(node: *Node, raw: *anyopaque) void {
+        const frame: *@This() = @ptrCast(@alignCast(raw));
+        const p = frame.peer;
+        if (!p.alive.load(.acquire)) return;
+        const mgr = &node.dist;
+        switch (frame.kind) {
+            ftype_deliver => mgr.handleDeliver(p, frame.body),
+            ftype_event_sub => mgr.handleEventSub(p, frame.body),
+            ftype_event_unsub => mgr.handleEventUnsub(p, frame.body),
+            ftype_event_send => mgr.handleEventSend(p, frame.body),
+            ftype_event_sub_ack => mgr.handleEventSubAck(p, frame.body),
+            else => unreachable,
+        }
+    }
+};
+
 fn peerReaderLoop(peer: *Peer) void {
-    const mgr = peer.mgr;
-    const node = mgr.node;
+    const node = peer.mgr.node;
     while (peer.alive.load(.acquire)) {
         const frame = readFrame(peer, peer.limit) catch break;
         defer node.alloc.free(frame.body);
+        if (!peer.alive.load(.acquire)) break;
+        peer.last_rx.store(millis(node), .release);
         switch (frame.ftype) {
-            ftype_deliver => mgr.handleDeliver(peer, frame.body),
-            ftype_bye => break,
-            ftype_event_sub => mgr.handleEventSub(peer, frame.body),
-            ftype_event_unsub => mgr.handleEventUnsub(peer, frame.body),
-            ftype_event_send => mgr.handleEventSend(peer, frame.body),
-            ftype_event_sub_ack => mgr.handleEventSubAck(peer, frame.body),
+            ping => if (frame.body.len != 0) break else writeFrame(peer, pong, "") catch break,
+            pong => if (frame.body.len != 0) break,
+            ftype_deliver, ftype_event_sub, ftype_event_unsub, ftype_event_send, ftype_event_sub_ack => {
+                var incoming = Incoming{ .peer = peer, .body = frame.body, .kind = frame.ftype };
+                node.runOnScheduler(Incoming.deliver, &incoming);
+            },
             else => break,
         }
     }
-    mgr.peerClosed(peer);
+    node.runOnScheduler(Manager.withdraw, peer);
     peer.release();
 }
 

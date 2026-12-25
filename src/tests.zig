@@ -5637,13 +5637,13 @@ test "dist: fresh bounded hellos, version/capability mismatch and proof binding"
     const auth = otp.dist.auth;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const first = try auth.hello(a, io, "client", 1024);
+    const first = try auth.hello(a, io, "client", 1024, 1);
     defer a.free(first);
-    const second = try auth.hello(a, io, "client", 1024);
+    const second = try auth.hello(a, io, "client", 1024, 1);
     defer a.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
-    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, "", 1));
-    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, &@as([1025]u8, @splat('x')), 1));
+    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, "", 1, 1));
+    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, &@as([1025]u8, @splat('x')), 1, 1));
     for (0..first.len) |i| try std.testing.expectError(error.BadHello, auth.parse(first[0..i]));
     const parsed = try auth.parse(first);
     try std.testing.expectEqualStrings("client", parsed.name);
@@ -5753,6 +5753,7 @@ const WireCapture = struct {
     server: *std.Io.net.Server,
     cookie: []const u8,
     verified: bool = false,
+    silent: bool = false,
 
     fn run(self: *@This()) void {
         self.capture() catch return;
@@ -5777,7 +5778,7 @@ const WireCapture = struct {
         try r.readSliceAll(body[0..n]);
         _ = try auth.parse(body[0..n]);
         if (std.mem.indexOf(u8, body[0..n], self.cookie) != null) return error.Plaintext;
-        const reply = try auth.hello(std.testing.allocator, io, "capture", 1024);
+        const reply = try auth.hello(std.testing.allocator, io, "capture", 1024, 1);
         defer std.testing.allocator.free(reply);
         std.mem.writeInt(u32, hdr[0..4], @intCast(reply.len), .little);
         var scratch: [256]u8 = undefined;
@@ -5791,6 +5792,19 @@ const WireCapture = struct {
         try r.readSliceAll(&proof);
         if (std.mem.indexOf(u8, &proof, self.cookie) != null) return error.Plaintext;
         if (!std.crypto.timing_safe.eql([32]u8, proof, auth.proof(self.cookie, true, body[0..n], reply))) return error.InvalidProof;
+        if (self.silent) {
+            try writer.interface.writeAll(&hdr);
+            try writer.interface.writeAll(&auth.proof(self.cookie, false, body[0..n], reply));
+            try writer.interface.flush();
+            // Accept a heartbeat, but never respond. EOF must arrive before
+            // the local test deadline rather than from closing this socket.
+            try r.readSliceAll(&hdr);
+            if (hdr[4] != 9) return error.MissingPing;
+            while (true) r.readSliceAll(&hdr) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+        }
     }
 };
 
@@ -5811,4 +5825,163 @@ test "dist: captured client hello and proof contain no plaintext cookie; no unau
     try std.testing.expectError(error.HandshakeFailed, result);
     try std.testing.expect(capture.verified);
     try std.testing.expect(!c.dist.connected(runtime.nodeId("capture")));
+}
+
+const LifecycleProbe = struct {
+    pub const Msg = otp.dist.NodeEvent;
+    pub const State = struct { up: u32 = 0, down: u32 = 0, last: u64 = 0 };
+    pub const Request = void;
+    pub const Reply = State;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return .{};
+    }
+    pub fn handle_info(st: *State, _: *gen_server.Context, _: Pid, msg: Msg) !gen_server.CastAction {
+        if (msg.kind == .nodeup) st.up += 1 else st.down += 1;
+        st.last = msg.connection;
+        return .ok;
+    }
+    pub fn handle_call(st: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(State) {
+        return .{ .reply = st.* };
+    }
+};
+const LifecycleSrv = gen_server.Server(LifecycleProbe);
+
+fn awaitPeer(n: *Node, id: u32, live: bool) !void {
+    for (0..1000) |_| {
+        if (n.dist.connected(id) == live) return;
+        sleepMs(2);
+    }
+    return error.UnexpectedPeerState;
+}
+
+test "dist: restart, reconnect, stale PID, replacement session and unsubscribe" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49641";
+    const options = runtime.NodeOptions{ .listen = addr, .cookie = "test-only", .log_sink = .none };
+    const client = try Node.init(a, io, "lifecycle-client", .{ .cookie = "test-only", .log_sink = .none, .distribution = .{ .heartbeat_ms = 20, .peer_timeout_ms = 200, .reconnect = true, .retry_min_ms = 10, .retry_max_ms = 40, .max_peers = 2 } });
+    defer client.deinit();
+    const watcher = try LifecycleSrv.start(client, {}, .{});
+    try client.dist.subscribe(watcher);
+    try client.dist.subscribe(watcher);
+    try std.testing.expectError(error.NoProcess, client.dist.subscribe(Pid.zero));
+    const old, const initial = blk: {
+        const server = try Node.init(a, io, "restartable", options);
+        defer server.deinit();
+        const pid = try CounterSrv.start(server, .{}, .{ .name = "counter" });
+        const id = try client.dist.connect(addr);
+        const first = client.dist.session(id).?;
+        try std.testing.expectEqual(server.incarnation, first.incarnation);
+        sleepMs(300);
+        try std.testing.expectEqual(first.connection, client.dist.session(id).?.connection);
+        break :blk .{ pid, first };
+    };
+    try awaitPeer(client, old.node, false);
+    sleepMs(100);
+    const restarted = try Node.init(a, io, "restartable", options);
+    defer restarted.deinit();
+    const fresh = try CounterSrv.start(restarted, .{ .start = 5 }, .{ .name = "counter" });
+    try std.testing.expectEqual(old.node, fresh.node);
+    try std.testing.expect(old.id != fresh.id);
+    try awaitPeer(client, old.node, true);
+    const next = client.dist.session(old.node).?;
+    try std.testing.expect(next.incarnation != initial.incarnation and next.connection != initial.connection);
+    const get: Counter.Request = .get;
+    try std.testing.expectError(error.NoProcess, client.callPayloadTo(runtime.currentPid(client), .{ .pid = old }, .{ .bytes = try edf.encode(a, get) }, 1000));
+    try std.testing.expectEqual(5, try client.dist.callByName(old.node, "counter", get, i64, 1000, a));
+    _ = try client.dist.connect(addr);
+    const replacement = client.dist.session(old.node).?;
+    try std.testing.expect(replacement.connection != next.connection);
+    sleepMs(50);
+    try std.testing.expectEqual(replacement.connection, client.dist.session(old.node).?.connection);
+    const counts = try LifecycleSrv.call(client, watcher, {}, 1000);
+    try std.testing.expectEqual(3, counts.up);
+    try std.testing.expectEqual(2, counts.down);
+    try std.testing.expectEqual(replacement.connection, counts.last);
+    client.dist.unsubscribe(watcher);
+    client.dist.disconnect(old.node);
+    sleepMs(120);
+    try std.testing.expect(!client.dist.connected(old.node));
+    try std.testing.expectEqual(counts, try LifecycleSrv.call(client, watcher, {}, 1000));
+}
+
+const PendingProbe = struct {
+    pub const State = *std.atomic.Value(u32);
+    pub const Args = State;
+    pub const Request = void;
+    pub const Reply = void;
+    pub fn init(_: std.mem.Allocator, args: Args) !State {
+        return args;
+    }
+    pub fn handle_call(st: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(void) {
+        _ = st.*.fetchAdd(1, .release);
+        return .noreply;
+    }
+    fn wait(client: *Node, id: u32, completed: *std.atomic.Value(u32)) void {
+        client.dist.callByName(id, "wait", {}, void, 3000, std.testing.allocator) catch |err| {
+            if (err == error.TargetDown) _ = completed.fetchAdd(1, .release);
+        };
+    }
+};
+
+test "dist: disconnect fails only calls on the withdrawn session, no replay" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49642";
+    const server = try Node.init(a, io, "slow-peer", .{ .cookie = "test-only", .listen = addr, .log_sink = .none });
+    defer server.deinit();
+    const other = try Node.init(a, io, "healthy-peer", .{ .cookie = "test-only", .listen = "127.0.0.1:49643", .log_sink = .none });
+    defer other.deinit();
+    const client = try Node.init(a, io, "caller", .{ .cookie = "test-only", .log_sink = .none });
+    defer client.deinit();
+    var received = std.atomic.Value(u32).init(0);
+    var completed = std.atomic.Value(u32).init(0);
+    _ = try gen_server.Server(PendingProbe).start(server, &received, .{ .name = "wait" });
+    _ = try CounterSrv.start(other, .{ .start = 7 }, .{ .name = "counter" });
+    _ = try client.dist.connect("127.0.0.1:49643");
+    const id = try client.dist.connect(addr);
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |t| t.join();
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, PendingProbe.wait, .{ client, id, &completed });
+        started += 1;
+    }
+    for (0..500) |_| {
+        if (received.load(.acquire) == 4) break;
+        sleepMs(2);
+    }
+    try std.testing.expectEqual(4, received.load(.acquire));
+    server.dist.disconnect(client.id);
+    for (0..500) |_| {
+        if (completed.load(.acquire) == 4) break;
+        sleepMs(2);
+    }
+    try std.testing.expectEqual(4, completed.load(.acquire));
+    const req: Counter.Request = .get;
+    try std.testing.expectEqual(7, try client.dist.callByName(other.id, "counter", req, i64, 1000, a));
+    _ = try client.dist.connect(addr);
+    sleepMs(40);
+    try std.testing.expectEqual(4, received.load(.acquire));
+}
+
+test "dist: silent authenticated peer expires without TCP EOF" {
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49644";
+    const endpoint = try std.Io.net.IpAddress.parseLiteral(addr);
+    var server = try endpoint.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var capture = WireCapture{ .server = &server, .cookie = "test-only", .silent = true };
+    const c = try Node.init(std.testing.allocator, io, "heartbeat", .{ .cookie = capture.cookie, .distribution = .{ .heartbeat_ms = 20, .peer_timeout_ms = 150 }, .log_sink = .none });
+    defer c.deinit();
+    const t = try std.Thread.spawn(.{}, WireCapture.run, .{&capture});
+    const id = c.dist.connect(addr) catch |err| {
+        t.join();
+        return err;
+    };
+    const result = awaitPeer(c, id, false);
+    c.dist.disconnect(id);
+    t.join();
+    try result;
+    try std.testing.expect(capture.verified);
 }

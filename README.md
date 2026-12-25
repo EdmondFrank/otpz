@@ -121,6 +121,18 @@ Keep these NUL-terminated buffers alive until node teardown. This policy applies
 to all peers on the node. A TLS configuration without the backend fails closed.
 Run `zig build test -Dtls=true` for the mutual TLS tests.
 
+`try node.dist.subscribe(local_pid)` delivers future `otp.dist.NodeEvent`
+messages (`nodeup`/`nodedown`) through `handle_info`. Use `dist.session(id)`
+for the current snapshot and `dist.unsubscribe(local_pid)` to stop notifications.
+Lost connections fail in-flight calls with `error.TargetDown`; a call attempted
+without a connection returns `error.NoProcess`. Neither outcome retries a call.
+
+Heartbeats default to 5 seconds with a 15-second idle deadline. Set
+`distribution.reconnect = true` on the dialer for automatic reconnect after
+an authenticated connection drops (jittered exponential backoff; defaults
+`retry_min_ms = 100`, `retry_max_ms = 10000`). `dist.disconnect(id)` cancels
+local retries. `heartbeat_ms` must be positive and below `peer_timeout_ms`.
+
 Every payload is EDF-encoded, so local and remote messaging share one path.
 Monitors/links are local-only in this version.
 
@@ -328,10 +340,10 @@ phases/included apps and tree badges for dynamic, significant and
 
 **Completed:** v0.1.0 runtime foundations and v0.2.0 behaviours & supervision.
 Named remote calls, PID routing, distributed events and the embedded observer
-are available today. v0.3.0 Phase 1 adds authenticated distribution, optional
-mutual TLS, transport limits and EDF string maps.
+are available today. v0.3.0 Phases 1–2 add authenticated distribution,
+optional mutual TLS, transport limits, EDF string maps and peer lifecycle.
 
-- **Next — v0.3.0:** node lifecycle, reconnect, remote
+- **Next — v0.3.0:** remote
   monitors, links, spawn, stop and typed RPC.
 - **v0.4.0–v0.6.0:** cluster coordination and failover, shared storage and
   standard behaviours, then diagnostics and metrics export.
