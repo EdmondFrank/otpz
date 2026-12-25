@@ -1,14 +1,14 @@
 //! Distribution: TCP wire protocol between otpz nodes.
 //!
 //! Frame = [u32 LE body_len][u8 ftype][body].  Frame types:
-//!   1 hello    : u16 name_len, name, u16 cookie_len, cookie
+//!   1 hello    : versioned nonce and identity (dist_auth.zig)
 //!   2 deliver  : u8 kind, u32 from.node, u64 from.id, u64 ref,
 //!                u8 target_type (0=name: u16 len+bytes | 1=pid: u32 node, u64 id),
 //!                u8 err, u8 reason.kind, u16 reason_len, reason bytes,
 //!                u32 payload_len, payload bytes (EDF)
 //!   3 bye
 //!
-//! The connection handshake exchanges node names and a shared cookie; a
+//! Frame 8 carries a role-specific proof over both hellos; a
 //! mismatch closes the connection. Replies travel back as `deliver` frames of
 //! kind `reply` and complete the caller's pending call by ref.
 const std = @import("std");
@@ -27,28 +27,71 @@ pub const ExitReason = types.ExitReason;
 
 const net = std.Io.net;
 
-const ftype_hello: u8 = 1;
+pub const auth = @import("dist_auth.zig");
+pub const tls_enabled = @import("otpz_options").tls;
+/// Borrowed, NUL-terminated PEM data (not filenames) and an exact DNS SAN.
+/// Keep these buffers alive and immutable until Node.deinit returns.
+pub const Tls = struct {
+    ca: [:0]const u8,
+    certificate: [:0]const u8,
+    private_key: [:0]const u8,
+    peer_dns: [:0]const u8,
+};
+pub const Options = struct {
+    max_frame: u32 = 16 * 1024 * 1024,
+    max_peers: usize = 256,
+    max_queued_bytes: usize = 32 * 1024 * 1024,
+    connect_ms: u32 = 5000,
+    handshake_ms: u32 = 5000,
+    tls: ?Tls = null,
+};
+const Session = opaque {};
+extern fn otpz_tls_open(fd: c_int, client: c_int, ca: [*:0]const u8, cert: [*:0]const u8, key: [*:0]const u8, dns: [*:0]const u8) ?*Session;
+extern fn otpz_tls_free(session: *Session) void;
+extern fn otpz_tls_transfer(session: *Session, writing: c_int, buf: [*]const u8, len: usize) c_int;
 const ftype_deliver: u8 = 2;
 const ftype_bye: u8 = 3;
 const ftype_event_sub: u8 = 4;
 const ftype_event_unsub: u8 = 5;
 const ftype_event_send: u8 = 6;
 const ftype_event_sub_ack: u8 = 7;
-const max_frame: u32 = 16 * 1024 * 1024;
+
 const thread_stack_bytes = runtime.thread_stack_bytes;
 
 const Peer = struct {
     mgr: *Manager,
     node_id: u32,
-    name: []const u8, // owned
+    name: []const u8 = "", // owned
+    limit: u32,
+    tls: ?*Session = null,
+    queued: std.atomic.Value(usize) = .init(0),
+    refs: std.atomic.Value(usize) = .init(1),
     stream: net.Stream,
     reader: net.Stream.Reader = undefined,
     rbuf: []u8 = &.{},
     wmu: std.Io.Mutex = .init,
     alive: std.atomic.Value(bool) = .init(true),
-};
 
-const ConnCtx = struct { mgr: *Manager, stream: net.Stream };
+    fn release(self: *Peer) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const mgr = self.mgr;
+        const node = mgr.node;
+        if (tls_enabled) if (self.tls) |session| otpz_tls_free(session);
+        self.stream.close(node.io);
+        node.alloc.free(self.rbuf);
+        node.alloc.free(self.name);
+        node.alloc.destroy(self);
+        mgr.unreserve();
+    }
+
+    fn read(self: *Peer, buf: []u8) !void {
+        if (tls_enabled) if (self.tls) |session| {
+            if (otpz_tls_transfer(session, 0, buf.ptr, buf.len) != 1) return error.ReadFailed;
+            return;
+        };
+        try self.reader.interface.readSliceAll(buf);
+    }
+};
 
 const Target = union(enum) { name: []const u8, pid: Pid };
 
@@ -58,16 +101,42 @@ pub const Manager = struct {
     server: ?net.Server = null,
     accept_thread: ?std.Thread = null,
     accept_running: std.atomic.Value(bool) = .init(false),
-    mu: std.Io.Mutex = .init, // guards peers / threads / peer_list
+    mu: std.Io.Mutex = .init, // guards peer publication, admission and shutdown
     peers: std.AutoHashMapUnmanaged(u32, *Peer) = .empty,
-    threads: std.ArrayList(std.Thread) = .empty,
-    peer_list: std.ArrayList(*Peer) = .empty,
+    active: usize = 0,
+    stopping: bool = false,
+    idle: std.Io.Condition = .init,
+
+    fn reserve(self: *Manager) !void {
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        if (self.stopping) return error.ShuttingDown;
+        if (self.node.cookie.len == 0) return error.EmptyCookie;
+        if (self.active >= self.node.options.distribution.max_peers) return error.PeerLimit;
+        self.active += 1;
+    }
+
+    fn unreserve(self: *Manager) void {
+        const io = self.node.io;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active -= 1;
+        if (self.active == 0) self.idle.signal(io);
+    }
 
     pub fn init(self: *Manager, node: *Node, listen: ?[]const u8) !void {
         self.* = .{ .node = node };
+        const opts = node.options.distribution;
+        if (opts.tls != null and !tls_enabled) return error.TlsUnavailable;
+        if (opts.max_frame == 0 or opts.handshake_ms == 0 or opts.connect_ms == 0) return error.InvalidDistributionLimits;
+        if (opts.tls) |cfg| {
+            if (cfg.peer_dns.len == 0 or cfg.peer_dns[0] == '.' or std.mem.indexOfAny(u8, cfg.peer_dns, "\x00*") != null) return error.InvalidPeerDns;
+        }
         const text = listen orelse return;
+        if (node.cookie.len == 0) return error.EmptyCookie;
         const addr = try net.IpAddress.parseLiteral(text);
         self.server = try addr.listen(node.io, .{ .reuse_address = true });
+        errdefer self.server.?.deinit(node.io);
         self.enabled = true;
         self.accept_running.store(true, .release);
         self.accept_thread = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, acceptLoop, .{self});
@@ -93,25 +162,13 @@ pub const Manager = struct {
             srv.deinit(io);
             self.server = null;
         }
-        const plist = node.alloc.dupe(*Peer, self.peer_list.items) catch &[_]*Peer{};
-        for (plist) |peer| self.peerClosed(peer);
-        node.alloc.free(plist);
-        // Reader threads may still call trackThread? No: only accept/connect do.
-        for (self.threads.items) |t| t.join();
-        self.threads.deinit(node.alloc);
-        for (self.peer_list.items) |peer| {
-            node.alloc.free(peer.name);
-            if (peer.rbuf.len > 0) node.alloc.free(peer.rbuf);
-            node.alloc.destroy(peer);
-        }
-        self.peer_list.deinit(node.alloc);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.stopping = true;
+        var it = self.peers.valueIterator();
+        while (it.next()) |p| self.closeLocked(p.*);
+        while (self.active != 0) self.idle.waitUncancelable(io, &self.mu);
         self.peers.deinit(node.alloc);
-    }
-
-    fn trackThread(self: *Manager, t: std.Thread) void {
-        self.mu.lockUncancelable(self.node.io);
-        self.threads.append(self.node.alloc, t) catch {};
-        self.mu.unlock(self.node.io);
     }
 
     fn findPeer(self: *Manager, node_id: u32) ?*Peer {
@@ -119,12 +176,15 @@ pub const Manager = struct {
         defer self.mu.unlock(self.node.io);
         const p = self.peers.get(node_id) orelse return null;
         if (!p.alive.load(.acquire)) return null;
+        _ = p.refs.fetchAdd(1, .monotonic);
         return p;
     }
 
     /// Whether a live connection to `remote_node` is currently registered.
     pub fn connected(self: *Manager, remote_node: u32) bool {
-        return self.findPeer(remote_node) != null;
+        const p = self.findPeer(remote_node) orelse return false;
+        p.release();
+        return true;
     }
 
     pub const ConnectionInfo = struct { node_id: u32, name: []const u8 };
@@ -134,94 +194,61 @@ pub const Manager = struct {
         self.mu.lockUncancelable(self.node.io);
         defer self.mu.unlock(self.node.io);
         var out: std.ArrayList(ConnectionInfo) = .empty;
-        errdefer out.deinit(alloc);
-        for (self.peer_list.items) |peer| {
+        errdefer {
+            for (out.items) |entry| alloc.free(entry.name);
+            out.deinit(alloc);
+        }
+        try out.ensureTotalCapacity(alloc, self.peers.count());
+        var it = self.peers.valueIterator();
+        while (it.next()) |pp| {
+            const peer = pp.*;
             if (!peer.alive.load(.acquire)) continue;
             try out.append(alloc, .{ .node_id = peer.node_id, .name = try alloc.dupe(u8, peer.name) });
         }
         return out.toOwnedSlice(alloc);
     }
 
-    fn registerPeer(self: *Manager, peer: *Peer) ?*Peer {
+    fn registerPeer(self: *Manager, peer: *Peer) !void {
         const node = self.node;
         self.mu.lockUncancelable(node.io);
-        const replaced = self.peers.get(peer.node_id);
-        self.peers.put(node.alloc, peer.node_id, peer) catch {};
-        self.peer_list.append(node.alloc, peer) catch {};
-        self.mu.unlock(node.io);
-        return replaced;
+        defer self.mu.unlock(node.io);
+        if (self.stopping) return error.ShuttingDown;
+        const entry = try self.peers.getOrPut(node.alloc, peer.node_id);
+        if (entry.found_existing) self.closeLocked(entry.value_ptr.*);
+        entry.value_ptr.* = peer;
+    }
+
+    fn closeLocked(self: *Manager, peer: *Peer) void {
+        if (peer.alive.swap(false, .acq_rel)) peer.stream.shutdown(self.node.io, .both) catch {};
     }
 
     fn peerClosed(self: *Manager, peer: *Peer) void {
-        const node = self.node;
-        if (peer.alive.swap(false, .acq_rel)) {
-            // Wake the reader thread; it owns closing the descriptor.
-            peer.stream.shutdown(node.io, .both) catch {};
-        }
-        self.mu.lockUncancelable(node.io);
-        if (self.peers.get(peer.node_id)) |cur| {
-            if (cur == peer) _ = self.peers.remove(peer.node_id);
-        }
-        self.mu.unlock(node.io);
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        self.closeLocked(peer);
+        if (self.peers.get(peer.node_id) == peer) _ = self.peers.remove(peer.node_id);
     }
 
-    /// Dial a remote node at "host:port"; performs the cookie handshake and
-    /// returns the remote node id.
+    /// Authenticate before publishing. A reservation includes the TCP dial,
+    /// handshake and all outstanding writers, not just live readers.
     pub fn connect(self: *Manager, addr_text: []const u8) !u32 {
         const node = self.node;
-        const io = node.io;
         const addr = try net.IpAddress.parseLiteral(addr_text);
-        const stream = try addr.connect(io, .{ .mode = .stream });
-        const hello_out = buildHello(node.alloc, node.name, node.cookie) catch |err| {
-            stream.close(io);
-            return err;
+        const peer = blk: {
+            try self.reserve();
+            errdefer self.unreserve();
+            const stream = try dial(node.io, addr, node.options.distribution.connect_ms);
+            errdefer stream.close(node.io);
+            break :blk try makePeer(self, stream);
         };
-        defer node.alloc.free(hello_out);
-        writeFrameRaw(stream, io, null, ftype_hello, hello_out) catch |err| {
-            stream.close(io);
-            return err;
-        };
-        const rbuf = try node.alloc.alloc(u8, 8192);
-        errdefer node.alloc.free(rbuf);
-        var reader = net.Stream.Reader.init(stream, io, rbuf);
-        const frame = readFrame(node.alloc, &reader.interface) catch {
-            stream.close(io);
-            return error.HandshakeFailed;
-        };
-        defer node.alloc.free(frame.body);
-        if (frame.ftype != ftype_hello) {
-            stream.close(io);
-            return error.HandshakeFailed;
-        }
-        const hello = parseHello(frame.body) catch {
-            stream.close(io);
-            return error.HandshakeFailed;
-        };
-        if (!std.mem.eql(u8, hello.cookie, node.cookie)) {
-            stream.close(io);
-            return error.BadCookie;
-        }
-        const peer = try node.alloc.create(Peer);
-        const peer_mgr = self;
-        errdefer node.alloc.destroy(peer);
-        peer.* = .{
-            .mgr = peer_mgr,
-            .node_id = runtime.nodeId(hello.name),
-            .name = try node.alloc.dupe(u8, hello.name),
-            .stream = stream,
-            .reader = reader,
-            .rbuf = rbuf,
-        };
-        if (self.registerPeer(peer)) |old| {
-            if (old != peer) self.peerClosed(old);
-        }
-        const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, peerReaderThread, .{peer}) catch |err| {
-            self.peerClosed(peer);
-            return err;
-        };
-        self.trackThread(t);
-        self.node.log.info("dist: connected to {s} (id {d})", .{ hello.name, peer.node_id });
-        return peer.node_id;
+        errdefer peer.release();
+        try handshake(peer, true);
+        const id = peer.node_id;
+        try self.registerPeer(peer);
+        errdefer self.peerClosed(peer);
+        const t = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, peerReaderLoop, .{peer});
+        t.detach();
+        return id;
     }
 
     /// Send an envelope to a remote pid. Always consumes `env`.
@@ -229,16 +256,15 @@ pub const Manager = struct {
         var e = env;
         defer e.deinit(self.node.alloc);
         const peer = self.findPeer(to.node) orelse return false;
+        defer peer.release();
         const payload: []const u8 = switch (e.payload) {
             .none => "",
             .bytes => |b| b,
         };
+        if (payload.len > peer.limit) return false;
         const body = buildDeliver(self.node.alloc, e.kind, e.from, e.ref, .{ .pid = to }, e.err, e.reason, payload) catch return false;
         defer self.node.alloc.free(body);
-        writeFrame(peer, ftype_deliver, body) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_deliver, body) catch return false;
         return true;
     }
 
@@ -247,12 +273,11 @@ pub const Manager = struct {
     pub fn sendReply(self: *Manager, to: Pid, ref: Ref, payload: []u8) bool {
         defer self.node.alloc.free(payload);
         const peer = self.findPeer(to.node) orelse return false;
+        defer peer.release();
+        if (payload.len > peer.limit) return false;
         const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, 0, .{}, payload) catch return false;
         defer self.node.alloc.free(body);
-        writeFrame(peer, ftype_deliver, body) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_deliver, body) catch return false;
         return true;
     }
 
@@ -261,16 +286,15 @@ pub const Manager = struct {
         var pl = payload;
         defer pl.deinit(self.node.alloc);
         const peer = self.findPeer(remote_node) orelse return false;
+        defer peer.release();
         const bytes: []const u8 = switch (pl) {
             .none => "",
             .bytes => |b| b,
         };
+        if (bytes.len > peer.limit) return false;
         const body = buildDeliver(self.node.alloc, kind, from, ref, .{ .name = name }, 0, .{}, bytes) catch return false;
         defer self.node.alloc.free(body);
-        writeFrame(peer, ftype_deliver, body) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_deliver, body) catch return false;
         return true;
     }
 
@@ -298,48 +322,46 @@ pub const Manager = struct {
     /// Consumer node -> owner node: first local subscriber for a remote event.
     pub fn sendEventSub(self: *Manager, owner_node: u32, name: []const u8) bool {
         const peer = self.findPeer(owner_node) orelse return false;
+        defer peer.release();
+        if (name.len > std.math.maxInt(u16)) return false;
         const alloc = self.node.alloc;
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(alloc);
         putU16(alloc, &b, @intCast(name.len)) catch return false;
         b.appendSlice(alloc, name) catch return false;
-        writeFrame(peer, ftype_event_sub, b.items) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_event_sub, b.items) catch return false;
         return true;
     }
 
     pub fn sendEventUnsub(self: *Manager, owner_node: u32, name: []const u8) bool {
         const peer = self.findPeer(owner_node) orelse return false;
+        defer peer.release();
+        if (name.len > std.math.maxInt(u16)) return false;
         const alloc = self.node.alloc;
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(alloc);
         putU16(alloc, &b, @intCast(name.len)) catch return false;
         b.appendSlice(alloc, name) catch return false;
-        writeFrame(peer, ftype_event_unsub, b.items) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_event_unsub, b.items) catch return false;
         return true;
     }
 
     /// Owner node -> consumer node: one frame per subscribed consumer node.
     pub fn sendEventDelivery(self: *Manager, consumer_node: u32, name: []const u8, from: Pid, payload: []const u8) bool {
+        if (name.len > std.math.maxInt(u16)) return false;
         const peer = self.findPeer(consumer_node) orelse return false;
+        defer peer.release();
         const alloc = self.node.alloc;
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(alloc);
+        if (payload.len > peer.limit) return false;
         putU32(alloc, &b, from.node) catch return false;
         putU64(alloc, &b, from.id) catch return false;
         putU16(alloc, &b, @intCast(name.len)) catch return false;
         b.appendSlice(alloc, name) catch return false;
         putU32(alloc, &b, @intCast(payload.len)) catch return false;
         b.appendSlice(alloc, payload) catch return false;
-        writeFrame(peer, ftype_event_send, b.items) catch {
-            self.peerClosed(peer);
-            return false;
-        };
+        writeFrame(peer, ftype_event_send, b.items) catch return false;
         return true;
     }
 
@@ -384,20 +406,23 @@ pub const Manager = struct {
 
     fn sendErrorReply(self: *Manager, to: Pid, ref: Ref) void {
         const peer = self.findPeer(to.node) orelse return;
+        defer peer.release();
         const body = buildDeliver(self.node.alloc, .reply, runtime.currentPid(self.node), ref, .{ .pid = to }, 1, .{}, "") catch return;
         defer self.node.alloc.free(body);
-        writeFrame(peer, ftype_deliver, body) catch self.peerClosed(peer);
+        writeFrame(peer, ftype_deliver, body) catch {};
     }
 
-    fn handleDeliver(self: *Manager, body: []const u8) void {
+    fn handleDeliver(self: *Manager, peer: *Peer, body: []const u8) void {
         const node = self.node;
         var r = Rd{ .b = body };
         const kind_b = r.get8() catch return;
-        if (kind_b > @backingInt(MsgKind.system)) return;
+        if (kind_b > @backingInt(MsgKind.reply)) return;
         const kind: MsgKind = @fromBackingInt(@intCast(kind_b));
         const from = Pid{ .node = r.get32() catch return, .id = r.get64() catch return };
+        if (from.node != peer.node_id) return;
         const ref = r.get64() catch return;
         const ttype = r.get8() catch return;
+        if (ttype > 1) return;
         var tname: ?[]const u8 = null;
         var tpid: Pid = Pid.zero;
         if (ttype == 0) {
@@ -406,6 +431,7 @@ pub const Manager = struct {
         } else {
             tpid = .{ .node = r.get32() catch return, .id = r.get64() catch return };
         }
+        if (kind == .reply and (ttype != 1 or tpid.node != node.id)) return;
         const err = r.get8() catch return;
         const rkind_b = r.get8() catch return;
         if (rkind_b > @backingInt(ExitReason.Kind.killed)) return;
@@ -413,6 +439,7 @@ pub const Manager = struct {
         const rmsg = r.take(rlen) catch return;
         const plen = r.get32() catch return;
         const pslice = r.take(plen) catch return;
+        if (r.p != body.len) return;
 
         var reason = ExitReason{ .kind = @fromBackingInt(@intCast(rkind_b)) };
         if (rmsg.len > 0) {
@@ -483,127 +510,137 @@ fn acceptLoop(self: *Manager) void {
             stream.close(io);
             break;
         }
-        const cc = self.node.alloc.create(ConnCtx) catch {
+        self.reserve() catch {
             stream.close(io);
             continue;
         };
-        cc.* = .{ .mgr = self, .stream = stream };
-        const t = std.Thread.spawn(.{ .allocator = self.node.alloc, .stack_size = thread_stack_bytes }, incomingThread, .{cc}) catch {
+        const peer = makePeer(self, stream) catch {
             stream.close(io);
-            self.node.alloc.destroy(cc);
+            self.unreserve();
             continue;
         };
-        self.trackThread(t);
+        const t = std.Thread.spawn(.{ .allocator = self.node.alloc, .stack_size = thread_stack_bytes }, incomingThread, .{peer}) catch {
+            peer.release();
+            continue;
+        };
+        t.detach();
     }
 }
 
-fn incomingThread(cc: *ConnCtx) void {
-    const self = cc.mgr;
-    const node = self.node;
-    const io = node.io;
-    const stream = cc.stream;
-    node.alloc.destroy(cc);
+fn makePeer(mgr: *Manager, stream: net.Stream) !*Peer {
+    const node = mgr.node;
+    const p = try node.alloc.create(Peer);
+    errdefer node.alloc.destroy(p);
+    const buf = try node.alloc.alloc(u8, 8192);
+    p.* = .{ .mgr = mgr, .stream = stream, .node_id = 0, .limit = node.options.distribution.max_frame, .rbuf = buf, .reader = net.Stream.Reader.init(stream, node.io, buf) };
+    return p;
+}
 
-    const rbuf = node.alloc.alloc(u8, 8192) catch {
-        stream.close(io);
-        return;
-    };
-    var reader = net.Stream.Reader.init(stream, io, rbuf);
-    const frame = readFrame(node.alloc, &reader.interface) catch {
-        node.alloc.free(rbuf);
-        stream.close(io);
-        return;
-    };
-    defer node.alloc.free(frame.body);
-    if (frame.ftype != ftype_hello) {
-        node.alloc.free(rbuf);
-        stream.close(io);
-        return;
-    }
-    const hello = parseHello(frame.body) catch {
-        node.alloc.free(rbuf);
-        stream.close(io);
-        return;
-    };
-    if (!std.mem.eql(u8, hello.cookie, node.cookie)) {
-        node.log.warn("dist: rejecting connection with bad cookie", .{});
-        node.alloc.free(rbuf);
-        stream.close(io);
-        return;
-    }
-    const peer = node.alloc.create(Peer) catch {
-        node.alloc.free(rbuf);
-        stream.close(io);
-        return;
-    };
-    const peer_name = node.alloc.dupe(u8, hello.name) catch {
-        node.alloc.free(rbuf);
-        node.alloc.destroy(peer);
-        stream.close(io);
-        return;
-    };
-    peer.* = .{ .mgr = self, .node_id = runtime.nodeId(hello.name), .name = peer_name, .stream = stream, .reader = reader, .rbuf = rbuf };
-
-    const reply_body = buildHello(node.alloc, node.name, node.cookie) catch {
-        node.alloc.free(peer_name);
-        node.alloc.destroy(peer);
-        stream.close(io);
-        return;
-    };
-    defer node.alloc.free(reply_body);
-    writeFrame(peer, ftype_hello, reply_body) catch {
-        node.alloc.free(peer_name);
-        node.alloc.destroy(peer);
-        stream.close(io);
-        return;
-    };
-    if (self.registerPeer(peer)) |old| {
-        if (old != peer) self.peerClosed(old);
-    }
+fn incomingThread(peer: *Peer) void {
+    handshake(peer, false) catch return peer.release();
+    peer.mgr.registerPeer(peer) catch return peer.release();
     peerReaderLoop(peer);
 }
 
-fn peerReaderThread(peer: *Peer) void {
-    peerReaderLoop(peer);
+fn timeout(ms: u32) std.Io.Timeout {
+    return .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } };
+}
+
+// Zig 0.17 Threaded panics for ConnectOptions.timeout. Cancel the I/O task
+// instead and close any successful result that raced the deadline.
+fn dialTask(io: std.Io, addr: net.IpAddress, done: *std.Io.Event) anyerror!net.Stream {
+    defer done.set(io);
+    return addr.connect(io, .{ .mode = .stream });
+}
+fn dial(io: std.Io, addr: net.IpAddress, ms: u32) !net.Stream {
+    var done: std.Io.Event = .unset;
+    var f = try io.concurrent(dialTask, .{ io, addr, &done });
+    done.waitTimeout(io, timeout(ms)) catch |err| {
+        if (f.cancel(io)) |s| s.close(io) else |_| {}
+        return err;
+    };
+    return f.await(io);
+}
+
+fn expire(io: std.Io, stream: net.Stream, ms: u32) bool {
+    std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch return false;
+    stream.shutdown(io, .both) catch {};
+    return true;
+}
+fn handshake(peer: *Peer, client: bool) !void {
+    const node = peer.mgr.node;
+    var timer = try node.io.concurrent(expire, .{ node.io, peer.stream, node.options.distribution.handshake_ms });
+    const result = exchange(peer, client);
+    if (timer.cancel(node.io)) return error.HandshakeFailed;
+    result catch return error.HandshakeFailed;
+}
+fn exchange(peer: *Peer, client: bool) !void {
+    const node = peer.mgr.node;
+    if (tls_enabled) if (node.options.distribution.tls) |cfg| {
+        peer.tls = otpz_tls_open(peer.stream.socket.handle, @intFromBool(client), cfg.ca.ptr, cfg.certificate.ptr, cfg.private_key.ptr, cfg.peer_dns.ptr) orelse return error.TlsFailed;
+    };
+    const local = try auth.hello(node.alloc, node.io, node.name, peer.limit);
+    defer node.alloc.free(local);
+    if (client) try writeFrameRaw(peer, auth.hello_type, local);
+    const remote = try readFrame(peer, auth.max_hello);
+    defer node.alloc.free(remote.body);
+    if (remote.ftype != auth.hello_type) return error.BadHello;
+    const hello = try auth.parse(remote.body);
+    peer.node_id = runtime.nodeId(hello.name);
+    if (peer.node_id == node.id) return error.SelfConnection;
+    if (!client) try writeFrameRaw(peer, auth.hello_type, local);
+    const first = if (client) local else remote.body;
+    const second = if (client) remote.body else local;
+    const mine = auth.proof(node.cookie, client, first, second);
+    if (client) try writeFrameRaw(peer, auth.proof_type, &mine);
+    const reply = try readFrame(peer, 32);
+    defer node.alloc.free(reply.body);
+    const expected = auth.proof(node.cookie, !client, first, second);
+    if (reply.ftype != auth.proof_type or reply.body.len != 32 or !std.crypto.timing_safe.eql([32]u8, expected, reply.body[0..32].*)) return error.BadProof;
+    peer.name = try node.alloc.dupe(u8, hello.name);
+    peer.limit = @min(peer.limit, hello.frame_limit);
+    if (!client) try writeFrameRaw(peer, auth.proof_type, &mine);
 }
 
 fn peerReaderLoop(peer: *Peer) void {
     const mgr = peer.mgr;
     const node = mgr.node;
     while (peer.alive.load(.acquire)) {
-        const frame = readFrame(node.alloc, &peer.reader.interface) catch break;
+        const frame = readFrame(peer, peer.limit) catch break;
         defer node.alloc.free(frame.body);
         switch (frame.ftype) {
-            ftype_deliver => mgr.handleDeliver(frame.body),
-            ftype_hello => {},
+            ftype_deliver => mgr.handleDeliver(peer, frame.body),
             ftype_bye => break,
             ftype_event_sub => mgr.handleEventSub(peer, frame.body),
             ftype_event_unsub => mgr.handleEventUnsub(peer, frame.body),
             ftype_event_send => mgr.handleEventSend(peer, frame.body),
             ftype_event_sub_ack => mgr.handleEventSubAck(peer, frame.body),
-            else => {},
+            else => break,
         }
     }
     mgr.peerClosed(peer);
-    peer.stream.close(node.io);
+    peer.release();
 }
 
 // ---------------------------------------------------------------------------
 // Frame encoding helpers
 // ---------------------------------------------------------------------------
 
-fn readFrame(alloc: Allocator, rd: *std.Io.Reader) !struct { ftype: u8, body: []u8 } {
+fn readFrame(peer: *Peer, limit: u32) !struct { ftype: u8, body: []u8 } {
     var hdr: [5]u8 = undefined;
-    try rd.readSliceAll(&hdr);
+    const alloc = peer.mgr.node.alloc;
+    try peer.read(&hdr);
     const len = std.mem.readInt(u32, hdr[0..4], .little);
-    if (len > max_frame) return error.FrameTooLarge;
+    if (len > limit) return error.FrameTooLarge;
     const body = try alloc.alloc(u8, len);
     errdefer alloc.free(body);
-    try rd.readSliceAll(body);
+    try peer.read(body);
     return .{ .ftype = hdr[4], .body = body };
 }
 
-fn writeFrameRaw(stream: net.Stream, io: std.Io, mu: ?*std.Io.Mutex, ftype: u8, body: []const u8) !void {
+fn writeFrameRaw(peer: *Peer, ftype: u8, body: []const u8) !void {
+    const stream = peer.stream;
+    const io = peer.mgr.node.io;
     var hdr: [5]u8 = undefined;
     std.mem.writeInt(u32, hdr[0..4], @intCast(body.len), .little);
     hdr[4] = ftype;
@@ -612,15 +649,29 @@ fn writeFrameRaw(stream: net.Stream, io: std.Io, mu: ?*std.Io.Mutex, ftype: u8, 
     var wbuf: [512]u8 = undefined;
     var w = stream.writer(io, &wbuf);
     const wr = &w.interface;
-    if (mu) |m| m.lockUncancelable(io);
-    defer if (mu) |m| m.unlock(io);
+    if (tls_enabled) if (peer.tls) |session| {
+        if (otpz_tls_transfer(session, 1, &hdr, hdr.len) != 1 or otpz_tls_transfer(session, 1, body.ptr, body.len) != 1) return error.WriteFailed;
+        return;
+    };
     try wr.writeAll(&hdr);
     try wr.writeAll(body);
     try wr.flush();
 }
 
 fn writeFrame(peer: *Peer, ftype: u8, body: []const u8) !void {
-    return writeFrameRaw(peer.stream, peer.mgr.node.io, &peer.wmu, ftype, body);
+    const node = peer.mgr.node;
+    if (body.len > peer.limit) return error.FrameTooLarge;
+    const size = body.len + 5;
+    const pending = peer.queued.fetchAdd(size, .monotonic);
+    defer _ = peer.queued.fetchSub(size, .monotonic);
+    if (size > node.options.distribution.max_queued_bytes -| pending) return error.QueueFull;
+    peer.wmu.lockUncancelable(node.io);
+    defer peer.wmu.unlock(node.io);
+    if (!peer.alive.load(.acquire)) return error.Closed;
+    writeFrameRaw(peer, ftype, body) catch |err| {
+        peer.mgr.peerClosed(peer);
+        return err;
+    };
 }
 
 fn putU16(alloc: Allocator, b: *std.ArrayList(u8), v: u16) !void {
@@ -637,16 +688,6 @@ fn putU64(alloc: Allocator, b: *std.ArrayList(u8), v: u64) !void {
     var t: [8]u8 = undefined;
     std.mem.writeInt(u64, &t, v, .little);
     try b.appendSlice(alloc, &t);
-}
-
-fn buildHello(alloc: Allocator, name: []const u8, cookie: []const u8) ![]u8 {
-    var b: std.ArrayList(u8) = .empty;
-    errdefer b.deinit(alloc);
-    try putU16(alloc, &b, @intCast(name.len));
-    try b.appendSlice(alloc, name);
-    try putU16(alloc, &b, @intCast(cookie.len));
-    try b.appendSlice(alloc, cookie);
-    return b.toOwnedSlice(alloc);
 }
 
 const Rd = struct {
@@ -685,24 +726,17 @@ const Rd = struct {
     }
 };
 
-fn parseHello(body: []const u8) !struct { name: []const u8, cookie: []const u8 } {
-    var r = Rd{ .b = body };
-    const nlen = try r.get16();
-    const name = try r.take(nlen);
-    const clen = try r.get16();
-    const cookie = try r.take(clen);
-    return .{ .name = name, .cookie = cookie };
-}
-
 fn buildDeliver(alloc: Allocator, kind: MsgKind, from: Pid, ref: Ref, target: Target, err: u8, reason: ExitReason, payload: []const u8) ![]u8 {
     var b: std.ArrayList(u8) = .empty;
     errdefer b.deinit(alloc);
+    if (reason.msg.len > std.math.maxInt(u16) or payload.len > std.math.maxInt(u32)) return error.FrameTooLarge;
     try b.append(alloc, @backingInt(kind));
     try putU32(alloc, &b, from.node);
     try putU64(alloc, &b, from.id);
     try putU64(alloc, &b, ref);
     switch (target) {
         .name => |n| {
+            if (n.len > std.math.maxInt(u16)) return error.FrameTooLarge;
             try b.append(alloc, 0);
             try putU16(alloc, &b, @intCast(n.len));
             try b.appendSlice(alloc, n);

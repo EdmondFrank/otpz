@@ -1,6 +1,6 @@
 # otpz — Erlang/OTP application framework for Zig 0.17
 
-A std-only Zig port of the Erlang OTP application framework, modelled on
+A Zig port (std-only by default) of the Erlang OTP application framework, modelled on
 Ergo Framework v3.3 (gen_server ↔ `gen.ProcessBehavior`, supervisor ↔
 `act.Supervisor`, application ↔ `gen.ApplicationSpec`, EDF ↔ `app/encoding/edf`).
 
@@ -21,7 +21,7 @@ src/
                    status, bounded trace ring, suspended-loop control messages
   events.zig       event pub/sub: register/monitor/send, local + distributed
                    fan-out with subscription sharing
-  dist.zig         TCP wire protocol: hello/cookie handshake, deliver and event
+  dist.zig         TCP wire protocol: versioned HMAC handshake, deliver and event
                    frames, send/cast/call by registered name, remote pid routing
   hotload.zig      two-version module registry: load / start / upgrade / purge
   log.zig          level-filtered logger (stderr / capture sink)
@@ -109,8 +109,18 @@ returns the remote node id. Afterwards:
 - `runtime.send(remote_pid, typed_msg)` — remote pids obtained in replies work
   because replies are routed back by `Pid.node`.
 
-Wire format: `[u32 LE len][u8 ftype][body]`; ftypes `hello`, `deliver`, `bye`,
-and event frames `event_sub`, `event_unsub`, `event_send`, `event_sub_ack`.
+Use a nonempty, high-entropy `NodeOptions.cookie` shared by both nodes. The
+[wire v1 handshake](DESIGN.md#distribution-wire-v1) rejects legacy peers;
+upgrade both ends together. HMAC only authenticates the handshake.
+
+For mutual TLS build with `zig build -Dtls=true` (OpenSSL 3+ via pkg-config)
+and configure `NodeOptions.distribution.tls` on **both** nodes. `ca` is a
+trusted PEM root, `certificate` is the leaf and optional intermediate chain,
+`private_key` is in-memory PEM, and `peer_dns` is the expected peer DNS SAN.
+Keep these NUL-terminated buffers alive until node teardown. This policy applies
+to all peers on the node. A TLS configuration without the backend fails closed.
+Run `zig build test -Dtls=true` for the mutual TLS tests.
+
 Every payload is EDF-encoded, so local and remote messaging share one path.
 Monitors/links are local-only in this version.
 
@@ -133,7 +143,7 @@ versions; without it the state is re-decoded as the new `State` shape.
 ## Testing
 
 ```
-zig build test    # 79 tests: edf, gen_server, gen_statem, events/pubsub, supervisor, application, sys, dist, hotload, metrics, log, inspect, observer, runtime
+zig build test    # coverage: edf, gen_server, gen_statem, events/pubsub, supervisor, application, sys, dist, hotload, metrics, log, inspect, observer, runtime
 zig build run     # examples/demo.zig
 ```
 
@@ -280,9 +290,9 @@ here to register the process name and to open the results collector's file).
 
 ## Caveats / out of scope
 
-- Distribution is plain TCP: the cookie is sent in cleartext in the hello frame
-  and there is no TLS, so use it only on trusted networks. Cookie
-  challenge-response and TLS are planned for v0.3.0.
+- Without `distribution.tls`, traffic is neither encrypted nor protected from
+  modification after authentication. Use trusted networks only. The build flag
+  alone does not enable TLS.
 - Messages must be EDF-serializable. Pass typed values to `call`/`send`
   (`anytype` parameters do not coerce enum literals — use `const r: Req = .get;`).
 - Monitors/links across nodes, remote process spawning, and remote stop are not
@@ -318,9 +328,10 @@ phases/included apps and tree badges for dynamic, significant and
 
 **Completed:** v0.1.0 runtime foundations and v0.2.0 behaviours & supervision.
 Named remote calls, PID routing, distributed events and the embedded observer
-are available today. The current TCP transport still sends cookies in cleartext.
+are available today. v0.3.0 Phase 1 adds authenticated distribution, optional
+mutual TLS, transport limits and EDF string maps.
 
-- **Next — v0.3.0:** authenticated distribution, TLS, reconnect, remote
+- **Next — v0.3.0:** node lifecycle, reconnect, remote
   monitors, links, spawn, stop and typed RPC.
 - **v0.4.0–v0.6.0:** cluster coordination and failover, shared storage and
   standard behaviours, then diagnostics and metrics export.

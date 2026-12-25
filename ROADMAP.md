@@ -259,10 +259,10 @@ pub const ChildSpec = struct { ..., significant: bool = false };
 ## Next milestone design — v0.3.0 Secure distribution & remote processes
 
 Today `src/dist.zig` supports named calls and sends, remote PID routing and
-pub/sub over TCP. The hello frame carries a cleartext cookie. Use trusted
-networks only. The following phases are planned, not current guarantees.
+pub/sub over TCP. Phase 1 implements [wire v1](DESIGN.md#distribution-wire-v1).
+Use verified TLS outside trusted networks. Phases 2–4 remain planned.
 
-### Phase 1 — Wire protocol and security
+### Phase 1 — Wire protocol and security (complete)
 
 - Document the existing `[u32 len][u8 ftype][body]` framing. Version the
   handshake and negotiate capabilities before adding control frames. Reject
@@ -305,9 +305,9 @@ networks only. The following phases are planned, not current guarantees.
 
 ### Release acceptance criteria
 
-- [ ] Captured handshakes contain no plaintext cookie. Bad credentials,
+- [x] Captured handshakes contain no plaintext cookie. Bad credentials,
       untrusted certificates and incompatible versions fail closed.
-- [ ] Oversized frames, stalled handshakes and full queues respect limits.
+- [x] Oversized frames, stalled handshakes and full queues respect limits.
 - [ ] Each active monitor gets one terminal notification even if exit races
       disconnect. Remote links honor `trap_exit`.
 - [ ] Unauthorized spawn and stop requests have no side effects.

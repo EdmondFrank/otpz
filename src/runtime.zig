@@ -478,6 +478,7 @@ pub const Proc = struct {
 };
 
 pub const NodeOptions = struct {
+    distribution: dist_mod.Options = .{},
     cookie: []const u8 = "",
     log_level: log_mod.Level = .info,
     log_sink: log_mod.Sink = .stderr,

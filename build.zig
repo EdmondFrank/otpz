@@ -84,6 +84,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = bench_optimize,
     });
+    const tls = b.option(bool, "tls", "Enable OpenSSL mutual TLS for distribution") orelse false;
+    const options = b.addOptions();
+    options.addOption(bool, "tls", tls);
+    for ([_]*std.Build.Module{ otpz_mod, otpz_bench_mod }) |mod| {
+        mod.addOptions("otpz_options", options);
+        if (tls) {
+            mod.addCSourceFile(.{ .file = b.path("src/dist_tls.c") });
+            mod.linkSystemLibrary("openssl", .{ .use_pkg_config = .force });
+            mod.link_libc = true;
+        }
+    }
+    if (tls) {
+        test_mod.addCSourceFile(.{ .file = b.path("src/test_tls.c") });
+        test_mod.linkSystemLibrary("openssl", .{ .use_pkg_config = .force });
+    }
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/main.zig"),
         .target = target,

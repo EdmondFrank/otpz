@@ -5603,3 +5603,212 @@ test "inspect: sys, dynamic tree and app lifecycle fields in snapshots" {
     node.stop(sup, ExitReason.shutdown);
     waitDead(node, sup);
 }
+
+test "edf: managed and unmanaged string maps, borrowed keys, invalid entries" {
+    const a = std.testing.allocator;
+    const Map = std.StringHashMap([]const u8);
+    const Raw = std.StringHashMapUnmanaged([]const u8);
+    var src = Map.init(a);
+    defer src.deinit();
+    try src.put("", "empty key");
+    try src.put("two", "other");
+    const bytes = try edf.encode(a, src);
+    defer a.free(bytes);
+    const copy = try edf.decode(Raw, a, bytes);
+    defer edf.deinit(Raw, a, copy);
+    try std.testing.expectEqualStrings("empty key", copy.get("").?);
+    const encoded = try edf.encode(a, copy);
+    defer a.free(encoded);
+    const view = try edf.decodeBorrowed(Map, a, encoded);
+    defer edf.deinitBorrowed(Map, a, view);
+    try std.testing.expectEqualStrings("other", view.get("two").?);
+    for (0..bytes.len) |end| {
+        if (edf.decode(Map, a, bytes[0..end])) |bad| {
+            edf.deinit(Map, a, bad);
+            return error.AcceptedTruncatedMap;
+        } else |_| {}
+    }
+    const duplicate = [_]u8{ 1, 12, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2 };
+    try std.testing.expectError(error.InvalidEDF, edf.decode(std.StringHashMap(bool), a, &duplicate));
+    try std.testing.expectError(error.InvalidEDF, edf.decode(Map, a, &.{ 1, 12, 255, 255, 255, 255 }));
+}
+
+test "dist: fresh bounded hellos, version/capability mismatch and proof binding" {
+    const auth = otp.dist.auth;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const first = try auth.hello(a, io, "client", 1024);
+    defer a.free(first);
+    const second = try auth.hello(a, io, "client", 1024);
+    defer a.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, "", 1));
+    try std.testing.expectError(error.InvalidNodeName, auth.hello(a, io, &@as([1025]u8, @splat('x')), 1));
+    for (0..first.len) |i| try std.testing.expectError(error.BadHello, auth.parse(first[0..i]));
+    const parsed = try auth.parse(first);
+    try std.testing.expectEqualStrings("client", parsed.name);
+    try std.testing.expectEqual(1024, parsed.frame_limit);
+    const mac = auth.proof("test-only", true, first, second);
+    try std.testing.expect(!std.mem.eql(u8, &mac, &auth.proof("test-only", false, first, second)));
+    try std.testing.expect(!std.mem.eql(u8, &mac, &auth.proof("test-only", true, second, first)));
+    for ([_]usize{ 0, 4, 5, 45 }) |index| {
+        first[index] ^= 1;
+        try std.testing.expectError(error.BadHello, auth.parse(first));
+        first[index] ^= 1;
+    }
+}
+
+test "dist: empty credentials, disabled TLS and zero deadlines fail closed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.EmptyCookie, Node.init(a, io, "empty", .{ .listen = "127.0.0.1:0" }));
+    try std.testing.expectError(error.InvalidDistributionLimits, Node.init(a, io, "deadline", .{ .distribution = .{ .handshake_ms = 0 } }));
+    if (!otp.dist.tls_enabled) try std.testing.expectError(error.TlsUnavailable, Node.init(a, io, "disabled", .{ .distribution = .{ .tls = .{ .ca = "none", .certificate = "none", .private_key = "none", .peer_dns = "none" } } }));
+}
+
+test "dist: frame, peer and queue boundaries do not evict a healthy peer" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49631";
+    const server = try Node.init(a, io, "bounded", .{ .cookie = "test-only", .listen = addr, .distribution = .{ .max_frame = 64 }, .log_sink = .none });
+    defer server.deinit();
+    const c = try Node.init(a, io, "client", .{ .cookie = "test-only", .distribution = .{ .max_peers = 1, .max_queued_bytes = 69 }, .log_sink = .none });
+    defer c.deinit();
+    const id = try c.dist.connect(addr);
+    try std.testing.expectError(error.PeerLimit, c.dist.connect(addr));
+    try std.testing.expect(c.dist.sendEventSub(id, &@as([62]u8, @splat('x'))));
+    try std.testing.expect(!c.dist.sendEventSub(id, &@as([63]u8, @splat('x'))));
+    try std.testing.expect(!c.dist.sendEventSub(id, &@as([65536]u8, @splat('x'))));
+    try std.testing.expect(!c.dist.sendByName(id, "x", .cast, &@as([50]u8, @splat('x'))));
+    try std.testing.expect(c.dist.connected(id));
+    const d = try Node.init(a, io, "queue", .{ .cookie = "test-only", .distribution = .{ .max_queued_bytes = 8 }, .log_sink = .none });
+    defer d.deinit();
+    _ = try d.dist.connect(addr);
+    try std.testing.expect(!d.dist.sendEventSub(id, "ab"));
+    try std.testing.expect(d.dist.sendEventSub(id, "a"));
+}
+
+test "dist: stalled handshake expires, malformed and oversized preambles are rejected" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49632";
+    const server = try Node.init(a, io, "stalled", .{ .cookie = "test-only", .listen = addr, .distribution = .{ .handshake_ms = 80 }, .log_sink = .none });
+    defer server.deinit();
+    const endpoint = try std.Io.net.IpAddress.parseLiteral(addr);
+    for ([_][]const u8{ "", &.{ 255, 255, 255, 255, 1 }, &.{ 4, 0, 0, 0, 1, 0, 0, 0, 0 } }) |bytes| {
+        const stream = try endpoint.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var buf: [256]u8 = undefined;
+        var w = stream.writer(io, &buf);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+        var r = stream.reader(io, &buf);
+        try std.testing.expectError(error.EndOfStream, r.interface.takeByte());
+    }
+    const c = try Node.init(a, io, "after", .{ .cookie = "test-only", .log_sink = .none });
+    defer c.deinit();
+    try std.testing.expectEqual(server.id, try c.dist.connect(addr));
+}
+
+fn pem(buf: []const u8) [:0]const u8 {
+    return buf[0..std.mem.indexOfScalar(u8, buf, 0).? :0];
+}
+
+extern fn otpz_test_identity(cert: [*]u8, key: [*]u8, capacity: usize) c_int;
+
+test "dist: mutual TLS verifies trust and DNS on both sides without downgrade" {
+    if (!otp.dist.tls_enabled) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49633";
+    var cert: [2][4096]u8 = undefined;
+    var key: [2][4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    for (0..2) |i| try std.testing.expect(otpz_test_identity(&cert[i], &key[i], 4096) == 1);
+    const server_cfg = otp.dist.Tls{ .ca = pem(&cert[1]), .certificate = pem(&cert[0]), .private_key = pem(&key[0]), .peer_dns = "loop.test" };
+    const client_cfg = otp.dist.Tls{ .ca = server_cfg.certificate, .certificate = server_cfg.ca, .private_key = pem(&key[1]), .peer_dns = "loop.test" };
+    const server = try Node.init(a, io, "tls-server", .{ .cookie = "test-only", .listen = addr, .distribution = .{ .tls = server_cfg }, .log_sink = .none });
+    defer server.deinit();
+    _ = try CounterSrv.start(server, .{ .start = 42 }, .{ .name = "counter" });
+    var bad_name = client_cfg;
+    bad_name.peer_dns = "wrong.test";
+    var bad_ca = client_cfg;
+    bad_ca.ca = client_cfg.certificate;
+    var bad_client = server_cfg;
+    bad_client.ca = client_cfg.ca;
+    for ([_]?otp.dist.Tls{ bad_name, bad_ca, bad_client, null }) |cfg| {
+        const bad = try Node.init(a, io, "bad-tls", .{ .cookie = "test-only", .distribution = .{ .tls = cfg }, .log_sink = .none });
+        defer bad.deinit();
+        try std.testing.expectError(error.HandshakeFailed, bad.dist.connect(addr));
+        try std.testing.expect(!server.dist.connected(bad.id));
+    }
+    const client = try Node.init(a, io, "tls-client", .{ .cookie = "test-only", .distribution = .{ .tls = client_cfg }, .log_sink = .none });
+    defer client.deinit();
+    const id = try client.dist.connect(addr);
+    const get: Counter.Request = .get;
+    for (0..8) |_| try std.testing.expectEqual(42, try client.dist.callByName(id, "counter", get, i64, 2000, a));
+}
+
+const WireCapture = struct {
+    server: *std.Io.net.Server,
+    cookie: []const u8,
+    verified: bool = false,
+
+    fn run(self: *@This()) void {
+        self.capture() catch return;
+        self.verified = true;
+    }
+
+    // Observe the real dialer, not just the hello builder. Reject any legacy
+    // credential field and withhold the server proof to test mutual auth.
+    fn capture(self: *@This()) !void {
+        const io = std.testing.io;
+        const auth = otp.dist.auth;
+        const stream = try self.server.accept(io);
+        defer stream.close(io);
+        var buf: [2048]u8 = undefined;
+        var reader = stream.reader(io, &buf);
+        const r = &reader.interface;
+        var hdr: [5]u8 = undefined;
+        try r.readSliceAll(&hdr);
+        var body: [auth.max_hello]u8 = undefined;
+        const n = std.mem.readInt(u32, hdr[0..4], .little);
+        if (hdr[4] != auth.hello_type or n > body.len) return error.InvalidHello;
+        try r.readSliceAll(body[0..n]);
+        _ = try auth.parse(body[0..n]);
+        if (std.mem.indexOf(u8, body[0..n], self.cookie) != null) return error.Plaintext;
+        const reply = try auth.hello(std.testing.allocator, io, "capture", 1024);
+        defer std.testing.allocator.free(reply);
+        std.mem.writeInt(u32, hdr[0..4], @intCast(reply.len), .little);
+        var scratch: [256]u8 = undefined;
+        var writer = stream.writer(io, &scratch);
+        try writer.interface.writeAll(&hdr);
+        try writer.interface.writeAll(reply);
+        try writer.interface.flush();
+        try r.readSliceAll(&hdr);
+        if (hdr[4] != auth.proof_type or std.mem.readInt(u32, hdr[0..4], .little) != 32) return error.InvalidProof;
+        var proof: [32]u8 = undefined;
+        try r.readSliceAll(&proof);
+        if (std.mem.indexOf(u8, &proof, self.cookie) != null) return error.Plaintext;
+        if (!std.crypto.timing_safe.eql([32]u8, proof, auth.proof(self.cookie, true, body[0..n], reply))) return error.InvalidProof;
+    }
+};
+
+test "dist: captured client hello and proof contain no plaintext cookie; no unauthenticated publication" {
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49634";
+    const endpoint = try std.Io.net.IpAddress.parseLiteral(addr);
+    var server = try endpoint.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var token: [32]u8 = undefined;
+    try io.randomSecure(&token);
+    var capture = WireCapture{ .server = &server, .cookie = &token };
+    const c = try Node.init(std.testing.allocator, io, "capture-client", .{ .cookie = &token, .log_sink = .none });
+    defer c.deinit();
+    const t = try std.Thread.spawn(.{}, WireCapture.run, .{&capture});
+    const result = c.dist.connect(addr);
+    t.join();
+    try std.testing.expectError(error.HandshakeFailed, result);
+    try std.testing.expect(capture.verified);
+    try std.testing.expect(!c.dist.connected(runtime.nodeId("capture")));
+}

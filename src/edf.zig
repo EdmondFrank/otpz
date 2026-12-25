@@ -15,7 +15,8 @@
 //!
 //! Zig mapping: ints -> int/uint, floats -> float, bool, ?T -> nil | list[1],
 //! []u8/[]const u8 -> string, other slices/arrays -> list, structs as maps of
-//! field name -> value, enums as enum names, tagged unions as {tag, payload},
+//! field name -> value, StringHashMap[Unmanaged] as byte-keyed maps,
+//! enums as enum names, tagged unions as {tag, payload},
 //! otpz.types.Pid/Ref with their own tags.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -147,6 +148,13 @@ fn writeStr32(s: anytype, str: []const u8) Error!void {
     try s.raw(str);
 }
 
+// EDF v1 map keys are raw byte strings; other key types need an entry list.
+fn stringMap(comptime T: type) ?type {
+    if (!@hasDecl(T, "KV") or @typeInfo(T.KV) != .@"struct" or !@hasField(T.KV, "value")) return null;
+    const V = @FieldType(T.KV, "value");
+    return if (T == std.StringHashMap(V) or T == std.StringHashMapUnmanaged(V)) V else null;
+}
+
 fn writeName(s: anytype, comptime T: type, v: T) Error!void {
     if (T == Pid) {
         try s.byte(@backingInt(Tag.pid));
@@ -212,6 +220,16 @@ fn writeName(s: anytype, comptime T: type, v: T) Error!void {
         },
         .@"struct" => |info| {
             try s.byte(@backingInt(Tag.map));
+            if (comptime stringMap(T)) |V| {
+                if (v.count() > 1_000_000) return error.InvalidEDF;
+                try writeIntLe(s, u32, v.count());
+                var it = v.iterator();
+                while (it.next()) |entry| {
+                    try writeStr32(s, entry.key_ptr.*);
+                    try writeName(s, V, entry.value_ptr.*);
+                }
+                return;
+            }
             try writeIntLe(s, u32, @intCast(info.field_names.len));
             inline for (info.field_names, info.field_types) |fname, FType| {
                 try writeStr32(s, fname);
@@ -503,6 +521,16 @@ fn cleanup(comptime T: type, alloc: Allocator, v: T, borrow: bool) void {
             for (v) |item| cleanup(info.child, alloc, item, borrow);
         },
         .@"struct" => |info| {
+            if (comptime stringMap(T)) |V| {
+                var map = v;
+                var it = map.iterator();
+                while (it.next()) |entry| {
+                    cleanup([]const u8, alloc, entry.key_ptr.*, borrow);
+                    cleanup(V, alloc, entry.value_ptr.*, borrow);
+                }
+                if (T == std.StringHashMap(V)) map.deinit() else map.deinit(alloc);
+                return;
+            }
             inline for (info.field_names, info.field_types) |fname, FType| {
                 cleanup(FType, alloc, @field(v, fname), borrow);
             }
@@ -663,6 +691,22 @@ fn decodeValue(comptime T: type, r: *Reader, alloc: Allocator, borrow: bool) Err
             if (tag != @backingInt(Tag.map)) return error.InvalidEDF;
             const n = try r.u32le();
             if (n > 1_000_000) return error.InvalidEDF;
+            if (comptime stringMap(T)) |V| {
+                if (n > (r.bytes.len - r.pos) / 5) return error.InvalidEDF;
+                const managed = T == std.StringHashMap(V);
+                var map: T = if (managed) .init(alloc) else .empty;
+                errdefer cleanup(T, alloc, map, borrow);
+                for (0..n) |_| {
+                    const raw = try r.take(try r.u32le());
+                    if (map.contains(raw)) return error.InvalidEDF;
+                    const key = if (borrow) raw else try alloc.dupe(u8, raw);
+                    errdefer if (!borrow) alloc.free(key);
+                    const value = try decodeValue(V, r, alloc, borrow);
+                    errdefer cleanup(V, alloc, value, borrow);
+                    if (managed) try map.put(key, value) else try map.put(alloc, key, value);
+                }
+                return map;
+            }
             var out: T = undefined;
             var seen: [info.field_names.len]bool = undefined;
             @memset(&seen, false);
@@ -727,12 +771,17 @@ pub fn decode(comptime T: type, alloc: Allocator, bytes: []const u8) Error!T {
 /// Decode EDF bytes into a typed value, borrowing `[]const u8` fields from
 /// `bytes` instead of duplicating them. The result is only valid while
 /// `bytes` is alive; other owned data (slices of non-u8) is allocated with
-/// `alloc`. Do not call `deinit` on borrowed fields.
+/// `alloc`. Use `deinitBorrowed` instead of `deinit` for this result.
 pub fn decodeBorrowed(comptime T: type, alloc: Allocator, bytes: []const u8) Error!T {
     var r = Reader{ .bytes = bytes };
     const ver = try r.byte();
     if (ver != version) return error.InvalidEDF;
     return decodeValue(T, &r, alloc, true);
+}
+
+/// Release containers and owned fields without freeing borrowed strings.
+pub fn deinitBorrowed(comptime T: type, alloc: Allocator, v: T) void {
+    cleanup(T, alloc, v, true);
 }
 
 /// Free memory owned by a decoded value (recursively).

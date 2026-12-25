@@ -111,7 +111,7 @@ addressed to its predecessor. Cluster membership and application failover
   `event_send` delivery frame per subscribed consumer node. Exiting processes
   unsubscribe automatically.
 - **Distribution**: `Node.id` is a hash of the node name; `connect` exchanges
-  hello frames (name+cookie) and registers bidirectional peers. Framed TCP
+  authenticated hellos and registers bidirectional peers. Framed TCP
   messages carry `hello`, `deliver`, `bye` and event frames; each peer has a
   dedicated reader thread. Replies route by `from.node`, and remote pids are
   resolved through the peer table.
@@ -139,6 +139,34 @@ addressed to its predecessor. Cluster membership and application failover
   serving a JSON API (`/api/overview`, `/api/registry`, ...) and an embedded
   Voyager-inspired UI. Mutating endpoints are gated by `Options.read_only`.
 
+## Distribution wire v1
+
+All integers are little-endian. Each frame is `[u32 body_len][u8 type][body]`.
+If configured, mutual TLS 1.3 precedes all frames. Otherwise this is plain TCP:
+the handshake proves cookie possession but does not secure later traffic.
+No protocol or transport fallback is permitted.
+
+1. Dialer sends hello (1); acceptor replies with its own. Body: `OTPZ`,
+   `u8 version=1`, `u32 capabilities` (bit 0 required for HMAC-SHA256, other
+   bits ignored), `u32 max_frame`, 32 secure random bytes, `u16 name_len`,
+   1–1024 name bytes. The smaller advertised frame limit wins.
+2. Dialer sends proof (8), then acceptor verifies and responds with proof (8).
+   Each body is a 32-byte HMAC-SHA256 keyed by the cookie over `otpz/client`
+   or `otpz/server` followed by the dialer and acceptor hello bodies in order.
+   Reject mismatched proofs, legacy hellos and unsupported versions.
+3. Application frames: deliver (2, layout in `src/dist.zig`), bye (3), event
+   subscribe (4), unsubscribe (5), send (6), subscription ack (7). Event names
+   use `u16 len` and bytes. Send prepends `u32 node, u64 pid` and appends
+   `u32 payload_len` plus EDF bytes. Unknown types close the connection.
+
+`NodeOptions.distribution` defaults to `max_frame` 16 MiB per body, `max_peers`
+256 including handshakes, `max_queued_bytes` 32 MiB per peer including active
+and waiting frame writes (headers included), `connect_ms` and `handshake_ms`
+5000 each. Handshake frames have separate fixed bounds. Oversized inbound frames
+close the connection before body allocation. Local frame or queue overflow
+rejects the send without dropping the peer. Payload encoding happens before
+write admission; this is not a limit on application allocations.
+
 ## Deliberate simplifications
 
 v0.2.0 closed the behaviour/supervision gaps (`gen_statem`, dynamic specs by
@@ -151,7 +179,9 @@ layered env, and the `sys` protocol). Remaining simplifications:
   loop that never calls runtime functions must call `runtime.bumpReductions` or
   `runtime.yield` to stay cooperative. Stacks are pooled by size (lazy slabs)
   rather than growing mid-execution.
-- No native `std.HashMap` EDF encoding (maps are encoded as entry lists).
+- EDF v1 supports `std.StringHashMap` and `std.StringHashMapUnmanaged`.
+  Other key types need entry lists. Order is unspecified; duplicate keys are
+  rejected. Release borrowed decodes with `edf.deinitBorrowed`.
 - Remote monitors/links and remote stop are not implemented.
 - `gen_server` sends decode failures silently (no reply → caller times out)
   rather than crashing the server.
