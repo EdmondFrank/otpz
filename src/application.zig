@@ -236,7 +236,9 @@ pub const Controller = struct {
                 return a.seq > b.seq;
             }
         };
-        std.mem.sort(StopSnap, list.items, {}, Less.lt);
+        // Stable block sort reserves hundreds of full App snapshots on the
+        // controller fiber stack. Start sequence numbers are unique.
+        std.mem.sortUnstable(StopSnap, list.items, {}, Less.lt);
         for (list.items) |*s| {
             const hooks = s.def.hooks;
             if (hooks.prep_stop) |h| {
