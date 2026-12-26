@@ -452,3 +452,22 @@ The adapter returns a compiled-in vtable and checks outstanding lease counts.
 No filesystem access, signature verification or dynamic linker cost is included.
 Short timings vary; no repeatable slowdown appeared on the existing workloads.
 The three-node rolling RPC test checks correctness, not network throughput.
+
+## v0.8.0 Phase 1 — loopback cluster fixtures
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five alternating `--cluster` runs
+against a fresh `a0aca53` build, with `--harness` after each pair. Medians:
+
+| Operation | Baseline | Phase 1 |
+| --- | ---: | ---: |
+| Remote group snapshot | 1,996.0 ns | 1,916.4 ns |
+| Connected discovery refresh | 48.4 ns | 49.3 ns |
+| Two-node name resolution | 38.79 µs | 38.75 µs |
+| Application takeover round trip | 76.97 µs | 77.17 µs |
+| Start, connect and destroy two nodes | — | 391.00 µs |
+| Check both ends of an established link | — | 25.3 ns |
+
+The cluster benchmark now uses isolated names and ephemeral ports. Connected
+refresh increased 0.9 ns with longer names; no production runtime path changed.
+Pair lifecycle includes authentication, scheduler threads and cleanup. Run
+averages ranged from 310 to 491 µs; these are not tail latency measurements.

@@ -534,6 +534,30 @@ zig build test    # coverage: edf, gen_server, gen_statem, events/pubsub, superv
 zig build run     # examples/demo.zig
 ```
 
+### Multi-node integration tests
+
+```zig
+var cluster = try otp.testing.Cluster.init(std.testing.allocator, std.testing.io,
+    &.{ "client", "worker", "backup" });
+defer cluster.deinit();
+try cluster.mesh();
+const worker = try cluster.node(1);
+const endpoint = try cluster.address(1); // borrowed until deinit
+try std.testing.expect(endpoint.len > 0);
+try cluster.disconnect(0, 1);
+try cluster.waitLink(0, 2, true, 0); // one immediate check at both ends
+try cluster.connect(0, 1);
+try std.testing.expect(worker.dist.connected((try cluster.node(0)).id));
+```
+
+Fixtures start disconnected. Supply 1–16 distinct labels of 1–64 bytes;
+use the returned node's `name` for discovery, not the label. `initWith`
+accepts `Cluster.Spec` entries with per-node options, except `listen` and
+`cookie`, which the fixture owns. Manage the fixture from one non-actor
+thread. Join callers and dispose of request handles before `deinit`; never
+individually free fixture nodes. Run `zig build bench -- --harness` to
+measure two-node setup, connection, teardown and link probes.
+
 ## Benchmarks
 
 ```
@@ -829,7 +853,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 - **v0.6.0 implemented:** diagnostics and observability.
 - **v0.7.0 implemented:** typed migration, safe purge, local release plans,
   mixed-version service tests and host loader leases.
-- **v0.8.0–v1.0.0:** reusable fault testing,
+- **v0.8.0 in progress:** reusable multi-node tests; clock and fault injection next.
+- **v0.9.0–v1.0.0:**
   ecosystem tools, performance tuning and API/wire stabilization.
 
 See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)

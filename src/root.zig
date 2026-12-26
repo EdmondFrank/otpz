@@ -1,3 +1,4 @@
+pub const testing = @import("testing.zig");
 pub const types = @import("types.zig");
 pub const edf = @import("edf.zig");
 pub const crash_dump = @import("crash_dump.zig");

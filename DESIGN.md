@@ -135,6 +135,22 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Loopback cluster fixtures
+
+`otp.testing.Cluster` owns independent nodes on the real runtime. Each fixture
+uses an independent authentication cookie, a random name prefix to separate
+process-global node IDs and OS-assigned loopback ports. The member array owns
+formatted endpoint storage. A failed start unwinds initialized nodes in reverse
+order, just like normal teardown. Tests can hold multiple fixtures at once.
+
+`connect` pins the target identity. After dialing or disconnecting, both
+endpoints must report the expected link state within two seconds; dialing
+has its own distribution timeouts. `mesh` visits each unordered pair once,
+leaving established links alone. A failed mesh preserves the partial topology
+for inspection. A link probe is not an application readiness barrier, and
+`disconnect` closes a session rather than enforcing a partition. Automatic
+reconnection can restore it if enabled. Time and TCP scheduling remain real.
+
 ## Host-managed module lifetime
 
 `hotload.loadWith` acquires a host lease outside the registry lock. The host

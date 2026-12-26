@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.8.0 — testing & fault injection.** All four v0.7.0 phases
+**In progress: v0.8.0 — testing & fault injection.** All four v0.7.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -377,10 +377,12 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
 ### v0.8.0 — Testing & fault injection
 
-Generalize the v0.3.0 failure tests into a reusable harness with a deterministic
-clock, message delays and drops, partitions, crashes and restart injection.
-Add mailbox/timer assertions, seeded lifecycle tests, wire decoder fuzzing and
-leak-checked soak runs. Record seeds and event sequences for reproduction.
+1. [x] Reusable `otp.testing.Cluster` fixtures with ephemeral listeners,
+   isolated identities, bounded peer waits and partial-start cleanup.
+2. [ ] Deterministic test clock, mailbox and timer assertions.
+3. [ ] Inject message delays and drops, partitions, crashes and restarts.
+4. [ ] Seeded lifecycle tests, decoder fuzzing and leak-checked soak runs.
+   Record seeds and event sequences for reproduction.
 
 ### v0.9.0 — Ecosystem & performance
 

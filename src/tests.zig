@@ -5950,19 +5950,18 @@ const PendingProbe = struct {
 test "dist: disconnect fails only calls on the withdrawn session, no replay" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const addr = "127.0.0.1:49642";
-    const server = try Node.init(a, io, "slow-peer", .{ .cookie = "test-only", .listen = addr, .log_sink = .none });
-    defer server.deinit();
-    const other = try Node.init(a, io, "healthy-peer", .{ .cookie = "test-only", .listen = "127.0.0.1:49643", .log_sink = .none });
-    defer other.deinit();
-    const client = try Node.init(a, io, "caller", .{ .cookie = "test-only", .log_sink = .none });
-    defer client.deinit();
+    var cluster = try otp.testing.Cluster.init(a, io, &.{ "slow-peer", "healthy-peer", "caller" });
+    defer cluster.deinit();
+    const server = try cluster.node(0);
+    const other = try cluster.node(1);
+    const client = try cluster.node(2);
     var received = std.atomic.Value(u32).init(0);
     var completed = std.atomic.Value(u32).init(0);
     _ = try gen_server.Server(PendingProbe).start(server, &received, .{ .name = "wait" });
     _ = try CounterSrv.start(other, .{ .start = 7 }, .{ .name = "counter" });
-    _ = try client.dist.connect("127.0.0.1:49643");
-    const id = try client.dist.connect(addr);
+    try cluster.connect(2, 1);
+    try cluster.connect(2, 0);
+    const id = server.id;
     var threads: [4]std.Thread = undefined;
     var started: usize = 0;
     defer for (threads[0..started]) |t| t.join();
@@ -5975,7 +5974,7 @@ test "dist: disconnect fails only calls on the withdrawn session, no replay" {
         sleepMs(2);
     }
     try std.testing.expectEqual(4, received.load(.acquire));
-    server.dist.disconnect(client.id);
+    try cluster.disconnect(0, 2);
     for (0..500) |_| {
         if (completed.load(.acquire) == 4) break;
         sleepMs(2);
@@ -5983,7 +5982,7 @@ test "dist: disconnect fails only calls on the withdrawn session, no replay" {
     try std.testing.expectEqual(4, completed.load(.acquire));
     const req: Counter.Request = .get;
     try std.testing.expectEqual(7, try client.dist.callByName(other.id, "counter", req, i64, 1000, a));
-    _ = try client.dist.connect(addr);
+    try cluster.connect(2, 0);
     sleepMs(40);
     try std.testing.expectEqual(4, received.load(.acquire));
 }
@@ -6157,12 +6156,12 @@ test "rpc: ordered mixed outcomes, fanout deadlines, cancellation and late repli
     const rpc = otp.rpc;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const addr = "127.0.0.1:49661";
-    const n = try Node.init(a, io, "rpc-caller", .{ .cookie = "test-only", .log_sink = .none });
-    defer n.deinit();
-    const b = try Node.init(a, io, "rpc-server", .{ .cookie = "test-only", .listen = addr, .log_sink = .none });
-    defer b.deinit();
-    const id = try n.dist.connect(addr);
+    var cluster = try otp.testing.Cluster.init(a, io, &.{ "rpc-caller", "rpc-server" });
+    defer cluster.deinit();
+    const n = try cluster.node(0);
+    const b = try cluster.node(1);
+    try cluster.connect(0, 1);
+    const id = b.id;
     const get: Counter.Request = .get;
     _ = try CounterSrv.start(b, .{ .start = 10 }, .{ .name = "counter" });
     _ = try CounterSrv.start(n, .{ .start = 7 }, .{ .name = "counter" });
@@ -6323,14 +6322,13 @@ test "global: three-node mesh, deterministic conflict, partition, rejoin and pro
     const g = otp.global;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const addr_b = "127.0.0.1:49682";
-    const addr_c = "127.0.0.1:49683";
-    const a = try Node.init(alloc, io, "global-a", .{ .cookie = "fixture", .log_sink = .none });
-    defer a.deinit();
-    const b = try Node.init(alloc, io, "global-b", .{ .cookie = "fixture", .log_sink = .none, .listen = addr_b });
-    defer b.deinit();
-    const c = try Node.init(alloc, io, "global-c", .{ .cookie = "fixture", .log_sink = .none, .listen = addr_c });
-    defer c.deinit();
+    var cluster = try otp.testing.Cluster.init(alloc, io, &.{ "global-a", "global-b", "global-c" });
+    defer cluster.deinit();
+    const a = try cluster.node(0);
+    const b = try cluster.node(1);
+    const c = try cluster.node(2);
+    const addr_b = try cluster.address(1);
+    const addr_c = try cluster.address(2);
     _ = try g.start(a);
     _ = try g.start(b);
     const seeds = otp.discovery.Sources{ .peers = &.{ .{ .name = b.name, .address = addr_b }, .{ .name = c.name, .address = addr_c } } };
@@ -6339,8 +6337,7 @@ test "global: three-node mesh, deterministic conflict, partition, rejoin and pro
     for (outcomes) |out| try out.result;
     try std.testing.expectEqual(1, (try g.resolve(a, "svc", 1000)).unavailable);
     _ = try g.start(c);
-    _ = try b.dist.connect(addr_c);
-    try awaitPeer(c, b.id, true);
+    try cluster.connect(1, 2);
     const left = try CounterSrv.start(b, .{}, .{});
     const right = try CounterSrv.start(c, .{}, .{});
     try g.register(b, "svc", left);
@@ -8266,14 +8263,11 @@ test "hotload: loader leases unwind on allocation failure and rejected installat
 const RollingPeer = struct {
     const name = "rolling-service";
     const get: HotV1.Request = .get;
-    fn startPeer(client: *Node, label: []const u8, cookie: []const u8, host: *TestLoader) !*Node {
-        const n = try Node.init(std.testing.allocator, std.testing.io, label, .{ .log_sink = .none, .cookie = cookie, .listen = "127.0.0.1:0" });
-        errdefer n.deinit();
+    fn startPeer(cluster: *const otp.testing.Cluster, index: usize, host: *TestLoader) !*Node {
+        const n = try cluster.node(index);
         try hotload.loadWith(n, name, 1, host.loader());
         _ = try hotload.start(n, name, HotV1.Args{ .start = 5 }, .{ .name = name });
-        var buf: [64]u8 = undefined;
-        const addr = try std.fmt.bufPrint(&buf, "{f}", .{n.dist.server.?.socket.address});
-        try std.testing.expectEqual(n.id, try client.dist.connectNamed(label, addr));
+        try cluster.connect(0, index);
         return n;
     }
     fn read(client: *Node, n: *Node, expected: i64) !void {
@@ -8309,15 +8303,12 @@ test "release: rolling EDF service upgrades keep live RPC sessions across mixed 
     const R = RollingPeer;
     var first = TestLoader{};
     var second = TestLoader{};
-    var cookie: [32]u8 = undefined;
-    std.testing.io.random(&cookie);
     {
-        const c = try Node.init(std.testing.allocator, std.testing.io, "roll-client", .{ .log_sink = .none, .cookie = &cookie });
-        defer c.deinit();
-        const a = try R.startPeer(c, "roll-a", &cookie, &first);
-        defer a.deinit();
-        const b = try R.startPeer(c, "roll-b", &cookie, &second);
-        defer b.deinit();
+        var cluster = try otp.testing.Cluster.init(std.testing.allocator, std.testing.io, &.{ "roll-client", "roll-a", "roll-b" });
+        defer cluster.deinit();
+        const c = try cluster.node(0);
+        const a = try R.startPeer(&cluster, 1, &first);
+        const b = try R.startPeer(&cluster, 2, &second);
         const sa = c.dist.session(a.id);
         const sb = c.dist.session(b.id);
         try R.read(c, a, 5);
@@ -8337,4 +8328,86 @@ test "release: rolling EDF service upgrades keep live RPC sessions across mixed 
     }
     try std.testing.expectEqual(first.opens, first.closes);
     try std.testing.expectEqual(second.opens, second.closes);
+}
+
+test "testing.Cluster: invalid manifests and partial startup release resources" {
+    const C = otp.testing.Cluster;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const fails = std.testing.expectError;
+    try fails(error.InvalidClusterSize, C.init(a, io, &.{}));
+    const oversized: [C.max_nodes + 1][]const u8 = @splat("n");
+    try fails(error.InvalidClusterSize, C.init(a, io, &oversized));
+    try fails(error.InvalidNodeName, C.init(a, io, &.{""}));
+    const long: [65]u8 = @splat('x');
+    try fails(error.InvalidNodeName, C.init(a, io, &.{&long}));
+    try fails(error.DuplicateNode, C.init(a, io, &.{ "a", "a" }));
+    try fails(error.ManagedTransport, C.initWith(a, io, &.{.{ .label = "a", .options = .{ .listen = "127.0.0.1:0" } }}));
+    // The second Node.init fails after the first scheduler and listener start.
+    try fails(error.InvalidArgument, C.initWith(a, io, &.{ .{ .label = "first" }, .{ .label = "bad", .options = .{ .stack_bytes = 1 } } }));
+    var single = try C.init(a, io, &.{long[0..64]});
+    defer single.deinit();
+    try single.mesh();
+    try fails(error.InvalidNodeIndex, single.node(1));
+    try fails(error.InvalidNodeIndex, single.address(1));
+    try fails(error.InvalidNodeIndex, single.disconnect(0, 1));
+    try fails(error.SelfConnection, single.connect(0, 0));
+    const Probe = struct {
+        fn run(_: *Node, raw: *anyopaque) void {
+            const c: *C = @ptrCast(@alignCast(raw));
+            std.testing.expectError(error.WouldBlock, c.connect(0, 0)) catch unreachable;
+            std.testing.expectError(error.WouldBlock, C.init(c.alloc, c.io, &.{"nested"})) catch unreachable;
+        }
+    };
+    (try single.node(0)).runOnScheduler(Probe.run, &single);
+}
+
+test "testing.Cluster: overlapping fixtures isolate identities, listeners and authentication" {
+    const C = otp.testing.Cluster;
+    const a = std.testing.allocator;
+    var first = try C.init(a, std.testing.io, &.{ "client", "service" });
+    defer first.deinit();
+    const client = try first.node(0);
+    const host = try first.node(1);
+    try first.connect(0, 1);
+    const get: Counter.Request = .get;
+    _ = try CounterSrv.start(host, .{ .start = 7 }, .{ .name = "svc" });
+    const stale = blk: {
+        var second = try C.init(a, std.testing.io, &.{ "client", "service" });
+        defer second.deinit();
+        const other = try second.node(1);
+        try std.testing.expect(other.id != host.id);
+        try std.testing.expect(!std.mem.eql(u8, try first.address(1), try second.address(1)));
+        try std.testing.expectError(error.HandshakeFailed, client.dist.connectNamed(other.name, try second.address(1)));
+        try std.testing.expect(!client.dist.connected(other.id));
+        try second.mesh();
+        _ = try CounterSrv.start(other, .{ .start = 11 }, .{ .name = "svc" });
+        try std.testing.expectEqual(11, try otp.rpc.call(try second.node(0), other.id, "svc", get, i64, 2000, a));
+        break :blk other.id;
+    };
+    try std.testing.expect(runtime.lookupNode(stale) == null);
+    try std.testing.expectEqual(7, try otp.rpc.call(client, host.id, "svc", get, i64, 2000, a));
+}
+
+test "testing.Cluster: bounded waits, idempotent mesh and isolated link replacement" {
+    var c = try otp.testing.Cluster.init(std.testing.allocator, std.testing.io, &.{ "a", "b", "c" });
+    defer c.deinit();
+    const a = try c.node(0);
+    const b = try c.node(1);
+    const third = try c.node(2);
+    try c.waitLink(0, 1, false, 0);
+    try std.testing.expectError(error.Timeout, c.waitLink(0, 1, true, 0));
+    try std.testing.expectError(error.Timeout, c.waitLink(0, 1, true, 2));
+    try c.mesh();
+    const original = a.dist.session(b.id).?.connection;
+    const stable = b.dist.session(third.id).?.connection;
+    try c.mesh();
+    try std.testing.expectEqual(original, a.dist.session(b.id).?.connection);
+    try c.disconnect(1, 0);
+    try c.disconnect(0, 1);
+    try c.waitLink(0, 2, true, 0);
+    try c.waitLink(1, 2, true, 0);
+    try c.mesh();
+    try std.testing.expect(original != a.dist.session(b.id).?.connection);
+    try std.testing.expectEqual(stable, b.dist.session(third.id).?.connection);
 }

@@ -1002,6 +1002,27 @@ const Handoff = struct {
     }
 };
 
+const HarnessBench = struct {
+    alloc: Allocator,
+    io: std.Io,
+    fn cycle(c: *const HarnessBench) anyerror!void {
+        var fixture = try otp.testing.Cluster.init(c.alloc, c.io, &.{ "a", "b" });
+        defer fixture.deinit();
+        try fixture.connect(0, 1);
+    }
+    fn probe(c: *const otp.testing.Cluster) anyerror!void {
+        try c.waitLink(0, 1, true, 0);
+    }
+    fn run(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
+        const ctx = HarnessBench{ .alloc = alloc, .io = io };
+        try bench.run("harness.pair.lifecycle", &ctx, cycle, 1);
+        var fixture = try otp.testing.Cluster.init(alloc, io, &.{ "a", "b" });
+        defer fixture.deinit();
+        try fixture.connect(0, 1);
+        try bench.run("harness.link.probe", &fixture, probe, 1);
+    }
+};
+
 const ClusterBench = struct {
     node: *Node,
     owner: Pid,
@@ -1024,18 +1045,16 @@ const ClusterBench = struct {
 };
 
 fn clusterBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
-    var cookie: [32]u8 = undefined;
-    try io.randomSecure(&cookie);
-    const address = "127.0.0.1:49684";
-    const host = try Node.init(alloc, io, "bench-host", .{ .listen = address, .cookie = &cookie, .log_sink = .none });
-    defer host.deinit();
-    const client = try Node.init(alloc, io, "bench-client", .{ .cookie = &cookie, .log_sink = .none });
-    defer client.deinit();
+    var cluster = try otp.testing.Cluster.init(alloc, io, &.{ "bench-host", "bench-client" });
+    defer cluster.deinit();
+    const host = try cluster.node(0);
+    const client = try cluster.node(1);
+    const address = try cluster.address(0);
     _ = try otp.global.start(host);
     _ = try otp.global.start(client);
     const owner = try SinkSrv.start(host, {}, .{});
     try otp.global.register(host, "sink", owner);
-    const ctx = ClusterBench{ .node = client, .owner = owner, .sources = .{ .peers = &.{.{ .name = "bench-host", .address = address }} } };
+    const ctx = ClusterBench{ .node = client, .owner = owner, .sources = .{ .peers = &.{.{ .name = host.name, .address = address }} } };
     try otp.pg.join(host, "workers", owner);
     try ctx.refresh();
     // The directory reply follows the initial membership announcement on TCP.
@@ -1076,6 +1095,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--harness")) return HarnessBench.run(&bench, alloc, io);
     }
     var encbuf = otp.edf.Buffer.init(alloc);
     defer encbuf.deinit();
