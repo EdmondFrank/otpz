@@ -490,3 +490,23 @@ Five alternating default-clock comparisons with a fresh `240613f` build gave
 36.43M → 36.47M messages/s for million-message local ping and 3,595.6 →
 3,586.4 ns/op for tracing-disabled calls. Both first ping runs were near
 19M/s; no sustained slowdown appeared. These are not large-heap measurements.
+
+## v0.8.0 Phase 3 — scoped fault injection
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Seven calibrated `--faults` runs,
+medians including external scheduler handoff:
+
+| Operation | Median |
+| --- | ---: |
+| Accept and drop one cast | 1,921.5 ns |
+| Delay one cast and advance manual time | 4,051.5 ns |
+| Partition and heal one loopback pair | 122.57 µs |
+
+The cast cases check rule consumption, drop counts and final deliveries.
+The link case includes authenticated reconnection, not application recovery.
+Initial million-message comparisons showed a roughly 4% ping slowdown. Moving
+interception off the ordinary enqueue path and checking a per-process marker
+alongside liveness removed that observed gap. Seven final alternating runs
+against a fresh `b7693f4` build gave 36.13M → 36.47M messages/s for 3M-message
+local ping and 4,015.2 → 4,037.7 ns for clock arm/expire (+0.6%). These small
+differences are within the observed run-to-run variation.

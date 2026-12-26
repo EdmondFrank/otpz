@@ -381,7 +381,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    isolated identities, bounded peer waits and partial-start cleanup.
 2. [x] Manual scheduler clock, stable equal-deadline ordering, non-intrusive
    mailbox and timer assertions, and deadline-preserving selective receive.
-3. [ ] Inject message delays and drops, partitions, crashes and restarts.
+3. [x] Inject bounded send/cast delays and drops, bidirectional peer partitions,
+   actor crashes and supervisor-driven restarts.
 4. [ ] Seeded lifecycle tests, decoder fuzzing and leak-checked soak runs.
    Record seeds and event sequences for reproduction.
 

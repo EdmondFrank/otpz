@@ -135,6 +135,32 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Test fault boundaries
+
+Only the local test driver can arm faults; no management frame or remote
+permission is added. Cluster fixtures opt in, ordinary nodes default off.
+The scheduler owns one finite rule and marks only its target process. The
+normal enqueue path checks that marker alongside liveness. The slow path
+retains the original message, priority, sender and buffer lease until expiry.
+A delayed message bypasses later rules but still faces normal mailbox limits.
+At capacity or allocation failure the local enqueue fails, releases the
+payload and preserves the remaining budget. The 256-entry limit is by count,
+not bytes. Exit cancels held messages and clears the target rule. Neither
+rules nor pending messages follow a registered name to a new PID.
+
+Partitions use a per-manager deny set bounded by `max_peers`. Under the
+publication mutex each endpoint blocks the identity, removes retry state
+and closes the current peer. The admission check covers in-flight handshakes
+and unnamed dials. The two updates are sequential, not a distributed atomic
+operation. Healing unblocks before dialing. Traffic already admitted at the
+receiver, including delayed casts, is not recalled. Other links stay live.
+
+Crash injection uses the normal priority kill path, not a native crash or
+forced fiber interruption. Restart checks membership before killing, copies
+the child ID on the scheduler and observes a different live PID in that slot.
+Ambiguous template IDs are refused. A new PID is not a readiness guarantee;
+restart intensity, child policy and real-time driver deadlines still apply.
+
 ## Manual scheduler time
 
 `NodeOptions.manual_clock` selects a node-local, monotonic millisecond counter

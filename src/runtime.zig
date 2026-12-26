@@ -286,11 +286,24 @@ const BufferPool = struct {
     }
 };
 
+pub const MessageFault = struct {
+    target: Pid,
+    kind: enum { send, cast },
+    action: union(enum) { drop, delay_ms: u32 },
+    remaining: u32 = 1,
+};
+
+const DelayedMessage = struct {
+    timer: Timer,
+    msg: *Msg,
+    next: ?*DelayedMessage,
+};
+
 const Timer = struct {
     deadline_ns: i96 = 0,
     ptr: ?*anyopaque = null,
     pending: bool = true,
-    kind: enum { call, wait_dead, sleep, select, proc_timeout, send_timer } = .call,
+    kind: enum { call, wait_dead, sleep, select, proc_timeout, send_timer, delayed_message } = .call,
     heap_index: usize = std.math.maxInt(usize),
     sequence: u64 = 0,
 
@@ -457,6 +470,7 @@ pub const Proc = struct {
     behavior: Behavior,
     state: ProcState = .runnable,
     trap_exit: bool = false,
+    fault_armed: bool = false,
     alive: std.atomic.Value(bool) = .init(true),
     run_next: ?*Proc = null,
     run_queued: bool = false,
@@ -552,6 +566,8 @@ pub const NodeOptions = struct {
     reduction_budget: u32 = 4000,
     /// Freeze scheduler deadlines at zero until explicitly advanced by a test.
     manual_clock: bool = false,
+    /// Enable local test drivers only. Never controlled by peer messages.
+    test_faults: bool = false,
 };
 
 pub const SpawnOptions = struct {
@@ -856,6 +872,9 @@ pub const Node = struct {
     run_tail: ?*Proc = null,
     manual_ms: std.atomic.Value(u64) = .init(0),
     timer_sequence: u64 = 0,
+    message_fault: ?MessageFault = null,
+    delayed_head: ?*DelayedMessage = null,
+    delayed_count: usize = 0,
     timers: std.ArrayList(*Timer) = .empty,
     send_timers: std.AutoHashMapUnmanaged(Ref, *SendTimer) = .empty,
     named_timers: std.StringHashMapUnmanaged(*SendTimer) = .empty,
@@ -1764,13 +1783,87 @@ pub const Node = struct {
         return w.wait(self.io);
     }
 
+    pub const max_delayed_messages = 256;
+
+    /// The scheduler owns both the rule and delayed payloads. Once intercepted,
+    /// delivery bypasses subsequent rules and still observes mailbox limits.
+    fn interceptMessage(self: *Node, p: *Proc, msg: *Msg) ?bool {
+        const rule = self.message_fault orelse return null;
+        if (!rule.target.eql(p.pid)) return null;
+        switch (rule.kind) {
+            .send => if (msg.kind != .send) return null,
+            .cast => if (msg.kind != .cast) return null,
+        }
+        switch (rule.action) {
+            .drop => {
+                self.releaseMsg(msg);
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+            },
+            .delay_ms => |ms| self.delayMessage(msg, ms) catch {
+                self.releaseMsg(msg);
+                _ = self.metrics.drops.fetchAdd(1, .monotonic);
+                return false;
+            },
+        }
+        if (rule.remaining == 1) {
+            p.fault_armed = false;
+            self.message_fault = null;
+        } else self.message_fault.?.remaining -= 1;
+        return true;
+    }
+
+    fn delayMessage(self: *Node, msg: *Msg, ms: u32) !void {
+        if (self.delayed_count >= max_delayed_messages) return error.TooManyDelayed;
+        const d = try self.alloc.create(DelayedMessage);
+        errdefer self.alloc.destroy(d);
+        d.* = .{
+            .timer = .{ .kind = .delayed_message, .ptr = d, .deadline_ns = timerNowNs(self) + @as(i96, ms) * std.time.ns_per_ms },
+            .msg = msg,
+            .next = self.delayed_head,
+        };
+        self.pushTimer(&d.timer);
+        if (d.timer.heap_index == std.math.maxInt(usize)) return error.OutOfMemory;
+        self.delayed_head = d;
+        self.delayed_count += 1;
+    }
+
+    fn removeDelayed(self: *Node, cursor: *?*DelayedMessage, deliver: bool) void {
+        const d = cursor.*.?;
+        cursor.* = d.next;
+        self.delayed_count -= 1;
+        self.detachTimerIfSet(&d.timer);
+        const msg = d.msg;
+        self.alloc.destroy(d);
+        if (deliver) {
+            if (self.lookupProc(msg.to)) |p| {
+                _ = self.pushMsgLocal(p, msg);
+                return;
+            }
+        }
+        self.releaseMsg(msg);
+    }
+
+    noinline fn enqueueWithFault(self: *Node, p: *Proc, msg: *Msg) bool {
+        const from = msg.from;
+        msg.to = p.pid;
+        const accepted = self.interceptMessage(p, msg) orelse self.pushMsgLocal(p, msg);
+        if (accepted) {
+            self.noteMessageOut(from);
+            _ = self.metrics.messages_sent.fetchAdd(1, .monotonic);
+        }
+        return accepted;
+    }
+
     fn enqueueMsgLocal(self: *Node, to: Pid, msg: *Msg) bool {
         const p = self.procs.get(to.id) orelse {
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             self.releaseMsg(msg);
             return false;
         };
-        if (!p.alive.load(.acquire) or p.state == .finished) {
+        const live = p.alive.load(.acquire) and p.state != .finished;
+        if (!live or p.fault_armed) {
+            @branchHint(.unlikely);
+            if (live) return self.enqueueWithFault(p, msg);
             _ = self.metrics.drops.fetchAdd(1, .monotonic);
             self.releaseMsg(msg);
             return false;
@@ -2652,6 +2745,13 @@ pub const Node = struct {
 
     fn finishProc(self: *Node, p: *Proc) void {
         self.crashes.capture(p);
+        if (self.message_fault) |rule| {
+            if (rule.target.eql(p.pid)) self.message_fault = null;
+        }
+        var delayed = &self.delayed_head;
+        while (delayed.*) |d| {
+            if (d.msg.to.eql(p.pid)) self.removeDelayed(delayed, false) else delayed = &d.next;
+        }
         p.alive.store(false, .release);
         var lane: usize = 0;
         while (lane < MessagePriority.count) : (lane += 1) {
@@ -2827,6 +2927,12 @@ pub const Node = struct {
                         req.proc.state = .runnable;
                         self.pushRun(req.proc);
                     }
+                },
+                .delayed_message => {
+                    const d: *DelayedMessage = @ptrCast(@alignCast(t.ptr.?));
+                    var cursor = &self.delayed_head;
+                    while (cursor.*.? != d) cursor = &cursor.*.?.next;
+                    self.removeDelayed(cursor, !self.stopping);
                 },
                 .send_timer => {
                     const st: *SendTimer = @ptrCast(@alignCast(t.ptr.?));

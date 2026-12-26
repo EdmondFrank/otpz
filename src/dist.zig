@@ -159,6 +159,7 @@ pub const Manager = struct {
     accept_running: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init, // guards peer publication, admission and shutdown
     peers: std.AutoHashMapUnmanaged(u32, *Peer) = .empty,
+    isolated: std.AutoHashMapUnmanaged(u32, void) = .empty,
     // Subscriptions live on the scheduler. The maintenance thread owns no
     // peer pointers across unlocks without taking a reference first.
     subscribers: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -247,6 +248,7 @@ pub const Manager = struct {
         self.peers.deinit(node.alloc);
         self.subscribers.deinit(node.alloc);
         self.retries.deinit(node.alloc);
+        self.isolated.deinit(node.alloc);
     }
 
     fn findPeer(self: *Manager, node_id: u32) ?*Peer {
@@ -364,6 +366,7 @@ pub const Manager = struct {
             defer self.mu.unlock(node.io);
             if (self.stopping or node.shutting_down.load(.acquire)) return error.ShuttingDown;
             if (self.maintenance == null) self.maintenance = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, maintain, .{self});
+            if (self.isolated.contains(peer.node_id)) return error.Partitioned;
             const old = self.peers.get(peer.node_id);
             if (peer.retrying and (old != null or !self.retries.contains(peer.node_id))) return error.RetryCancelled;
             if (old) |p| if (!std.mem.eql(u8, p.name, peer.name)) return error.NodeIdCollision;
@@ -398,6 +401,23 @@ pub const Manager = struct {
         node.peerChange(peer.event(false));
     }
 
+    /// Test-only admission fence. Publication is serialized with this update,
+    /// so an in-flight handshake cannot restore a partitioned link.
+    pub fn isolate(self: *Manager, id: u32, blocked: bool) !void {
+        if (!self.node.options.test_faults) return error.FaultsDisabled;
+        self.mu.lockUncancelable(self.node.io);
+        defer self.mu.unlock(self.node.io);
+        if (!blocked) {
+            _ = self.isolated.remove(id);
+            return;
+        }
+        if (self.isolated.contains(id)) return;
+        if (self.isolated.count() >= self.node.options.distribution.max_peers) return error.PeerLimit;
+        try self.isolated.put(self.node.alloc, id, {});
+        _ = self.retries.remove(id);
+        if (self.peers.get(id)) |peer| self.closeLocked(peer);
+    }
+
     /// Stop automatic retries and close the current session, if present.
     pub fn disconnect(self: *Manager, id: u32) void {
         self.mu.lockUncancelable(self.node.io);
@@ -427,6 +447,11 @@ pub const Manager = struct {
         const id = runtime.nodeId(name);
         if (name.len == 0 or name.len > 1024) return error.InvalidNodeName;
         if (id == self.node.id) return error.SelfConnection;
+        if (self.node.options.test_faults) {
+            self.mu.lockUncancelable(self.node.io);
+            defer self.mu.unlock(self.node.io);
+            if (self.isolated.contains(id)) return error.Partitioned;
+        }
         if (self.findPeer(id)) |existing| {
             defer existing.release();
             if (!std.mem.eql(u8, existing.name, name)) return error.NodeIdCollision;

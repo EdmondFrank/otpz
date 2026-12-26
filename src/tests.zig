@@ -8527,3 +8527,131 @@ test "manual clock: skipped messages do not extend selective receive deadline" {
     try std.testing.expectEqual(1, result.skipped);
     try (try otp.testing.snapshot(n, p)).expectTimers(0, null);
 }
+
+test "faults: opt-in, validation, exact matching and one-shot delayed delivery" {
+    const f = otp.testing;
+    const fails = std.testing.expectError;
+    const plain = try makeTestNode(std.testing.allocator, "faults-disabled");
+    defer plain.deinit();
+    try fails(error.FaultsDisabled, f.inject(plain, null));
+    try fails(error.FaultsDisabled, f.crash(plain, Pid.zero, 100));
+    try fails(error.FaultsDisabled, plain.dist.isolate(1, true));
+    var cluster = try f.Cluster.initWith(std.testing.allocator, std.testing.io, &.{.{ .label = "faults", .options = .{ .manual_clock = true, .log_sink = .none } }});
+    defer cluster.deinit();
+    const n = try cluster.node(0);
+    const p = try CounterSrv.start(n, .{}, .{});
+    const other = try CounterSrv.start(n, .{}, .{});
+    try fails(error.NoProcess, f.inject(n, .{ .target = Pid.zero, .kind = .send, .action = .drop }));
+    try fails(error.InvalidCount, f.inject(n, .{ .target = p, .kind = .cast, .action = .drop, .remaining = 0 }));
+    try fails(error.InvalidDelay, f.inject(n, .{ .target = p, .kind = .cast, .action = .{ .delay_ms = 0 } }));
+    const before = n.snapshot().drops;
+    try f.inject(n, .{ .target = p, .kind = .cast, .action = .drop, .remaining = 2 });
+    try std.testing.expect(CounterSrv.cast(n, other, .{ .add_async = 1 }));
+    try std.testing.expect(runtime.send(p, Counter.Msg{ .add_async = 2 }));
+    try std.testing.expect(CounterSrv.cast(n, p, .{ .add_async = 100 }));
+    try std.testing.expectEqual(2, try CounterSrv.call(n, p, .get, 1000));
+    try std.testing.expectEqual(1, (try f.snapshot(n, p)).fault_remaining);
+    try std.testing.expect(CounterSrv.cast(n, p, .reset));
+    try std.testing.expect(CounterSrv.cast(n, p, .{ .add_async = 3 }));
+    try std.testing.expectEqual(5, try CounterSrv.call(n, p, .get, 1000));
+    try std.testing.expectEqual(1, try CounterSrv.call(n, other, .get, 1000));
+    try std.testing.expectEqual(before + 2, n.snapshot().drops);
+    try f.inject(n, .{ .target = p, .kind = .send, .action = .{ .delay_ms = 10 } });
+    try std.testing.expect(runtime.send(p, Counter.Msg{ .add_async = 7 }));
+    try f.inject(n, .{ .target = p, .kind = .send, .action = .drop });
+    try n.advanceClock(9);
+    const snapshot = try f.snapshot(n, p);
+    try snapshot.expectMailbox(0);
+    try snapshot.expectTimers(1, 1);
+    try std.testing.expectEqual(1, snapshot.delayed);
+    try n.advanceClock(1);
+    try std.testing.expectEqual(12, try CounterSrv.call(n, p, .get, 1000));
+    try std.testing.expectEqual(1, (try f.snapshot(n, p)).fault_remaining);
+    try f.inject(n, null);
+    try std.testing.expectEqual(0, (try f.snapshot(n, p)).fault_remaining);
+}
+
+test "faults: bounded delayed queue, target exit and teardown discard payloads" {
+    const f = otp.testing;
+    const n = try Node.init(std.testing.allocator, std.testing.io, "fault-cap", .{ .manual_clock = true, .test_faults = true, .log_sink = .none });
+    defer n.deinit();
+    const p = try CounterSrv.start(n, .{}, .{});
+    try f.inject(n, .{ .target = p, .kind = .cast, .remaining = Node.max_delayed_messages + 1, .action = .{ .delay_ms = 100 } });
+    for (0..Node.max_delayed_messages) |_| try std.testing.expect(CounterSrv.cast(n, p, .{ .add_async = 1 }));
+    try std.testing.expect(!CounterSrv.cast(n, p, .{ .add_async = 1 }));
+    const full = try f.snapshot(n, p);
+    try std.testing.expectEqual(Node.max_delayed_messages, full.delayed);
+    try std.testing.expectEqual(1, full.fault_remaining);
+    try f.crash(n, p, 2000);
+    const empty = try f.snapshot(n, null);
+    try empty.expectTimers(0, null);
+    try std.testing.expectEqual(0, empty.delayed);
+    try std.testing.expectEqual(0, empty.fault_remaining);
+    try std.testing.expectError(error.NoProcess, f.crash(n, p, 2000));
+    const next = try CounterSrv.start(n, .{}, .{});
+    try f.inject(n, .{ .target = next, .kind = .cast, .action = .{ .delay_ms = 60000 } });
+    try std.testing.expect(CounterSrv.cast(n, next, .{ .add_async = 123 }));
+}
+
+test "faults: partition prevents redial in both directions, isolates RPC and heals" {
+    const f = otp.testing;
+    var c = try f.Cluster.initWith(std.testing.allocator, std.testing.io, &.{
+        .{ .label = "client", .options = .{ .log_sink = .none, .distribution = .{ .reconnect = true } } },
+        .{ .label = "host", .options = .{ .manual_clock = true, .log_sink = .none } },
+        .{ .label = "other" },
+    });
+    defer c.deinit();
+    const a = try c.node(0);
+    const b = try c.node(1);
+    const other = try c.node(2);
+    try c.mesh();
+    const old = a.dist.session(b.id).?.connection;
+    const stable = a.dist.session(other.id).?.connection;
+    const p = try CounterSrv.start(b, .{ .start = 4 }, .{ .name = "svc" });
+    const get: Counter.Request = .get;
+    try f.inject(b, .{ .target = p, .kind = .cast, .action = .{ .delay_ms = 5 } });
+    try otp.rpc.cast(a, b.id, "svc", Counter.Msg{ .add_async = 9 });
+    try std.testing.expectEqual(4, try otp.rpc.call(a, b.id, "svc", get, i64, 2000, a.alloc));
+    try std.testing.expectEqual(1, (try f.snapshot(b, p)).delayed);
+    try c.partition(0, 1);
+    try c.partition(1, 0);
+    try std.testing.expectError(error.Partitioned, c.connect(0, 1));
+    try std.testing.expectError(error.Partitioned, c.connect(1, 0));
+    try std.testing.expectError(error.Transport, otp.rpc.call(a, b.id, "svc", get, i64, 1000, a.alloc));
+    try b.advanceClock(5);
+    try std.testing.expectEqual(13, try otp.rpc.call(other, b.id, "svc", get, i64, 2000, other.alloc));
+    try c.waitLink(0, 1, false, 0);
+    try c.heal(0, 1);
+    try std.testing.expect(old != a.dist.session(b.id).?.connection);
+    try std.testing.expectEqual(stable, a.dist.session(other.id).?.connection);
+    try std.testing.expectEqual(13, try otp.rpc.call(a, b.id, "svc", get, i64, 2000, a.alloc));
+}
+
+test "faults: restart observes supervisor policy and never transfers delayed work" {
+    const f = otp.testing;
+    const args = Counter.Args{ .start = 8 };
+    var child = supervisor.ChildSpec.worker(Counter, &args);
+    child.id = "worker";
+    var once = child;
+    once.id = "once";
+    once.restart = .temporary;
+    const children = [_]supervisor.ChildSpec{ child, once };
+    const n = try Node.init(std.testing.allocator, std.testing.io, "fault-restart", .{ .manual_clock = true, .test_faults = true, .log_sink = .none });
+    defer n.deinit();
+    const sup = try supervisor.Sup.start(n, .{ .strategy = .one_for_one, .children = &children }, .{});
+    const first = childPidNow(sup, "worker").?;
+    const temp = childPidNow(sup, "once").?;
+    const unrelated = try CounterSrv.start(n, .{}, .{});
+    try std.testing.expectError(error.NotChild, f.restart(n, sup, unrelated, 100));
+    try std.testing.expect(n.isAlive(unrelated));
+    try f.inject(n, .{ .target = first, .kind = .cast, .action = .{ .delay_ms = 100 } });
+    try std.testing.expect(CounterSrv.cast(n, first, .{ .add_async = 99 }));
+    const replacement = try f.restart(n, sup, first, 2000);
+    try std.testing.expect(!n.isAlive(first));
+    try std.testing.expectEqual(replacement, childPidNow(sup, "worker").?);
+    try n.advanceClock(100);
+    try std.testing.expectEqual(8, try CounterSrv.call(n, replacement, .get, 1000));
+    try std.testing.expectError(error.Timeout, f.restart(n, sup, temp, 30));
+    try std.testing.expect(!n.isAlive(temp));
+    try std.testing.expect(childPidNow(sup, "once") == null);
+}

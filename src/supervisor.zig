@@ -775,6 +775,22 @@ fn supFromBehavior(b: runtime.Behavior) ?*Sup {
     return @ptrCast(@alignCast(b.ctx));
 }
 
+/// Scheduler-only lookup. Template children share an ID, so a PID change
+/// cannot be correlated with a unique replacement in that strategy.
+pub fn childById(b: runtime.Behavior, id: []const u8) !?Pid {
+    const sup = supFromBehavior(b) orelse return error.NotSupervisor;
+    if (sup.spec.strategy == .simple_one_for_one) return error.AmbiguousChild;
+    var found: ?Pid = null;
+    var matches: usize = 0;
+    for (sup.slots.items) |slot| {
+        if (!std.mem.eql(u8, slot.spec.id, id)) continue;
+        matches += 1;
+        if (matches > 1) return error.AmbiguousChild;
+        found = slot.pid;
+    }
+    return found;
+}
+
 /// Metadata for a live child `child` of the supervisor behavior `b`.
 pub fn childMeta(b: runtime.Behavior, child: Pid) ?ChildMeta {
     const sup = supFromBehavior(b) orelse return null;

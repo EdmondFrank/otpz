@@ -1002,6 +1002,42 @@ const Handoff = struct {
     }
 };
 
+const FaultBench = struct {
+    node: *Node,
+    pid: Pid,
+    fn cast(c: *const FaultBench) anyerror!void {
+        if (!SinkSrv.cast(c.node, c.pid, .noop)) return error.CastFailed;
+    }
+    fn delay(c: *const FaultBench) anyerror!void {
+        try cast(c);
+        try c.node.advanceClock(1);
+    }
+    fn partition(c: *const otp.testing.Cluster) anyerror!void {
+        try c.partition(0, 1);
+        try c.heal(0, 1);
+    }
+    fn run(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
+        var cluster = try otp.testing.Cluster.initWith(alloc, io, &.{
+            .{ .label = "receiver", .options = .{ .manual_clock = true, .log_sink = .none } },
+            .{ .label = "peer" },
+        });
+        defer cluster.deinit();
+        const n = try cluster.node(0);
+        const c = FaultBench{ .node = n, .pid = try SinkSrv.start(n, {}, .{}) };
+        const budget = std.math.maxInt(u32);
+        try otp.testing.inject(n, .{ .target = c.pid, .kind = .cast, .action = .drop, .remaining = budget });
+        try bench.run("faults.cast.drop", &c, cast, 1);
+        const dropped = budget - (try otp.testing.snapshot(n, c.pid)).fault_remaining;
+        if (dropped == 0 or dropped != n.snapshot().drops or try SinkSrv.call(n, c.pid, .count, 2000) != 0) return error.UnexpectedDelivery;
+        try otp.testing.inject(n, .{ .target = c.pid, .kind = .cast, .action = .{ .delay_ms = 1 }, .remaining = budget });
+        try bench.run("faults.cast.delay_tick", &c, delay, 1);
+        const view = try otp.testing.snapshot(n, c.pid);
+        if (view.delayed != 0 or view.now_ms.? != budget - view.fault_remaining or try SinkSrv.call(n, c.pid, .count, 2000) != view.now_ms.?) return error.MissingDelivery;
+        try cluster.connect(0, 1);
+        try bench.run("faults.partition_heal", &cluster, partition, 1);
+    }
+};
+
 const ClockBench = struct {
     node: *Node,
     pid: Pid,
@@ -1132,6 +1168,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--harness")) return HarnessBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--clock")) return ClockBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--faults")) return FaultBench.run(&bench, alloc, io);
     }
     var encbuf = otp.edf.Buffer.init(alloc);
     defer encbuf.deinit();

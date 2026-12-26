@@ -589,6 +589,39 @@ manual time. Do not block the only driver collecting a pending request.
 External synchronous call timeouts, network deadlines, metrics and OS sleeps
 remain real. Run `zig build bench -- --clock` to measure clock operations.
 
+### Injecting faults
+
+`otp.testing.Cluster` enables fault injection. For a standalone test node,
+set `.test_faults = true` explicitly. Use a non-scheduler driver thread.
+For a receiver with manual time, the following delays its next two casts:
+
+```zig
+try otp.testing.inject(receiver, .{
+    .target = pid, .kind = .cast, .action = .{ .delay_ms = 25 }, .remaining = 2,
+});
+// Submit casts and confirm arrival before advancing a remote receiver.
+const view = try otp.testing.snapshot(receiver, pid);
+try std.testing.expectEqual(2, view.delayed);
+try receiver.advanceClock(25);
+try otp.testing.inject(receiver, null); // disarm future interception
+```
+
+One rule per node matches `.send` or `.cast` at local mailbox admission,
+including incoming remote messages. `.action = .drop` simulates silent loss:
+the sender sees acceptance, and the receiver counts a drop. `remaining`
+defaults to one. `snapshot` reports `fault_remaining` and `delayed`. Up to
+256 delayed messages share the node's timer heap. Replacing a rule leaves
+already delayed messages intact. Calls and control traffic are not intercepted.
+
+- `try cluster.partition(0, 1)` closes and fences the direct link in both
+  directions. `try cluster.heal(0, 1)` removes the fences and reconnects.
+- `try otp.testing.crash(node, pid, 1000)` kills a local actor and waits for exit.
+- `const next = try otp.testing.restart(node, sup, child, 1000)` kills a
+  uniquely identified child and waits for its supervisor to replace it.
+  Temporary children are not forced to restart. A timeout does not undo a kill.
+
+Run `zig build bench -- --faults` for injection and link recovery measurements.
+
 ## Benchmarks
 
 ```
@@ -884,7 +917,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 - **v0.6.0 implemented:** diagnostics and observability.
 - **v0.7.0 implemented:** typed migration, safe purge, local release plans,
   mixed-version service tests and host loader leases.
-- **v0.8.0 in progress:** multi-node fixtures and manual scheduler time; fault injection next.
+- **v0.8.0 in progress:** multi-node fixtures, manual scheduler time and fault
+  injection; seeded lifecycle, fuzz and soak testing next.
 - **v0.9.0–v1.0.0:**
   ecosystem tools, performance tuning and API/wire stabilization.
 
