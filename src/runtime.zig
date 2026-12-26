@@ -52,6 +52,39 @@ pub const BehaviorKind = enum {
     }
 };
 
+pub const Migration = struct {
+    from: u64,
+    to: u64,
+    extra: []const u8 = "",
+};
+
+/// Prepared state is privately owned until commit. Neither finalizer can fail.
+pub const Prepared = struct {
+    data: *anyopaque,
+    finish: *const fn (*anyopaque, bool) void,
+};
+
+pub fn stageState(comptime Impl: type, alloc: Allocator, live: *Impl.State, candidate: Impl.State) !Prepared {
+    const Stage = struct {
+        allocator: Allocator,
+        target: *Impl.State,
+        value: Impl.State,
+        fn finish(raw: *anyopaque, commit: bool) void {
+            const staged: *@This() = @ptrCast(@alignCast(raw));
+            if (commit) std.mem.swap(Impl.State, staged.target, &staged.value);
+            if (@hasDecl(Impl, "deinit")) Impl.deinit(&staged.value, staged.allocator);
+            staged.allocator.destroy(staged);
+        }
+    };
+    const stage = alloc.create(Stage) catch |err| {
+        var discarded = candidate;
+        if (@hasDecl(Impl, "deinit")) Impl.deinit(&discarded, alloc);
+        return err;
+    };
+    stage.* = .{ .allocator = alloc, .target = live, .value = candidate };
+    return .{ .data = stage, .finish = Stage.finish };
+}
+
 pub const Behavior = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -66,6 +99,7 @@ pub const Behavior = struct {
         handle_timeout: ?*const fn (ctx: *anyopaque, p: *Proc) anyerror!void = null,
         terminate: *const fn (ctx: *anyopaque, p: *Proc, reason: ExitReason) void,
         destroy: ?*const fn (ctx: *anyopaque, alloc: Allocator) void = null,
+        prepare_change: ?*const fn (*anyopaque, Migration) anyerror!Prepared = null,
         /// Optional sys debug protocol handler (see `sys.zig`). When null,
         /// runtime dispatches recognized sys requests generically and falls
         /// back to `handle` for legacy `.system` payloads (hotload).
@@ -80,6 +114,10 @@ const ProcState = enum { runnable, running, waiting_mailbox, waiting_select, wai
 
 threadlocal var current_proc: ?*Proc = null;
 threadlocal var current_scheduler: ?*Node = null;
+
+pub fn inScheduler() bool {
+    return current_scheduler != null;
+}
 
 pub fn currentProc() ?*Proc {
     return current_proc;
@@ -435,6 +473,7 @@ pub const Proc = struct {
     stop_requested: bool = false,
     stop_reason: ExitReason = .{},
     exit_reason: ExitReason = .{},
+    behavior_version: u64 = 1,
     /// When true, normal mailbox messages stay queued; only control messages
     /// (`.system`, `.stop`, untrappable abnormal exit) are processed.
     suspended: bool = false,

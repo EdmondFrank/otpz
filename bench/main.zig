@@ -718,6 +718,69 @@ const DumpBench = struct {
     }
 };
 
+const UpgradeBench = struct {
+    node: *Node,
+    ids: []const Pid,
+    const Migration = otp.runtime.Migration;
+    const up = Migration{ .from = 1, .to = 2 };
+    const down = Migration{ .from = 2, .to = 1 };
+    const Server = gen_server.Server(struct {
+        pub const State = Sink.State;
+        pub const Request = Sink.Request;
+        pub const Reply = Sink.Reply;
+        pub const init = Sink.init;
+        pub const handle_call = Sink.handle_call;
+        pub fn code_change(_: Allocator, m: Migration, old: *const State) !State {
+            if (old.n != m.from - 1) return error.BadState;
+            return .{ .n = m.to - 1 };
+        }
+    });
+    const Machine = otp.gen_statem.Machine(struct {
+        pub const State = u64;
+        pub const StateName = enum { ready };
+        pub const initial_state: StateName = .ready;
+        pub const Request = Sink.Request;
+        pub const Reply = u64;
+        pub fn init(_: Allocator, _: void) !State {
+            return 1;
+        }
+        pub fn handle_event(_: StateName, s: *State, _: *otp.gen_statem.Context, _: otp.gen_statem.Event(@This())) !otp.gen_statem.Action(StateName, Reply) {
+            return .{ .reply = s.* };
+        }
+        pub fn code_change(_: Allocator, m: Migration, _: StateName, old: *const State) !State {
+            if (old.* != m.from) return error.BadState;
+            if (m.extra.len != 0) return error.Refused;
+            return m.to;
+        }
+    });
+    fn cycle(c: *const UpgradeBench) anyerror!void {
+        try otp.hotload.changeCode(c.node, c.ids, up);
+        try otp.hotload.changeCode(c.node, c.ids, down);
+    }
+    fn rollback(c: *const UpgradeBench) anyerror!void {
+        otp.hotload.changeCode(c.node, c.ids, .{ .from = 1, .to = 2, .extra = "fail" }) catch |err| {
+            if (err == error.Refused) return;
+            return err;
+        };
+        return error.UnexpectedCommit;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "upgrade-bench", .{ .log_sink = .none });
+        defer n.deinit();
+        const ids = [_]Pid{ try Server.start(n, {}, .{}), try Machine.start(n, {}, .{}) };
+        _ = try Server.call(n, ids[0], .count, 2000);
+        _ = try Machine.call(n, ids[1], .count, 2000);
+        var c = UpgradeBench{ .node = n, .ids = ids[0..1] };
+        try bench.run("upgrade.server.roundtrip", &c, cycle, 1);
+        c.ids = ids[1..];
+        try bench.run("upgrade.statem.roundtrip", &c, cycle, 1);
+        c.ids = &ids;
+        try bench.run("upgrade.batch.roundtrip", &c, cycle, 1);
+        try bench.run("upgrade.rollback", &c, rollback, 1);
+        if (try Server.call(n, ids[0], .count, 2000) != 0 or try Machine.call(n, ids[1], .count, 2000) != 1) return error.BadState;
+    }
+};
+
 const TraceBench = struct {
     node: *Node,
     pid: Pid,
@@ -895,6 +958,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);

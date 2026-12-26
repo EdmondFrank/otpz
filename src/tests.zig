@@ -7706,3 +7706,191 @@ test "crash dumps: read-only observer bounds and CLI route" {
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("/api/crashes", try @import("diag.zig").path(&buf, &.{"crashes"}));
 }
+
+const OwnedMigration = struct {
+    pub const State = []u8;
+    pub const Args = u8;
+    pub const Request = enum { read, nested };
+    pub const Reply = u8;
+    pub const Msg = u8;
+    pub fn init(a: std.mem.Allocator, value: Args) !State {
+        return a.dupe(u8, &.{value});
+    }
+    pub fn deinit(s: *State, a: std.mem.Allocator) void {
+        a.free(s.*);
+    }
+    pub fn handle_call(s: *State, ctx: *gen_server.Context, _: Pid, _: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        if (req == .nested) try std.testing.expectError(error.WouldBlock, hotload.changeCode(ctx.node, &.{}, migration_up));
+        return .{ .reply = s.*[0] };
+    }
+    pub fn handle_cast(s: *State, _: *gen_server.Context, n: Msg) !gen_server.CastAction {
+        s.*[0] += n;
+        return .ok;
+    }
+    pub fn code_change(a: std.mem.Allocator, m: runtime.Migration, old: *const State) !State {
+        if (old.*[0] == 99) return error.Refused;
+        if (m.to == 2 and !std.mem.eql(u8, m.extra, "double")) return error.BadExtra;
+        return init(a, if (m.to == 2) old.*[0] * 2 else old.*[0] / 2);
+    }
+};
+const OwnedSrv = gen_server.Server(OwnedMigration);
+const migration_up = runtime.Migration{ .from = 1, .to = 2, .extra = "double" };
+const migration_down = runtime.Migration{ .from = 2, .to = 1 };
+
+fn checkMigrationStatus(n: *Node, p: Pid, version: u64, suspended: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const status = try sys.getStatus(n, p, 1000, arena.allocator());
+    try std.testing.expectEqual(version, status.behavior_version);
+    try std.testing.expectEqual(suspended, status.suspended);
+}
+
+test "hotload: owned rollback, preserved suspension and queued caller across commit" {
+    const n = try makeTestNode(std.testing.allocator, "owned-change");
+    defer n.deinit();
+    const p = try OwnedSrv.start(n, 7, .{ .name = "owned" });
+    const bad = try OwnedSrv.start(n, 99, .{});
+    try std.testing.expectEqual(7, try OwnedSrv.call(n, p, .nested, 1000));
+    try std.testing.expectEqual(99, try OwnedSrv.call(n, bad, .read, 1000));
+    try sys.@"suspend"(n, p, 1000);
+    try std.testing.expectError(error.Refused, hotload.changeCode(n, &.{ p, bad }, migration_up));
+    try checkMigrationStatus(n, p, 1, true);
+    try checkMigrationStatus(n, bad, 1, false);
+    try sys.@"resume"(n, p, 1000);
+    try std.testing.expectEqual(7, try OwnedSrv.call(n, p, .read, 1000));
+    try sys.@"suspend"(n, p, 1000);
+    try std.testing.expect(OwnedSrv.cast(n, p, 4));
+    var pending = try otp.rpc.request(n, n.id, "owned", OwnedMigration.Request.read, u8, 3000);
+    defer pending.deinit();
+    try hotload.changeCode(n, &.{p}, migration_up);
+    try checkMigrationStatus(n, p, 2, true);
+    try std.testing.expect(!pending.ready());
+    try sys.@"resume"(n, p, 1000);
+    try std.testing.expectEqual(18, try pending.collect(std.testing.allocator));
+    try hotload.changeCode(n, &.{p}, migration_down);
+    try std.testing.expectEqual(9, try OwnedSrv.call(n, p, .read, 1000));
+}
+
+test "hotload: invalid batches and preflight errors leave state untouched" {
+    const n = try makeTestNode(std.testing.allocator, "change-errors");
+    defer n.deinit();
+    const p = try OwnedSrv.start(n, 3, .{});
+    const other = try CounterSrv.start(n, .{}, .{});
+    try checkMigrationStatus(n, p, 1, false);
+    const change = hotload.changeCode;
+    const fails = std.testing.expectError;
+    const large: [hotload.max_change_targets + 1]Pid = @splat(p);
+    try fails(error.InvalidBatch, change(n, &.{}, migration_up));
+    try fails(error.InvalidBatch, change(n, &large, migration_up));
+    try fails(error.DuplicateTarget, change(n, large[1..], migration_up));
+    try fails(error.InvalidVersion, change(n, &.{p}, .{ .from = 0, .to = 1 }));
+    try fails(error.InvalidVersion, change(n, &.{p}, .{ .from = 1, .to = 0 }));
+    try fails(error.InvalidVersion, change(n, &.{p}, .{ .from = 1, .to = 1 }));
+    try fails(error.VersionMismatch, change(n, &.{p}, migration_down));
+    try fails(error.Unsupported, change(n, &.{ p, other }, migration_up));
+    var remote_pid = p;
+    remote_pid.node ^= 1;
+    try fails(error.NoProcess, change(n, &.{remote_pid}, migration_up));
+    n.stop(other, ExitReason.shutdown);
+    waitDead(n, other);
+    try fails(error.NoProcess, change(n, &.{ p, other }, migration_up));
+    try std.testing.expectEqual(3, try OwnedSrv.call(n, p, .read, 1000));
+    try checkMigrationStatus(n, p, 1, false);
+}
+
+fn stageOwned(a: std.mem.Allocator) !void {
+    var live = try OwnedMigration.init(a, 5);
+    defer OwnedMigration.deinit(&live, a);
+    errdefer std.debug.assert(live[0] == 5);
+    const candidate = try OwnedMigration.code_change(a, migration_up, &live);
+    const prepared = try runtime.stageState(OwnedMigration, a, &live, candidate);
+    prepared.finish(prepared.data, true);
+    try std.testing.expectEqual(10, live[0]);
+}
+test "hotload: owned candidate cleanup at every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, stageOwned, .{});
+}
+
+const TimedMigration = struct {
+    pub const StateName = enum { idle, armed };
+    pub const initial_state: StateName = .idle;
+    pub const State = u32;
+    pub const Request = enum { arm, read };
+    pub const Reply = u32;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return 0;
+    }
+    pub fn handle_event(name: StateName, s: *State, _: *gen_statem.Context, e: gen_statem.Event(@This())) !gen_statem.Action(StateName, Reply) {
+        switch (e) {
+            .call => |c| switch (c.request) {
+                .arm => return .{ .state = .armed, .state_timeout_ms = 100, .reply = 0 },
+                .read => return .{ .reply = if (name == .armed) s.* else 0 },
+            },
+            .state_timeout => s.* += 1,
+            else => {},
+        }
+        return .{};
+    }
+    pub fn code_change(_: std.mem.Allocator, _: runtime.Migration, name: StateName, old: *const State) !State {
+        if (name != .armed or old.* != 0) return error.NotArmed;
+        return 10;
+    }
+};
+test "hotload: mixed batch preserves active state and pending state timeout" {
+    const n = try makeTestNode(std.testing.allocator, "change-timer");
+    defer n.deinit();
+    const M = gen_statem.Machine(TimedMigration);
+    const p = try OwnedSrv.start(n, 4, .{});
+    const m = try M.start(n, {}, .{});
+    try checkMigrationStatus(n, p, 1, false);
+    _ = try M.call(n, m, .arm, 1000);
+    try sys.@"suspend"(n, m, 1000);
+    try hotload.changeCode(n, &.{ p, m }, migration_up);
+    try checkMigrationStatus(n, m, 2, true);
+    try checkMigrationStatus(n, p, 2, false);
+    try std.testing.expectEqual(8, try OwnedSrv.call(n, p, .read, 1000));
+    try sys.@"resume"(n, m, 1000);
+    for (0..1000) |_| {
+        const value = try M.call(n, m, .read, 1000);
+        if (value == 11) return;
+        try std.testing.expectEqual(10, value);
+        sleepMs(1);
+    }
+    return error.Timeout;
+}
+
+test "hotload: yielded actor and scheduler reentry cannot migrate" {
+    const Busy = struct {
+        pub const State = SlowWorker.State;
+        pub const Args = SlowWorker.Args;
+        pub const Request = SlowWorker.Request;
+        pub const Reply = SlowWorker.Reply;
+        pub const Msg = SlowWorker.Msg;
+        pub const init = SlowWorker.init;
+        pub const handle_call = SlowWorker.handle_call;
+        pub fn handle_cast(s: *State, ctx: *gen_server.Context, _: Msg) !gen_server.CastAction {
+            s.shared.started.store(true, .release);
+            while (s.shared.started.load(.acquire)) runtime.yield(ctx.node);
+            return .ok;
+        }
+        pub fn code_change(_: std.mem.Allocator, _: runtime.Migration, _: *const State) !State {
+            return error.Unsafe;
+        }
+        fn reenter(n: *Node, _: *anyopaque) void {
+            std.testing.expectError(error.WouldBlock, hotload.changeCode(n, &.{}, migration_up)) catch unreachable;
+        }
+    };
+    const n = try makeTestNode(std.testing.allocator, "change-busy");
+    defer n.deinit();
+    var shared = SlowWorker.Shared{};
+    n.runOnScheduler(Busy.reenter, &shared);
+    const B = gen_server.Server(Busy);
+    const p = try B.start(n, .{ .shared = &shared }, .{});
+    try std.testing.expect(B.cast(n, p, .{ .work_ms = 0 }));
+    defer shared.started.store(false, .release);
+    for (0..1000) |_| {
+        if (shared.started.load(.acquire)) break;
+        sleepMs(1);
+    } else return error.Timeout;
+    try std.testing.expectError(error.ProcessBusy, hotload.changeCode(n, &.{p}, migration_up));
+}

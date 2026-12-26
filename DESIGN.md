@@ -135,6 +135,29 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Typed migration boundary
+
+`hotload.changeCode` rejects scheduler callers, including inspection callbacks
+that have no current actor. One scheduler turn validates 1–256 distinct local
+PIDs, hooks and source versions before suspending any participant. Only
+`waiting_mailbox` is safe: a yielded callback can retain a pointer into live
+state. Duplicate checks are quadratic but bounded. Larger batches require
+separate transactions, with no atomicity across them.
+
+Each adapter stages a new value of the same compiled Zig type. Allocation
+failure destroys the unstaged candidate; preparation failure unwinds earlier
+candidates in reverse order. After all preparations succeed, infallible swaps,
+old-state cleanup and version updates finish before mailbox dispatch resumes.
+Prior suspension flags are restored on both paths. State-machine names and
+timer tokens stay outside the swap. The EDF registry and purge rules are
+independent of these per-process versions.
+
+Atomicity is relative to scheduler dispatch, not independent reads spanning
+multiple turns. Hooks and destructors must be short, nonblocking and
+non-reentrant. Zig const pointers do not guarantee deep immutability; sharing
+owned buffers without independent lifetime management, external side effects
+and native panics are outside the rollback guarantee.
+
 ## Crash snapshot boundary
 
 A node preallocates a bounded ring when enabled. `finishProc` copies only

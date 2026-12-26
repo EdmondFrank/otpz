@@ -126,6 +126,7 @@ pub fn Machine(comptime Impl: type) type {
             .terminate = terminateFn,
             .destroy = destroyFn,
             .handle_system = handleSystemFn,
+            .prepare_change = if (@hasDecl(Impl, "code_change")) prepareChange else null,
         };
 
         /// Spawn a new state machine process.
@@ -329,6 +330,13 @@ pub fn Machine(comptime Impl: type) type {
             if (self.initialized and @hasDecl(Impl, "terminate")) {
                 Impl.terminate(self.state_name, &self.data, reason);
             }
+        }
+
+        fn prepareChange(raw: *anyopaque, change: runtime.Migration) anyerror!runtime.Prepared {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (!self.initialized) return error.ProcessBusy;
+            const next = try Impl.code_change(self.alloc, change, self.state_name, @as(*const State, &self.data));
+            return runtime.stageState(Impl, self.alloc, &self.data, next);
         }
 
         fn destroyFn(ctx_ptr: *anyopaque, alloc: Allocator) void {

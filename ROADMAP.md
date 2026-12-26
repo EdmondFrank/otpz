@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.7.0 — hot upgrades & release management.** The four v0.3.0 phases
+**In progress: v0.7.0 — hot upgrades & release management.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -363,11 +363,13 @@ unattended election and recovery after coordinator loss.
 
 ### v0.7.0 — Hot upgrades & release management
 
-Combine the existing two-version registry and `sys` suspension with `code_change`
-for `gen_server` and `gen_statem`. Specify state ownership, purge rules and
-rollback on migration failure. Order declarative upgrade/downgrade plans by
-application dependencies. Test mixed-version rolling upgrades; keep native
-loading pluggable. See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
+1. [x] Typed `gen_server` and `gen_statem` state migration: bounded local
+   `code_change` batches, ownership, suspension preservation and rollback.
+2. [ ] Define registry lifecycle and safe purge rules for referenced versions.
+3. [ ] Order declarative upgrade/downgrade plans by application dependencies.
+4. [ ] Exercise mixed-version rolling upgrades and pluggable native loading.
+
+See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
 ### v0.8.0 — Testing & fault injection
 

@@ -198,6 +198,7 @@ pub fn Server(comptime Impl: type) type {
             .terminate = terminateFn,
             .destroy = destroyFn,
             .handle_system = handleSystemFn,
+            .prepare_change = if (@hasDecl(Impl, "code_change")) prepareChange else null,
         };
 
         /// Spawn a new server process.
@@ -253,6 +254,13 @@ pub fn Server(comptime Impl: type) type {
                 self.state = try Impl.init(self.alloc, self.args);
             }
             self.initialized = true;
+        }
+
+        fn prepareChange(raw: *anyopaque, change: runtime.Migration) anyerror!runtime.Prepared {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (!self.initialized) return error.ProcessBusy;
+            const next = try Impl.code_change(self.alloc, change, @as(*const State, &self.state));
+            return runtime.stageState(Impl, self.alloc, &self.state, next);
         }
 
         fn destroyFn(ctx_ptr: *anyopaque, alloc: Allocator) void {

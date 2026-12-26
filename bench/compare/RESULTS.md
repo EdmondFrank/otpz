@@ -377,3 +377,23 @@ state-machine dispatch and transition hook add no measurable overhead over
 plain `gen_server` casts. `sys.get_state`/`sys.get_status` each cost a
 synchronous `.system` round-trip plus EDF encode/decode; `sys.trace+log`
 includes lazily allocating and freeing the 256-entry trace ring per iteration.
+
+## v0.7.0 Phase 1 — typed migration
+
+macOS arm64, Zig 0.17.0. Three calibrated `--upgrade` runs after warmup;
+medians include scheduler handoff and staging for small scalar states.
+
+| Operation | ns/op |
+| --- | ---: |
+| Server 1 → 2 → 1 | 3,814.2 |
+| State machine 1 → 2 → 1 | 3,869.0 |
+| Mixed pair 1 → 2 → 1 | 4,062.7 |
+| One failed batch, second target refuses | 1,998.3 |
+
+Hooks check incoming values; the harness checks the refusal and final state.
+These are idle actors, not native loading or production-sized state copies.
+Four-handler synchronous dispatch measured 3,745.4 ns/op (three-run median;
+previous 3,804.4). Short 100k local ping runs varied sharply, including
+12.70M/s against a prior 40.10M/s. Five alternating million-message runs
+against a fresh build of `87ef753` gave medians of 36.79M/s baseline and
+37.00M/s current. No repeatable slowdown in this comparison.

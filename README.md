@@ -393,6 +393,47 @@ submission. Request handles are single-owner: do not copy or concurrently use
 them. Collect or deinit before node teardown. Free owned single replies with
 `otp.edf.deinit`. Cancellation and timeout never roll back remote work.
 
+## Typed behaviour migration
+
+From a management thread, migrate up to 256 distinct local actors together:
+
+```zig
+try otp.hotload.changeCode(node, &.{ server_pid, machine_pid }, .{
+    .from = 1, .to = 2, .extra = "v2",
+});
+```
+
+Implement the appropriate hook inside each behaviour. For example, for
+`State` with a single integer `count` field and a reversible scale change:
+
+```zig
+// gen_server
+pub fn code_change(_: std.mem.Allocator, m: otp.runtime.Migration, old: *const State) !State {
+    if (m.from == 1 and m.to == 2) return .{ .count = try std.math.mul(u64, old.count, 2) };
+    if (m.from == 2 and m.to == 1 and old.count % 2 == 0) return .{ .count = old.count / 2 };
+    return error.UnsupportedVersion;
+}
+
+// gen_statem (in a separate implementation with a .ready state)
+pub fn code_change(_: std.mem.Allocator, m: otp.runtime.Migration, name: StateName, old: *const State) !State {
+    if (name != .ready or m.from != 1 or m.to != 2) return error.UnsupportedVersion;
+    return old.*; // Only for independently copyable data.
+}
+```
+
+`sys.getStatus` reports `behavior_version` (initially 1). Both versions must
+be nonzero and different. All targets must match `from`, implement the hook
+and be parked at a mailbox boundary. Retry `ProcessBusy` after quiescing work.
+Existing suspension, queued messages, state names and timers are preserved.
+A downgrade is another explicit change, not a saved snapshot.
+
+Hooks run on the scheduler: never block, yield, reenter the runtime or cause
+external side effects. Treat `extra` as borrowed and old data as deeply
+read-only. Return independently owned state; clean up partial work on error.
+On failure no version or state changes; `deinit` releases prepared candidates
+on rollback or replaced states on success. This does not load native code.
+Benchmark with `zig build bench -- --upgrade`.
+
 ## Hot code loading
 
 `hotload.module(Impl)` erases a typed module (State/Args/Request/Msg/Reply) into

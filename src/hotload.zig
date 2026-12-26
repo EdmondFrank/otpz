@@ -547,3 +547,64 @@ pub fn module(comptime Impl: type) type {
         }
     };
 }
+
+pub const max_change_targets = 256;
+const ChangeTarget = struct { proc: *runtime.Proc, suspended: bool, prepared: ?runtime.Prepared = null };
+const ChangeBatch = struct {
+    ids: []const Pid,
+    targets: []ChangeTarget,
+    change: runtime.Migration,
+    result: anyerror!void = {},
+
+    fn run(node: *Node, raw: *anyopaque) void {
+        const batch: *ChangeBatch = @ptrCast(@alignCast(raw));
+        batch.result = batch.apply(node);
+    }
+    fn apply(batch: *ChangeBatch, node: *Node) !void {
+        if (node.shutting_down.load(.acquire)) return error.ShuttingDown;
+        for (batch.ids, batch.targets, 0..) |id, *target, i| {
+            const proc = node.lookupProc(id) orelse return error.NoProcess;
+            for (batch.targets[0..i]) |other| if (other.proc == proc) return error.DuplicateTarget;
+            if (proc.behavior.vtable.prepare_change == null) return error.Unsupported;
+            if (proc.behavior_version != batch.change.from) return error.VersionMismatch;
+            // A yielded callback may still hold pointers into live state.
+            if (proc.state != .waiting_mailbox) return error.ProcessBusy;
+            target.* = .{ .proc = proc, .suspended = proc.suspended };
+        }
+        for (batch.targets) |target| target.proc.suspended = true;
+        defer for (batch.targets) |target| {
+            target.proc.suspended = target.suspended;
+        };
+        errdefer {
+            var i = batch.targets.len;
+            while (i > 0) {
+                i -= 1;
+                if (batch.targets[i].prepared) |candidate| candidate.finish(candidate.data, false);
+            }
+        }
+        for (batch.targets) |*target| {
+            const b = target.proc.behavior;
+            target.prepared = try b.vtable.prepare_change.?(b.ctx, batch.change);
+        }
+        for (batch.targets) |target| {
+            const candidate = target.prepared.?;
+            candidate.finish(candidate.data, true);
+            target.proc.behavior_version = batch.change.to;
+        }
+    }
+};
+
+/// Migrate typed behaviour state in one scheduler turn. This does not swap
+/// native code or change the independently versioned EDF module registry.
+/// Call from outside the scheduler. Hooks must not yield or mutate old state.
+pub fn changeCode(node: *Node, ids: []const Pid, change: runtime.Migration) !void {
+    if (runtime.inScheduler()) return error.WouldBlock;
+    if (node.shutting_down.load(.acquire)) return error.ShuttingDown;
+    if (ids.len == 0 or ids.len > max_change_targets) return error.InvalidBatch;
+    if (change.from == 0 or change.to == 0 or change.from == change.to) return error.InvalidVersion;
+    const targets = try node.alloc.alloc(ChangeTarget, ids.len);
+    defer node.alloc.free(targets);
+    var batch = ChangeBatch{ .ids = ids, .targets = targets, .change = change };
+    node.runOnScheduler(ChangeBatch.run, &batch);
+    return batch.result;
+}
