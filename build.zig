@@ -35,6 +35,17 @@ pub fn build(b: *std.Build) void {
     const demo = b.addExecutable(.{ .name = "otpz-demo", .root_module = demo_mod });
     b.installArtifact(demo);
 
+    const diag = b.addExecutable(.{ .name = "otpz-diag", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/diag.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    b.installArtifact(diag);
+    const run_diag = b.addRunArtifact(diag);
+    run_diag.addPassthruArgs();
+    b.step("diag", "Read diagnostics from a loopback observer").dependOn(&run_diag.step);
+
     const run_cmd = b.addRunArtifact(demo);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

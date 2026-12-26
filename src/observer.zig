@@ -391,6 +391,17 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
             const list = try inspect.processList(self.node, arena, filter);
             return respondJson(req, arena, list, .ok);
         }
+        if (std.mem.eql(u8, path, "/api/trace")) {
+            const trace_api = @import("sys.zig");
+            const pid = parsePid(self.node, getParam(params, "pid") orelse "") orelse return respondError(req, arena, .bad_request, "invalid pid");
+            const limit = std.fmt.parseInt(usize, getParam(params, "limit") orelse "64", 10) catch return respondError(req, arena, .bad_request, "invalid limit");
+            const view = trace_api.traceSnapshot(self.node, pid, limit, arena) catch |err| switch (err) {
+                error.NoProcess => return respondError(req, arena, .not_found, "process not found"),
+                error.InvalidLimit => return respondError(req, arena, .bad_request, "invalid limit"),
+                else => return err,
+            };
+            return respondJson(req, arena, view, .ok);
+        }
         if (std.mem.eql(u8, path, "/api/process")) {
             const pid_text = getParam(params, "pid") orelse
                 return respondError(req, arena, .bad_request, "missing pid");

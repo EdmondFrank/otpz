@@ -356,8 +356,9 @@ unattended election and recovery after coordinator loss.
   redaction and supervisor/application failure reports. See `zig build bench -- --logging`.
 - **Phase 2 (complete):** extended inspect and observer snapshots with
   scheduler load, mailbox pressure, arena retention, histograms and Prometheus export.
-- **Phase 3 (next):** bounded message tracing and diagnostics CLI.
-- **Phase 4:** bounded, redacted crash dumps and integration checks.
+- **Phase 3 (complete):** bounded kind/sender tracing, metadata-only observer
+  snapshots and read-only `otpz-diag` CLI.
+- **Phase 4 (next):** bounded, redacted crash dumps and integration checks.
 
 ### v0.7.0 — Hot upgrades & release management
 

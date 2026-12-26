@@ -1,5 +1,15 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.6.0 tracing (otpz only)
+
+`zig build bench -- --trace`, Zig 0.17.0 ReleaseFast, macOS arm64. Three-run
+medians: synchronous call **3.673 µs** disabled, **3.657 µs** filtered out,
+**3.697 µs** recorded. Copying 64 metadata entries took **1.939 µs** including
+scheduler handoff and allocation, excluding HTTP. Four-handler dispatch was
+3.783 → 3.799 µs. Short local ping fell from 41.95M to 38.44M/s; five alternating
+one-million-message runs comparing `8a9a448` to this change gave 38.49M →
+37.36M/s (about 3% lower). These smoke measurements do not establish causality.
+
 ## v0.6.0 runtime metrics (otpz only)
 
 `zig build bench -- --metrics`, ReleaseFast, Zig 0.17.0, macOS arm64. Three-run

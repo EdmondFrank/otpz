@@ -3234,6 +3234,13 @@ test "observer: read endpoints, params, manage plane and app stop" {
     try std.testing.expect(std.mem.find(u8, plist, "api_counter") != null);
     try std.testing.expect(std.mem.find(u8, plist, "\"truncated\":false") != null);
 
+    const trace_response = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "GET /api/trace?pid={s}&limit=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{pid_text}));
+    defer ta.free(trace_response);
+    try std.testing.expect(std.mem.startsWith(u8, trace_response, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, trace_response, "\"events\"") != null);
+    const bad_trace = try httpRequest(ta, addr, "GET /api/trace?pid=1&limit=257 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(bad_trace);
+    try std.testing.expect(std.mem.startsWith(u8, bad_trace, "HTTP/1.1 400"));
     const one = try httpRequest(ta, addr, try std.fmt.bufPrint(&req_buf, "GET /api/process?pid={s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{pid_text}));
     defer ta.free(one);
     try std.testing.expect(std.mem.startsWith(u8, one, "HTTP/1.1 200"));
@@ -7578,4 +7585,54 @@ test "metrics: stable series, mailbox pressure and idle accounting" {
     try std.testing.expectEqual(0, after.pressure.mailbox_full);
     try std.testing.expect(after.pressure.scheduler_busy_ns >= full.pressure.scheduler_busy_ns);
     try std.testing.expect(after.sync_call_latency.count >= 1);
+}
+
+test "trace: filtered capture wraps, snapshots do not trace themselves, reset and disable" {
+    const a = std.testing.allocator;
+    const node = try makeTestNode(a, "trace-filter");
+    defer node.deinit();
+    const pid = try CounterSrv.start(node, .{}, .{});
+    const api = otp.sys;
+    try std.testing.expectError(error.InvalidLimit, api.configureTrace(node, pid, .{ .limit = 0 }));
+    try std.testing.expectError(error.InvalidLimit, api.configureTrace(node, pid, .{ .limit = 257 }));
+    try std.testing.expectError(error.NoProcess, api.configureTrace(node, Pid.zero, .{}));
+    try api.configureTrace(node, pid, .{ .kind = .call, .limit = 3, .from = runtime.currentPid(node) });
+    for (0..7) |_| {
+        try std.testing.expect(CounterSrv.cast(node, pid, .reset));
+        _ = try CounterSrv.call(node, pid, .get, 1000);
+    }
+    const view = try api.traceSnapshot(node, pid, 2, a);
+    defer a.free(view.events);
+    try std.testing.expectEqual(2, view.events.len);
+    try std.testing.expectEqual(6, view.events[0].seq);
+    try std.testing.expectEqual(7, view.events[1].seq);
+    try std.testing.expectEqual(.call, view.events[1].kind);
+    const all = try api.traceSnapshot(node, pid, 256, a);
+    defer a.free(all.events);
+    try std.testing.expectEqual(3, all.events.len);
+    try std.testing.expectEqual(5, all.events[0].seq);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const log = try api.getLog(node, pid, 1000, arena.allocator());
+    try std.testing.expectEqual(5, log[0].seq);
+    try api.configureTrace(node, pid, .{ .from = pid, .limit = 1 });
+    _ = try CounterSrv.call(node, pid, .get, 1000);
+    const none = try api.traceSnapshot(node, pid, 1, a);
+    defer a.free(none.events);
+    try std.testing.expectEqual(0, none.events.len);
+    try api.configureTrace(node, pid, null);
+    try std.testing.expect(!(try api.traceSnapshot(node, pid, 0, a)).enabled);
+    try std.testing.expectEqual(7, view.events[1].seq);
+    node.kill(pid);
+    try std.testing.expect(runtime.waitDead(node, pid, 1000));
+    try std.testing.expectError(error.NoProcess, api.traceSnapshot(node, pid, 1, a));
+}
+
+test "diagnostics: fixed routes, invalid limits and path injection" {
+    const diag = @import("diag.zig");
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("/api/trace?pid=42&limit=64", try diag.path(&buf, &.{ "trace", "42" }));
+    try std.testing.expectError(error.InvalidLimit, diag.path(&buf, &.{ "trace", "42", "257" }));
+    try std.testing.expectError(error.InvalidArguments, diag.path(&buf, &.{ "kill", "42" }));
+    try std.testing.expectError(error.InvalidCharacter, diag.path(&buf, &.{ "process", "42&x" }));
 }

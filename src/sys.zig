@@ -94,7 +94,14 @@ const TraceEntry = struct {
     }
 };
 
+pub const TraceFilter = struct {
+    kind: ?TraceKind = null,
+    from: ?Pid = null,
+    limit: usize = trace_capacity,
+};
+
 pub const TraceRing = struct {
+    filter: TraceFilter = .{},
     entries: [trace_capacity]TraceEntry = undefined,
     head: usize = 0,
     len: usize = 0,
@@ -131,6 +138,8 @@ fn nowMs(io: std.Io) i64 {
 /// tracing is disabled).
 pub fn appendTrace(p: *Proc, kind: TraceKind, from: Pid, ref: Ref, detail: []const u8) void {
     const ring = p.trace_ring orelse return;
+    if (ring.filter.kind) |k| if (k != kind) return;
+    if (ring.filter.from) |pid| if (!pid.eql(from)) return;
     const e = &ring.entries[ring.head];
     e.seq = ring.next_seq;
     ring.next_seq += 1;
@@ -141,8 +150,8 @@ pub fn appendTrace(p: *Proc, kind: TraceKind, from: Pid, ref: Ref, detail: []con
     const n = @min(detail.len, detail_cap);
     if (n > 0) @memcpy(e.detail_buf[0..n], detail[0..n]);
     e.detail_len = @intCast(n);
-    ring.head = (ring.head + 1) % trace_capacity;
-    if (ring.len < trace_capacity) ring.len += 1;
+    ring.head = (ring.head + 1) % ring.filter.limit;
+    if (ring.len < ring.filter.limit) ring.len += 1;
 }
 
 pub fn recordTransition(p: *Proc, old: []const u8, new: []const u8) void {
@@ -316,10 +325,10 @@ fn statusOf(hooks: Hooks, p: *Proc) Status {
 fn encodeLog(p: *Proc, arena: Allocator) ![]u8 {
     var events: std.ArrayList(TraceEvent) = .empty;
     if (p.trace_ring) |ring| {
-        const start = if (ring.len < trace_capacity) 0 else ring.head;
+        const start = if (ring.len < ring.filter.limit) 0 else ring.head;
         var i: usize = 0;
         while (i < ring.len) : (i += 1) {
-            const e = &ring.entries[(start + i) % trace_capacity];
+            const e = &ring.entries[(start + i) % ring.filter.limit];
             try events.append(arena, .{
                 .seq = e.seq,
                 .timestamp_ms = e.timestamp_ms,
@@ -405,4 +414,70 @@ pub fn getLog(node: *Node, pid: Pid, timeout_ms: u32, alloc: Allocator) ![]Trace
     const resp = try sendRequest(node, pid, .get_log, timeout_ms, arena);
     if (resp.payload.len == 0) return &[_]TraceEvent{};
     return try edf.decode([]TraceEvent, alloc, resp.payload);
+}
+
+/// Local only. Starting a new filter clears history; null releases storage.
+pub fn configureTrace(node: *Node, pid: Pid, filter: ?TraceFilter) !void {
+    if (filter) |f| if (f.limit == 0 or f.limit > trace_capacity) return error.InvalidLimit;
+    const Change = struct {
+        target: Pid,
+        config: ?TraceFilter,
+        result: anyerror!void = {},
+        fn run(n: *Node, raw: *anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            const p = n.lookupProc(c.target) orelse {
+                c.result = error.NoProcess;
+                return;
+            };
+            if (c.config) |f| {
+                const ring = p.trace_ring orelse createRing(n.alloc) catch |err| {
+                    c.result = err;
+                    return;
+                };
+                ring.filter = f;
+                ring.head = 0;
+                ring.len = 0;
+                p.trace_ring = ring;
+            } else freeTraceRing(n.alloc, p);
+        }
+    };
+    var change = Change{ .target = pid, .config = filter };
+    node.runOnScheduler(Change.run, &change);
+    return change.result;
+}
+
+pub const TraceMetadata = struct { seq: u64, timestamp_ms: i64, kind: TraceKind, from: Pid, ref: Ref };
+pub const TraceSnapshot = struct { enabled: bool, capacity: usize, events: []const TraceMetadata };
+
+/// Read without injecting a system message into the observed process.
+/// Caller owns the events slice. Never export detailText or payloads.
+pub fn traceSnapshot(node: *Node, pid: Pid, limit: usize, alloc: Allocator) !TraceSnapshot {
+    if (limit > trace_capacity) return error.InvalidLimit;
+    const Read = struct {
+        target: Pid,
+        limit: usize,
+        alloc: Allocator,
+        result: anyerror!TraceSnapshot = error.NoProcess,
+        fn run(n: *Node, raw: *anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            const p = n.lookupProc(c.target) orelse return;
+            const ring = p.trace_ring orelse {
+                c.result = .{ .enabled = false, .capacity = 0, .events = &.{} };
+                return;
+            };
+            const out = c.alloc.alloc(TraceMetadata, @min(c.limit, ring.len)) catch |err| {
+                c.result = err;
+                return;
+            };
+            const cap = ring.filter.limit;
+            for (out, 0..) |*item, i| {
+                const e = &ring.entries[(ring.head + cap - out.len + i) % cap];
+                item.* = .{ .seq = e.seq, .timestamp_ms = e.timestamp_ms, .kind = e.kind, .from = e.from, .ref = e.ref };
+            }
+            c.result = .{ .enabled = true, .capacity = cap, .events = out };
+        }
+    };
+    var read = Read{ .target = pid, .limit = limit, .alloc = alloc };
+    node.runOnScheduler(Read.run, &read);
+    return read.result;
 }

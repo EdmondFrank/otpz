@@ -609,6 +609,36 @@ JSON records contain a `fields` array of key/value pairs. Limits: 32 fields,
 2 KiB formatted message, 4 KiB encoded line and 1 MiB default capture buffer
 (`capture_limit`). Invalid UTF-8 and oversized records are dropped.
 
+## Message tracing and diagnostics
+
+Enable tracing locally. Both optional filters must match when set. For example:
+
+```zig
+try otp.sys.configureTrace(node, pid, .{ .kind = .call, .limit = 64 });
+defer otp.sys.configureTrace(node, pid, null) catch {};
+// After the workload, copy the newest 10 matching entries.
+const view = try otp.sys.traceSnapshot(node, pid, 10, alloc);
+defer alloc.free(view.events);
+```
+
+Set `.from` to restrict capture to one PID. Reconfiguration clears history.
+The retention limit is 1–256 entries. The observer's read-only
+`GET /api/trace?pid=42&limit=10` returns metadata in chronological order,
+without payloads or state detail. The default read limit is 64, maximum 256.
+A disabled trace returns `enabled: false`; reads do not enable tracing.
+
+```sh
+zig build diag -- 9911 node
+zig-out/bin/otpz-diag 9911 processes
+zig-out/bin/otpz-diag 9911 process 42
+zig-out/bin/otpz-diag 9911 trace 42 10
+zig-out/bin/otpz-diag 9911 metrics
+```
+
+Use the numeric ID from `<0.node.id>` on the local observer. The CLI connects
+only to `127.0.0.1`, accepts fixed GET routes and limits responses to 1 MiB.
+Run `zig build bench -- --trace` for trace timings.
+
 ## Runtime metrics
 
 The observer serves Prometheus text at `GET /metrics` on its existing listener.

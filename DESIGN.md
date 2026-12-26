@@ -135,6 +135,16 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Trace retention and inspection
+
+The local `sys` API and observer share one lazily allocated ring per traced
+process. The configured limit changes logical retention, not the 256-slot
+allocation. Kind and sender checks precede timestamping and sequence assignment.
+A scheduler callback copies the newest requested entries without enqueueing
+an observable system message. Snapshots contain only sequence, timestamp,
+kind, sender and reference. They own no process memory. Disable or process
+exit releases the ring. The CLI cannot change filters or enable tracing.
+
 ## Metrics collection
 
 The scheduler accumulates idle time around condition waits, not every context

@@ -689,6 +689,30 @@ const WorkerBench = struct {
     }
 };
 
+const TraceBench = struct {
+    node: *Node,
+    pid: Pid,
+    fn call(c: *const TraceBench) anyerror!void {
+        _ = try SinkSrv.call(c.node, c.pid, .count, 2000);
+    }
+    fn read(c: *const TraceBench) anyerror!void {
+        const result = try otp.sys.traceSnapshot(c.node, c.pid, 64, c.node.alloc);
+        defer c.node.alloc.free(result.events);
+        if (result.events.len != 64) return error.ShortTrace;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "trace-bench", .{ .log_sink = .none });
+        defer n.deinit();
+        const c = TraceBench{ .node = n, .pid = try SinkSrv.start(n, {}, .{}) };
+        try bench.run("trace.disabled", &c, call, 1);
+        try otp.sys.configureTrace(n, c.pid, .{ .kind = .cast });
+        try bench.run("trace.filtered", &c, call, 1);
+        try otp.sys.configureTrace(n, c.pid, .{ .kind = .call });
+        try bench.run("trace.recorded", &c, call, 1);
+        try bench.run("trace.snapshot64", &c, read, 1);
+    }
+};
+
 const MetricsBench = struct {
     node: *Node,
     fn observe(c: *const MetricsBench) anyerror!void {
@@ -840,6 +864,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
