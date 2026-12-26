@@ -77,7 +77,15 @@ fn millis(node: *Node) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(node.io, .awake).nanoseconds, std.time.ns_per_ms));
 }
 
+// Pin the full peer identity across retries without retaining borrowed names.
+fn identity(name: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(name, &digest, .{});
+    return digest;
+}
+
 const Retry = struct {
+    identity_hash: [32]u8,
     address: net.IpAddress,
     due: i64,
     delay: u32,
@@ -101,6 +109,7 @@ const Peer = struct {
     last_ping: i64 = 0,
     address: ?net.IpAddress = null,
     retrying: bool = false,
+    expected_identity: ?[32]u8 = null,
 
     tls: ?*Session = null,
     queued: std.atomic.Value(usize) = .init(0),
@@ -358,7 +367,7 @@ pub const Manager = struct {
             const opts = node.options.distribution;
             if (opts.reconnect) if (peer.address) |address| {
                 if (!self.retries.contains(peer.node_id) and self.retries.count() >= opts.max_peers) return error.PeerLimit;
-                try self.retries.put(node.alloc, peer.node_id, .{ .address = address, .due = 0, .delay = opts.retry_min_ms });
+                try self.retries.put(node.alloc, peer.node_id, .{ .identity_hash = identity(peer.name), .address = address, .due = 0, .delay = opts.retry_min_ms });
             };
             peer.connection = node.newRef();
             peer.last_ping = millis(node);
@@ -406,10 +415,23 @@ pub const Manager = struct {
     /// Authenticate before publishing. A reservation includes the TCP dial,
     /// handshake and all outstanding writers, not just live readers.
     pub fn connect(self: *Manager, addr_text: []const u8) !u32 {
-        return self.connectAddress(try net.IpAddress.parseLiteral(addr_text), null);
+        return self.dialNamed(try net.IpAddress.parseLiteral(addr_text), null, null);
     }
 
-    fn connectAddress(self: *Manager, addr: net.IpAddress, expected: ?u32) !u32 {
+    /// Discovery checks the full name before sending a proof or publishing.
+    pub fn connectNamed(self: *Manager, name: []const u8, address: []const u8) !u32 {
+        const id = runtime.nodeId(name);
+        if (name.len == 0 or name.len > 1024) return error.InvalidNodeName;
+        if (id == self.node.id) return error.SelfConnection;
+        if (self.findPeer(id)) |existing| {
+            defer existing.release();
+            if (!std.mem.eql(u8, existing.name, name)) return error.NodeIdCollision;
+            return id;
+        }
+        return self.dialNamed(try net.IpAddress.parseLiteral(address), null, identity(name));
+    }
+
+    fn dialNamed(self: *Manager, addr: net.IpAddress, expected: ?u32, expected_identity: ?[32]u8) !u32 {
         const node = self.node;
         const peer = blk: {
             try self.reserve();
@@ -419,6 +441,7 @@ pub const Manager = struct {
             break :blk try makePeer(self, stream);
         };
         errdefer peer.release();
+        peer.expected_identity = expected_identity;
         try handshake(peer, true);
         const id = peer.node_id;
         if (expected) |wanted| {
@@ -787,7 +810,7 @@ fn schedule(node: *Node, retry: *Retry) void {
     retry.delay = @min(retry.delay *| 2, node.options.distribution.retry_max_ms);
 }
 
-fn retryDial(mgr: *Manager, id: u32, addr: net.IpAddress) void {
+fn retryDial(mgr: *Manager, id: u32, addr: net.IpAddress, identity_hash: [32]u8) void {
     defer {
         const io = mgr.node.io;
         mgr.mu.lockUncancelable(io);
@@ -795,7 +818,7 @@ fn retryDial(mgr: *Manager, id: u32, addr: net.IpAddress) void {
         mgr.idle.signal(io);
         mgr.mu.unlock(io);
     }
-    _ = mgr.connectAddress(addr, id) catch {
+    _ = mgr.dialNamed(addr, id, identity_hash) catch {
         const node = mgr.node;
         mgr.mu.lockUncancelable(node.io);
         defer mgr.mu.unlock(node.io);
@@ -842,7 +865,7 @@ fn maintain(mgr: *Manager) void {
             if (r.dialing or r.due > now or mgr.peers.contains(entry.key_ptr.*)) continue;
             r.dialing = true;
             mgr.workers += 1;
-            const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, retryDial, .{ mgr, entry.key_ptr.*, r.address }) catch {
+            const t = std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, retryDial, .{ mgr, entry.key_ptr.*, r.address, r.identity_hash }) catch {
                 mgr.workers -= 1;
                 r.dialing = false;
                 schedule(node, r);
@@ -957,6 +980,9 @@ fn exchange(peer: *Peer, client: bool) !void {
     defer node.alloc.free(received.body);
     if (received.ftype != auth.hello_type) return error.BadHello;
     const hello = try auth.parse(received.body);
+    if (peer.expected_identity) |expected| {
+        if (!std.mem.eql(u8, &expected, &identity(hello.name))) return error.WrongNode;
+    }
     peer.incarnation = hello.incarnation;
     peer.node_id = runtime.nodeId(hello.name);
     if (peer.node_id == node.id) return error.SelfConnection;

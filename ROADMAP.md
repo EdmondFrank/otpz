@@ -316,7 +316,10 @@ Use verified TLS outside trusted networks. See tours 09 and 10.
 
 ## Next milestone design — v0.4.0 Cluster coordination & discovery
 
-Start with static peers and pluggable discovery. Add distributed names with
+**Phase 1 — static peers and pluggable discovery (complete).** Explicit,
+additive refresh with bounded candidates and authenticated name checks.
+
+**Phase 2 — distributed names.** Add distributed names with
 explicit conflict resolution and process groups with membership subscriptions
 ([global](https://www.erlang.org/doc/apps/kernel/global.html),
 [pg](https://www.erlang.org/doc/apps/kernel/pg.html)). Document topology and

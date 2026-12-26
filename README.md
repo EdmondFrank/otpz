@@ -147,6 +147,18 @@ are borrowed EDF bytes: decode or copy before returning a newly spawned PID.
 Callbacks run on the scheduler; never block them. Stop acknowledges a request,
 not process death. Monitor first if you need to wait for termination.
 
+### Peer discovery
+
+Call `otp.discovery.refresh(node, sources, alloc)` outside process fibers.
+`sources.peers` is a list of `{name, address}` seeds; an optional `provider`
+resolves more entries into a temporary arena. Use literal IP:port addresses.
+The first entry for each name wins (static first); self is skipped. Refresh
+checks the expected peer identity during authentication, preserves connected
+sessions and never disconnects absent peers. The default cap is 256 entries
+before deduplication. Provider errors abort before dialing. Inspect each
+returned `result` for dial failures and free the outcome slice with `alloc`.
+Only use trusted providers. The caller controls refresh scheduling.
+
 ### Typed RPC
 
 ```zig

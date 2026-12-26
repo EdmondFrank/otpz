@@ -6221,3 +6221,48 @@ test "rpc: fiber collection yields, returns owned data and times out without blo
     try std.testing.expect(try Srv.call(n, pid, {}, 2000));
     try std.testing.expectEqual(1, received.load(.acquire));
 }
+
+test "discovery: stable static precedence, provider lifetime, bounded refresh and identity checks" {
+    const d = otp.discovery;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49681";
+    const b = try Node.init(a, io, "seed", .{ .cookie = "fixture", .listen = addr, .log_sink = .none });
+    defer b.deinit();
+    const n = try Node.init(a, io, "client", .{ .cookie = "fixture", .log_sink = .none });
+    defer n.deinit();
+    const Mock = struct {
+        fail: bool = false,
+        fn resolve(ctx: *anyopaque, alloc: std.mem.Allocator) ![]const d.Peer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.Unavailable;
+            const peers = try alloc.alloc(d.Peer, 2);
+            peers[0] = .{ .name = "seed", .address = "invalid" };
+            peers[1] = .{ .name = try alloc.dupe(u8, "other"), .address = "invalid" };
+            return peers;
+        }
+    };
+    var mock = Mock{};
+    var sources = d.Sources{ .peers = &.{ .{ .name = "client", .address = "ignored" }, .{ .name = "seed", .address = addr } }, .provider = .{ .context = &mock, .resolve = Mock.resolve }, .max_candidates = 3 };
+    try std.testing.expectError(error.TooManyCandidates, d.refresh(n, sources, a));
+    try std.testing.expectError(error.HandshakeFailed, n.dist.connectNamed("wrong", addr));
+    try std.testing.expect(!n.dist.connected(b.id));
+    sources.max_candidates = 4;
+    var connection: u64 = 0;
+    for (0..2) |_| {
+        const results = try d.refresh(n, sources, a);
+        defer a.free(results);
+        try std.testing.expectEqual(2, results.len);
+        try results[0].result;
+        if (results[1].result) |_| return error.UnexpectedDial else |_| {}
+        const current = n.dist.session(b.id).?.connection;
+        if (connection != 0) try std.testing.expectEqual(connection, current);
+        connection = current;
+    }
+    mock.fail = true;
+    try std.testing.expectError(error.Unavailable, d.refresh(n, sources, a));
+    const empty = try d.refresh(n, .{}, a);
+    defer a.free(empty);
+    try std.testing.expectEqual(0, empty.len);
+    try std.testing.expect(n.dist.connected(b.id));
+}
