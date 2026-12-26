@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.4.0 — cluster coordination & discovery.** The four v0.3.0 phases
+**Next: v0.5.0 — shared storage & standard behaviours.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -314,7 +314,7 @@ Use verified TLS outside trusted networks. See tours 09 and 10.
       partitions leave no pending calls or monitors from the lost connection.
 - [x] Two- and three-node tests, examples and local regression benchmarks pass.
 
-## Next milestone design — v0.4.0 Cluster coordination & discovery
+## Completed milestone design — v0.4.0 Cluster coordination & discovery
 
 **Phase 1 — static peers and pluggable discovery (complete).** Explicit,
 additive refresh with bounded candidates and authenticated name checks.
@@ -328,9 +328,11 @@ rejoin, withdrawal and owner exit. See [global](https://www.erlang.org/doc/apps/
 ([pg](https://www.erlang.org/doc/apps/kernel/pg.html)), including cleanup and
 reconciliation on reconnect. Direct peers only; see [wire semantics](DESIGN.md#distribution-wire-v1).
 
-**Phase 4 — distributed applications (next).** Exercise start/stop, takeover and
-failover under partition and rejoin. A lost connection alone is not proof
-that the old owner stopped.
+**Phase 4 — distributed applications (complete).** Single-coordinator
+start/stop and acknowledged takeover, with externally fenced failover. Tests
+cover partition, rejoin, stale generations, delayed start and failed drain.
+[Ownership limits](DESIGN.md#distributed-application-ownership) exclude
+unattended election and recovery after coordinator loss.
 
 ## Follow-on milestones
 

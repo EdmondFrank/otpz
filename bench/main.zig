@@ -561,6 +561,16 @@ fn getRun(c: *const GetCtx) anyerror!void {
 // main
 // ---------------------------------------------------------------------------
 
+const Handoff = struct {
+    placement: *otp.distributed_application.Placement,
+    local: otp.distributed_application.Host,
+    remote: otp.distributed_application.Host,
+    fn run(ctx: *const Handoff) anyerror!void {
+        try ctx.placement.takeover(ctx.remote);
+        try ctx.placement.takeover(ctx.local);
+    }
+};
+
 const ClusterBench = struct {
     node: *Node,
     owner: Pid,
@@ -602,6 +612,15 @@ fn clusterBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("pg.members.remote", &ctx, ClusterBench.membership, 1);
     try bench.run("discovery.refresh.connected", &ctx, ClusterBench.refresh, 1);
     try bench.run("global.resolve.two_nodes", &ctx, ClusterBench.resolve, 1);
+    const D = otp.distributed_application;
+    const config = D.Config{ .coordinator = D.Host.of(client), .applications = &.{.{ .name = "bench-handoff" }}, .allow_unencrypted_control = true };
+    _ = try D.install(host, config);
+    _ = try D.install(client, config);
+    var placement = D.Placement{ .coordinator = client, .name = "bench-handoff" };
+    const handoff = Handoff{ .placement = &placement, .local = D.Host.of(client), .remote = D.Host.of(host) };
+    try placement.start(handoff.local);
+    try bench.run("application.takeover.roundtrip", &handoff, Handoff.run, 1);
+    try placement.stop();
 }
 
 pub fn main(init: std.process.Init) !void {

@@ -773,6 +773,9 @@ pub const Node = struct {
     metrics: metrics_mod.Metrics,
     dist: dist_mod.Manager,
     modules: hotload_mod.Registry,
+    placement_mu: std.Io.Mutex = .init,
+    placement_revisions: std.StringHashMapUnmanaged(u64) = .empty,
+    application_agent_installed: std.atomic.Value(bool) = .init(false),
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
     created_ns: i96 = 0,
@@ -883,6 +886,9 @@ pub const Node = struct {
         } else {
             self.dist.deinit();
         }
+        var placement_names = self.placement_revisions.keyIterator();
+        while (placement_names.next()) |name| self.alloc.free(name.*);
+        self.placement_revisions.deinit(self.alloc);
         self.pg.deinit(self.alloc);
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);

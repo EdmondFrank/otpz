@@ -54,6 +54,29 @@ node has a new incarnation, so a reused process slot cannot receive messages
 addressed to its predecessor. Cluster membership and application failover
 (v0.4.0) must distinguish network isolation from confirmed termination.
 
+## Distributed application ownership
+
+A node runs one `$otpz_applications_v1` agent, with an allowlist of local
+application definitions and a pinned coordinator ID and incarnation. Management
+calls use typed RPC. Remote control requires mutual TLS unless a test explicitly
+sets `allow_unencrypted_control`. All cluster members must be trusted: names
+and incarnations are not credentials. Only the agent should manage those apps.
+
+The coordinator serializes operations and rejects stale placement handles.
+Each candidate remembers an in-memory generation per app; stop advances it even
+when a delayed start has not arrived. A new node incarnation rejects requests
+for the old one. Reinstallation in the same incarnation is disallowed. An RPC
+acknowledges controller state, not application-specific readiness. A planned
+move requires the prior supervisor to be dead and the configured drain check
+to succeed. Disconnect, name resolution and group membership never grant ownership.
+
+Unplanned moves require an external `Fence.confirm` for the exact app, host
+incarnation and grant epoch. Its implementation must be authoritative and fail
+closed. Tests use completed node teardown, not a production fencing service.
+After coordinator loss, fence all possible owners before configuring a new
+coordinator and restarting agents. No quorum, durable journal or automatic
+split-brain recovery is provided.
+
 ## Runtime model
 
 - **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and

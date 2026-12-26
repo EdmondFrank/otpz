@@ -201,6 +201,39 @@ members; reconnect restores its current view, not missed event history.
 for each peer. A local excess returns `GroupLimit`; an oversized remote view
 closes the connection. Use compatible limits across peers.
 
+### Distributed applications
+
+`otp.distributed_application` provides explicit placement with one trusted
+coordinator. Install a local allowlist once on each candidate; the coordinator
+and candidates must be directly connected. Use mutual TLS for remote control.
+
+```zig
+const D = otp.distributed_application;
+const config = D.Config{
+    .coordinator = D.Host.of(coordinator),
+    .applications = &.{.{ .name = "example" }},
+};
+_ = try D.install(first, config);
+_ = try D.install(second, config);
+var placement = D.Placement{ .coordinator = coordinator, .name = "example" };
+try placement.start(D.Host.of(first));
+try placement.takeover(D.Host.of(second));
+try placement.stop();
+```
+
+Keep one `Placement` per app for the coordinator's lifetime. Never copy it,
+change its name, or mix it with direct lifecycle calls. Keep definitions and
+hook contexts alive. Definitions with children, custom starts or phases require
+`Config.quiescent` to confirm workers and external effects have drained.
+Included applications are unsupported. `takeover` waits for confirmed stop;
+it can leave the app stopped if starting the destination fails.
+
+**A partition is not a fence.** An ambiguous start or stop retains the claim.
+Retry stop after rejoin, or call `placement.failover(expected_grant, target,
+fence)` only with an independent authority that prevents the previous owner
+from running, including delayed starts. There is no automatic election or
+persistent lease. See [ownership limits](DESIGN.md#distributed-application-ownership).
+
 ### Typed RPC
 
 ```zig
@@ -431,8 +464,8 @@ phases/included apps and tree badges for dynamic, significant and
 authenticated distribution, optional mutual TLS, peer lifecycle, remote process
 operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
-- **v0.4.0 in progress:** discovery, distributed names and process groups
-  implemented. Next: distributed application lifecycle and failover.
+- **v0.4.0 implemented:** discovery, distributed names, process groups and
+  explicit distributed application placement.
 - **v0.5.0–v0.6.0:** shared storage, standard behaviours and diagnostics.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

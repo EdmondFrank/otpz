@@ -5746,6 +5746,11 @@ test "dist: mutual TLS verifies trust and DNS on both sides without downgrade" {
     defer client.deinit();
     const id = try client.dist.connect(addr);
     const get: Counter.Request = .get;
+    _ = try distributed_app.install(server, .{ .coordinator = distributed_app.Host.of(client), .applications = &appDefs });
+    var placement = distributed_app.Placement{ .coordinator = client, .name = "singleton", .timeout_ms = 2000 };
+    try placement.start(distributed_app.Host.of(server));
+    try std.testing.expect(otp.application.isRunning(server, "singleton"));
+    try placement.stop();
     const spawned = try client.dist.spawn(id, "counter", Counter.Args{}, 1000);
     try client.dist.stop(spawned, true, 1000);
     try std.testing.expect(runtime.waitDead(server, spawned, 1000));
@@ -6486,4 +6491,151 @@ test "pg: bound local and peer membership counts and evict incomplete views" {
     server.kill(pid);
     try std.testing.expect(runtime.waitDead(server, pid, 1000));
     try std.testing.expectEqual(0, server.pg.local_count);
+}
+
+const distributed_app = otp.distributed_application;
+const appDefs = [_]otp.application.App{.{ .name = "singleton" }};
+const TestFence = struct {
+    dead: ?distributed_app.Host = null,
+    fn confirm(raw: *anyopaque, name: []const u8, grant: distributed_app.Grant) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (!std.mem.eql(u8, name, "singleton") or self.dead == null or !std.meta.eql(self.dead.?, grant.host)) return error.NotFenced;
+    }
+};
+
+test "distributed application: partition is not a fence; rejoin, takeover and confirmed failover" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49691";
+    const backup = "127.0.0.1:49692";
+    const c = try Node.init(a, io, "coordinator", .{ .cookie = "fixture", .log_sink = .none });
+    defer c.deinit();
+    const b = try Node.init(a, io, "candidate-b", .{ .cookie = "fixture", .listen = addr, .log_sink = .none });
+    defer b.deinit();
+    const d = try Node.init(a, io, "candidate-d", .{ .cookie = "fixture", .listen = backup, .log_sink = .none });
+    var open = true;
+    defer if (open) d.deinit();
+    const cfg = distributed_app.Config{ .coordinator = distributed_app.Host.of(c), .applications = &appDefs, .allow_unencrypted_control = true };
+    _ = try distributed_app.install(b, cfg);
+    _ = try distributed_app.install(d, cfg);
+    _ = try c.dist.connect(addr);
+    _ = try c.dist.connect(backup);
+    const first = distributed_app.Host.of(b);
+    const second = distributed_app.Host.of(d);
+    var placement = distributed_app.Placement{ .coordinator = c, .name = "singleton", .timeout_ms = 2000 };
+    try placement.start(first);
+    const initial = placement.owner.?;
+    var duplicate = distributed_app.Placement{ .coordinator = c, .name = "singleton" };
+    try std.testing.expectError(error.StaleGeneration, duplicate.start(second));
+    try std.testing.expect(otp.application.isRunning(b, "singleton"));
+    try std.testing.expectError(error.AlreadyAssigned, placement.start(second));
+    try std.testing.expectError(error.SameOwner, placement.takeover(first));
+    c.dist.disconnect(b.id);
+    try std.testing.expectError(error.Unreachable, placement.takeover(second));
+    var proof = TestFence{};
+    const fence = distributed_app.Fence{ .context = &proof, .confirm = TestFence.confirm };
+    try std.testing.expectError(error.NotFenced, placement.failover(initial, second, fence));
+    try std.testing.expect(otp.application.isRunning(b, "singleton"));
+    try std.testing.expect(!otp.application.isRunning(d, "singleton"));
+    _ = try c.dist.connect(addr);
+    try placement.takeover(second);
+    try std.testing.expect(!otp.application.isRunning(b, "singleton"));
+    try std.testing.expect(otp.application.isRunning(d, "singleton"));
+    const current = placement.owner.?;
+    try std.testing.expectError(error.StaleGeneration, placement.failover(initial, first, fence));
+    d.deinit();
+    open = false;
+    proof.dead = second;
+    try placement.failover(current, first, fence);
+    try std.testing.expect(otp.application.isRunning(b, "singleton"));
+    try std.testing.expect(placement.owner.?.epoch > current.epoch);
+    const restarted = try Node.init(a, io, "candidate-d", .{ .cookie = "fixture", .listen = backup, .log_sink = .none });
+    defer restarted.deinit();
+    _ = try distributed_app.install(restarted, cfg);
+    _ = try c.dist.connect(backup);
+    try std.testing.expectError(error.Unreachable, placement.takeover(second));
+    try std.testing.expect(!otp.application.isRunning(restarted, "singleton"));
+    try placement.stop();
+    try std.testing.expectError(error.NotAssigned, placement.stop());
+}
+
+test "distributed application: deny unencrypted control and wrong coordinator; reject invalid configuration" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const b = try Node.init(a, io, "protected-app", .{ .cookie = "fixture", .listen = "127.0.0.1:49693", .log_sink = .none });
+    defer b.deinit();
+    const c = try Node.init(a, io, "app-client", .{ .cookie = "fixture", .log_sink = .none });
+    defer c.deinit();
+    const host = distributed_app.Host.of(b);
+    try std.testing.expectError(error.DuplicateApplication, distributed_app.install(b, .{ .coordinator = host, .applications = &.{ appDefs[0], appDefs[0] } }));
+    _ = try distributed_app.install(b, .{ .coordinator = distributed_app.Host.of(c), .applications = &appDefs });
+    _ = try c.dist.connect("127.0.0.1:49693");
+    var remote_placement = distributed_app.Placement{ .coordinator = c, .name = "singleton", .timeout_ms = 1000 };
+    try std.testing.expectError(error.Unauthorized, remote_placement.start(host));
+    var local_placement = distributed_app.Placement{ .coordinator = b, .name = "singleton", .timeout_ms = 1000 };
+    try std.testing.expectError(error.Unauthorized, local_placement.start(host));
+    try std.testing.expect(!otp.application.isRunning(b, "singleton"));
+}
+
+test "distributed application: reject replay, conflicting starts and unconfirmed drain" {
+    const D = distributed_app;
+    const n = try makeTestNode(std.testing.allocator, "local-placement");
+    defer n.deinit();
+    const host = D.Host.of(n);
+    const Drain = struct {
+        var ready = std.atomic.Value(bool).init(false);
+        fn check(_: *Node, _: []const u8) bool {
+            return ready.load(.acquire);
+        }
+    };
+    Drain.ready.store(false, .release);
+    const cfg = D.Config{ .coordinator = host, .applications = &appDefs, .quiescent = Drain.check };
+    _ = try D.install(n, cfg);
+    try std.testing.expectError(error.AlreadyInstalled, D.install(n, cfg));
+    var p = D.Placement{ .coordinator = n, .name = "absent", .timeout_ms = 1000 };
+    try std.testing.expectError(error.UnknownApplication, p.start(host));
+    try std.testing.expect(p.owner == null);
+    p = .{ .coordinator = n, .name = "singleton", .timeout_ms = 1000 };
+    try p.start(host);
+    try std.testing.expectError(error.Unconfirmed, p.stop());
+    try std.testing.expect(p.uncertain and p.owner != null);
+    try std.testing.expectError(error.AlreadyAssigned, p.start(host));
+    Drain.ready.store(true, .release);
+    try p.stop();
+    var stale = D.Placement{ .coordinator = n, .name = "singleton", .timeout_ms = 1000 };
+    try std.testing.expectError(error.StaleGeneration, stale.start(host));
+    try std.testing.expect(!otp.application.isRunning(n, "singleton"));
+    try p.start(host);
+    try p.stop();
+}
+
+test "distributed application: timed-out start retains its claim until acknowledged stop" {
+    const D = distributed_app;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const c = try Node.init(a, io, "timeout-controller", .{ .cookie = "fixture", .log_sink = .none });
+    defer c.deinit();
+    const addr = "127.0.0.1:49694";
+    const b = try Node.init(a, io, "timeout-worker", .{ .cookie = "fixture", .listen = addr, .log_sink = .none });
+    defer b.deinit();
+    const cfg = D.Config{ .coordinator = D.Host.of(c), .applications = &appDefs, .allow_unencrypted_control = true };
+    const agent = try D.install(b, cfg);
+    _ = try D.install(c, cfg);
+    _ = try c.dist.connect(addr);
+    try otp.sys.@"suspend"(b, agent, 1000);
+    var placement = D.Placement{ .coordinator = c, .name = "singleton", .timeout_ms = 40 };
+    try std.testing.expectError(error.Timeout, placement.start(D.Host.of(b)));
+    try std.testing.expect(placement.uncertain and placement.owner != null);
+    try std.testing.expectError(error.AlreadyAssigned, placement.start(D.Host.of(c)));
+    try otp.sys.@"resume"(b, agent, 1000);
+    for (0..500) |_| {
+        if (otp.application.isRunning(b, "singleton")) break;
+        sleepMs(2);
+    }
+    try std.testing.expect(otp.application.isRunning(b, "singleton"));
+    placement.timeout_ms = 2000;
+    try placement.takeover(D.Host.of(c));
+    try std.testing.expect(!otp.application.isRunning(b, "singleton"));
+    try std.testing.expect(otp.application.isRunning(c, "singleton"));
+    try placement.stop();
 }

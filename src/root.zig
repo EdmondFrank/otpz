@@ -7,6 +7,7 @@ pub const events = @import("events.zig");
 pub const gen_server = @import("gen_server.zig");
 pub const gen_statem = @import("gen_statem.zig");
 pub const supervisor = @import("supervisor.zig");
+pub const distributed_application = @import("distributed_application.zig");
 pub const application = @import("application.zig");
 pub const sys = @import("sys.zig");
 pub const pg = @import("pg.zig");

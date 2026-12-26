@@ -1,5 +1,19 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.4.0 distributed applications (otpz only)
+
+`zig build bench -- --cluster`, Zig 0.17.0 ReleaseFast, macOS arm64.
+`application.takeover.roundtrip` moves an empty supervised application from
+local to remote and back over authenticated loopback TCP without TLS. Median
+**78.42 µs per pair** (12,752 pairs/s, three runs); five follow-up runs gave
+76.86 µs. This excludes workload drain time and external fencing.
+
+Three-run medians: name lookup 38.90 µs, discovery 47.6 ns, local 1:1 ping
+38.8M/s, network 1:1 378K/s and 3,000-subscriber delivery 9.41M/s. Network
+ping and group snapshot initially regressed from 420K/s and 1.95 µs to
+378K/s and 2.42 µs. Five additional runs gave 420K/s and 1.97 µs; the
+initial difference did not persist.
+
 ## v0.4.0 process groups (otpz only)
 
 `zig build bench -- --cluster`, Zig 0.17.0 ReleaseFast, macOS arm64, median of
