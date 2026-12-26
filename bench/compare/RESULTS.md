@@ -1,5 +1,14 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.5.0 stateful event handlers (otpz only)
+
+`zig build bench -- --events`, Zig 0.17.0 ReleaseFast, macOS arm64, median of
+three runs. Synchronous dispatch took **3.90 µs** with one handler and **3.92
+µs** with four. Four handlers processed **304K events/s** using 127 casts
+followed by one synchronous notification per batch. These include external
+caller and mailbox costs, not just callbacks. Short 100K local ping medians
+were 38.36M → 38.62M/s; 3,000-subscriber pub/sub medians were 8.64M → 9.84M/s.
+
 ## v0.5.0 local registry (otpz only)
 
 `zig build bench -- --tables`, Zig 0.17.0 ReleaseFast, macOS arm64. Three-run

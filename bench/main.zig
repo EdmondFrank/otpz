@@ -638,6 +638,44 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
+const EventBench = struct {
+    const Manager = otp.gen_event.Manager(u32);
+    const Handler = struct {
+        pub const State = u64;
+        pub fn init(_: Allocator) !State {
+            return 0;
+        }
+        pub fn handle_event(s: *State, value: u32) !otp.gen_event.Action {
+            s.* +%= value;
+            return .keep;
+        }
+    };
+    node: *Node,
+    pid: Pid,
+    fn sync(c: *const EventBench) anyerror!void {
+        const reply = try Manager.Server.call(c.node, c.pid, .{ .notify = 1 }, 2000);
+        if (reply.stats.failures != 0) return error.HandlerFailed;
+    }
+    fn batch(c: *const EventBench) anyerror!void {
+        for (0..127) |_| if (!Manager.Server.cast(c.node, c.pid, 1)) return error.Dropped;
+        try c.sync();
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "bench-events", .{ .log_sink = .none });
+        defer n.deinit();
+        const catalog = [_]Manager.Handler{ Manager.handler(Handler, 1), Manager.handler(Handler, 2), Manager.handler(Handler, 3), Manager.handler(Handler, 4) };
+        const pid = try Manager.Server.start(n, &catalog, .{});
+        const c = EventBench{ .node = n, .pid = pid };
+        for (catalog) |h| {
+            const reply = try Manager.Server.call(n, pid, .{ .add = h.id }, 2000);
+            if (reply.status != .ok) return error.HandlerFailed;
+            if (h.id == 1) try bench.run("gen_event.sync.one", &c, sync, 1);
+        }
+        try bench.run("gen_event.sync.four", &c, sync, 1);
+        try bench.run("gen_event.batch.four", &c, batch, 128);
+    }
+};
+
 const Handoff = struct {
     placement: *otp.distributed_application.Placement,
     local: otp.distributed_application.Host,
@@ -711,6 +749,7 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.next();
     if (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
     }

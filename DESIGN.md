@@ -77,6 +77,18 @@ After coordinator loss, fence all possible owners before configuring a new
 coordinator and restarting agents. No quorum, durable journal or automatic
 split-brain recovery is provided.
 
+## Stateful event dispatch
+
+`gen_event.Manager(E)` runs as a typed `gen_server`. Its borrowed catalog holds
+local adapter functions, not serialized pointers. Each active ID owns one
+allocated state. Dispatch is serial; removing an entry preserves sibling order.
+A callback error destroys the failed state before attempting reinitialization.
+A failed restart consumes the slot and its monitor, not a second destructor.
+Supervision is tied to a live local process and a per-installation restart
+budget. Monitor references distinguish stale owner notifications. Notices use
+ordinary mailbox delivery. This isolates returned errors, not panics, hangs or
+memory faults. A restarted manager starts with an inactive catalog.
+
 ## Local registry consistency
 
 `registry.zig` uses the existing scheduler-owned name table. Metadata is keyed

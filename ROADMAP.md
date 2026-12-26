@@ -345,8 +345,9 @@ unattended election and recovery after coordinator loss.
   byte cache with immutable leases, bounded storage and safe replacement.
 - **Phase 3 (complete):** local registry metadata, atomic subscription snapshots,
   name reuse, watcher cleanup and concurrent lookup tests.
-- **Phase 4 (next):** stateful supervised event handlers.
-- **Phase 5:** bounded worker pools, overload and backpressure tests.
+- **Phase 4 (complete):** [gen_event](https://www.erlang.org/doc/apps/stdlib/gen_event.html)-inspired
+  ordered dispatch, supervised recovery, owner monitoring and pub/sub integration.
+- **Phase 5 (next):** bounded worker pools, overload and backpressure tests.
 
 ### v0.6.0 — Observability & diagnostics
 

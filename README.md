@@ -176,6 +176,36 @@ Free each non-null snapshot with `entry.deinit(alloc)`. Metadata is local only.
 `NodeOptions.registry` defaults to 4,096 `max_metadata_bytes` per name and
 4,096 `max_subscriptions` per node.
 
+## Stateful event handlers (v0.5.0 Phase 4)
+
+`otp.gen_event.Manager(E)` dispatches events in handler installation order.
+Define `Impl.State`, `init(alloc) !State` and `handle_event(*State, E)
+!otp.gen_event.Action` returning `.keep` or `.remove`. Optional hooks are
+`terminate(*State, otp.gen_event.Reason)` and `deinit(*State, alloc)`.
+
+```zig
+const M = otp.gen_event.Manager(u32);
+const catalog = [_]M.Handler{M.handler(CounterHandler, 1)};
+const pid = try M.Server.start(node, &catalog, .{});
+const added = try M.Server.call(node, pid, .{ .add_supervised = .{
+    .id = 1, .owner = watcher, .max_restarts = 2,
+} }, 1000);
+if (added.status != .ok) return error.HandlerNotInstalled;
+const report = try M.Server.call(node, pid, .{ .notify = 5 }, 1000);
+```
+
+Keep the catalog alive through manager shutdown. `.add`, `.delete`, `.stats`
+and `.notify` are local requests. `M.Server.cast(node, pid, value)` dispatches
+asynchronously. Subscribe the manager to existing typed pub/sub events with
+`otp.events.monitorEvent`. Copy borrowed event data before retaining it.
+
+A returned handler error does not stop sibling handlers. Supervised handlers
+restart with fresh state up to their lifetime budget, without replaying the
+failed event. The local owner receives `otp.gen_event.Notice` via `handle_info`;
+owner exit removes the handler. Ordinary handlers are removed on error. All
+callbacks share the manager fiber: do not block or synchronously call it from
+a callback. Run `zig build bench -- --events` for dispatch benchmarks.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -542,7 +572,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
 - **v0.4.0 implemented:** discovery, distributed names, process groups and
   explicit distributed application placement.
-- **v0.5.0 in progress:** typed sets, persistent terms and registry metadata implemented; supervised event handlers are next.
+- **v0.5.0 in progress:** typed sets, persistent terms, registry metadata and
+  supervised event handlers implemented. Next: bounded worker pools.
 - **v0.6.0:** diagnostics and observability.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

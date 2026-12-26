@@ -7018,3 +7018,154 @@ test "registry: concurrent snapshots never mix owners and metadata" {
     }
     try std.testing.expect(!race.invalid.load(.acquire));
 }
+
+const TestEvents = otp.gen_event.Manager(u32);
+const EventTracker = struct {
+    pub const State = u32;
+    var total = std.atomic.Value(u32).init(0);
+    var stopped = std.atomic.Value(u32).init(0);
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn handle_event(s: *State, msg: u32) !otp.gen_event.Action {
+        s.* += msg;
+        total.store(s.*, .release);
+        return .keep;
+    }
+    pub fn terminate(_: *State, _: otp.gen_event.Reason) void {
+        _ = stopped.fetchAdd(1, .release);
+    }
+};
+const EventFailure = struct {
+    pub const State = u32;
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn handle_event(s: *State, msg: u32) !otp.gen_event.Action {
+        s.* += 1;
+        if (msg == 0) return error.BadEvent;
+        if (msg == 99) return .remove;
+        return .keep;
+    }
+};
+const EventNotice = struct {
+    pub const Msg = otp.gen_event.Notice;
+    pub const State = u32;
+    pub const Reply = u32;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return 0;
+    }
+    pub fn handle_info(s: *State, _: *gen_server.Context, _: Pid, msg: Msg) !gen_server.CastAction {
+        s.* = s.* * 10 + @as(u32, if (msg.restarted) 1 else 2);
+        return .ok;
+    }
+    pub fn handle_call(s: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(Reply) {
+        return .{ .reply = s.* };
+    }
+};
+const NoticeSrv = gen_server.Server(EventNotice);
+
+test "gen_event: isolated failure, bounded recovery, ordered removal and pub/sub" {
+    const n = try makeTestNode(std.testing.allocator, "event-manager");
+    defer n.deinit();
+    const S = TestEvents.Server;
+    const catalog = [_]TestEvents.Handler{ TestEvents.handler(EventFailure, 1), TestEvents.handler(EventTracker, 2) };
+    const pid = try S.start(n, &catalog, .{});
+    const owner = try NoticeSrv.start(n, {}, .{});
+    EventTracker.total.store(0, .release);
+    EventTracker.stopped.store(0, .release);
+    try std.testing.expectEqual(.unknown, (try S.call(n, pid, .{ .add = 3 }, 1000)).status);
+    try std.testing.expectEqual(.no_owner, (try S.call(n, pid, .{ .add_supervised = .{ .id = 1, .owner = pid, .max_restarts = 1 } }, 1000)).status);
+    try std.testing.expectEqual(.ok, (try S.call(n, pid, .{ .add_supervised = .{ .id = 1, .owner = owner, .max_restarts = 1 } }, 1000)).status);
+    try std.testing.expectEqual(.ok, (try S.call(n, pid, .{ .add = 2 }, 1000)).status);
+    try std.testing.expectEqual(.duplicate, (try S.call(n, pid, .{ .add = 2 }, 1000)).status);
+    try std.testing.expect(S.cast(n, pid, 5));
+    const first = try S.call(n, pid, .{ .notify = 0 }, 1000);
+    try std.testing.expectEqual(1, first.stats.restarts);
+    try std.testing.expectEqual(2, first.stats.active);
+    const last = try S.call(n, pid, .{ .notify = 0 }, 1000);
+    try std.testing.expectEqual(1, last.stats.active);
+    try std.testing.expectEqual(2, last.stats.failures);
+    try std.testing.expectEqual(12, try NoticeSrv.call(n, owner, {}, 1000));
+    const token = try otp.events.registerEvent(n, "numbers");
+    try otp.events.monitorEvent(n, pid, .{ .node = n.id, .name = "numbers" });
+    try otp.events.sendEvent(n, "numbers", token, @as(u32, 7));
+    try std.testing.expectEqual(4, (try S.call(n, pid, .stats, 1000)).stats.events);
+    try std.testing.expectEqual(12, EventTracker.total.load(.acquire));
+    _ = try S.call(n, pid, .{ .add = 1 }, 1000);
+    try std.testing.expectEqual(1, (try S.call(n, pid, .{ .notify = 99 }, 1000)).stats.active);
+    try std.testing.expectEqual(.unknown, (try S.call(n, pid, .{ .delete = 1 }, 1000)).status);
+    _ = try S.call(n, pid, .{ .delete = 2 }, 1000);
+    try std.testing.expectEqual(1, EventTracker.stopped.load(.acquire));
+    _ = try S.call(n, pid, .{ .add = 2 }, 1000);
+    n.kill(pid);
+    try std.testing.expect(runtime.waitDead(n, pid, 1000));
+    try std.testing.expectEqual(2, EventTracker.stopped.load(.acquire));
+}
+
+test "gen_event: owner exit, init errors and failed reinitialization release state once" {
+    const n = try makeTestNode(std.testing.allocator, "event-supervision");
+    defer n.deinit();
+    const F = struct {
+        pub const State = []u8;
+        var initialized = false;
+        pub fn init(a: std.mem.Allocator) !State {
+            if (initialized) return error.Unavailable;
+            initialized = true;
+            return a.alloc(u8, 64);
+        }
+        pub fn handle_event(_: *State, _: u32) !otp.gen_event.Action {
+            return error.CallbackFailed;
+        }
+        pub fn deinit(s: *State, a: std.mem.Allocator) void {
+            a.free(s.*);
+        }
+    };
+    F.initialized = false;
+    const S = TestEvents.Server;
+    const catalog = [_]TestEvents.Handler{ TestEvents.handler(F, 1), TestEvents.handler(EventFailure, 2) };
+    const pid = try S.start(n, &catalog, .{});
+    const owner = try NoticeSrv.start(n, {}, .{});
+    _ = try S.call(n, pid, .{ .add_supervised = .{ .id = 1, .owner = owner, .max_restarts = 3 } }, 1000);
+    const report = try S.call(n, pid, .{ .notify = 1 }, 1000);
+    try std.testing.expectEqual(0, report.stats.active);
+    try std.testing.expectEqual(0, report.stats.restarts);
+    try std.testing.expectEqual(.init_failed, (try S.call(n, pid, .{ .add = 1 }, 1000)).status);
+    try std.testing.expectEqual(2, try NoticeSrv.call(n, owner, {}, 1000));
+    _ = try S.call(n, pid, .{ .add_supervised = .{ .id = 2, .owner = owner, .max_restarts = 0 } }, 1000);
+    n.kill(owner);
+    try std.testing.expect(runtime.waitDead(n, owner, 1000));
+    try std.testing.expectEqual(0, (try S.call(n, pid, .stats, 1000)).stats.active);
+    try std.testing.expectEqual(.no_owner, (try S.call(n, pid, .{ .add_supervised = .{ .id = 2, .owner = owner, .max_restarts = 0 } }, 1000)).status);
+}
+
+test "gen_event: catalog validation, local-only changes, zero-size state and manager shutdown" {
+    const Stateless = struct {
+        pub const State = void;
+        pub fn init(_: std.mem.Allocator) !void {}
+        pub fn handle_event(_: *void, _: u32) !otp.gen_event.Action {
+            return .keep;
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const catalog = [_]TestEvents.Handler{TestEvents.handler(Stateless, 1)};
+    try std.testing.expectError(error.DuplicateHandler, TestEvents.init(a, &.{ catalog[0], catalog[0] }));
+    const addr = "127.0.0.1:49695";
+    const n = try Node.init(a, io, "handler-host", .{ .log_sink = .none, .cookie = "fixture", .listen = addr });
+    defer n.deinit();
+    const client = try Node.init(a, io, "handler-client", .{ .log_sink = .none, .cookie = "fixture" });
+    defer client.deinit();
+    const owner = try NoticeSrv.start(n, {}, .{});
+    const pid = try TestEvents.Server.start(n, &catalog, .{ .name = "events" });
+    _ = try client.dist.connect(addr);
+    const add: TestEvents.Request = .{ .add = 1 };
+    const rejected = try client.dist.callByName(n.id, "events", add, TestEvents.Reply, 1000, a);
+    try std.testing.expectEqual(.denied, rejected.status);
+    const added = try TestEvents.Server.call(n, pid, .{ .add_supervised = .{ .id = 1, .owner = owner, .max_restarts = 0 } }, 1000);
+    try std.testing.expectEqual(.ok, added.status);
+    try std.testing.expectEqual(1, (try TestEvents.Server.call(n, pid, .{ .notify = 7 }, 1000)).stats.events);
+    n.stop(pid, .shutdown);
+    try std.testing.expect(runtime.waitDead(n, pid, 1000));
+    try std.testing.expectEqual(2, try NoticeSrv.call(n, owner, {}, 1000));
+}
