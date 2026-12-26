@@ -393,7 +393,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    state, end-to-end deadlines and a runnable example.
 2. [x] Local typed saga helpers with reverse-order compensation, primary and
    compensation failure reporting, and a runnable checkout example.
-3. [ ] JSON alongside EDF, with ownership and interoperability tests.
+3. [x] Opt-in typed JSON alongside EDF, with owned and borrowed decoding,
+   observer PID compatibility and cross-codec tests.
 4. [ ] Project generator with runnable examples.
 5. [ ] Profile scheduler and allocator changes against local and distributed
    workloads; report tail latency as well as throughput.

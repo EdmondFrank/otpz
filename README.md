@@ -206,6 +206,32 @@ owner exit removes the handler. Ordinary handlers are removed on error. All
 callbacks share the manager fiber: do not block or synchronously call it from
 a callback. Run `zig build bench -- --events` for dispatch benchmarks.
 
+## JSON documents (v0.9.0 Phase 3)
+
+Use `otp.json` at application boundaries. Actors and distribution still use EDF.
+
+```zig
+const Update = struct { pid: otp.Pid, label: []const u8 };
+const doc = try otp.json.decode(Update, alloc, input);
+defer doc.deinit();
+const output = try otp.json.encode(alloc, doc.value);
+defer alloc.free(output);
+```
+
+`decode` copies strings. `decodeBorrowed` may reference the original bytes:
+keep them alive and unchanged until `doc.deinit()`. Both return a single-owner
+`std.json.Parsed(T)`; release it exactly once, including for borrowed data.
+Do not pass a parsed value to `edf.deinit`. `encode` returns caller-owned bytes.
+
+- Typed structs reject duplicate and unknown fields; defaults apply to omitted
+  fields. Use the observer's `"<0.node.id>"` format for PIDs.
+- Integers outside ±(2⁵³ − 1) encode as decimal strings for exact interchange.
+  Use typed integer fields on decode. Nonfinite floats are not portable JSON.
+- Documents are limited to 1 MiB. Input is checked before parsing; output is
+  checked after serialization. Use a bounded allocator for a hard memory limit.
+
+See [Tour 13](examples/tour/13_json.zig) or run `zig build bench -- --json`.
+
 ## Local sagas (v0.9.0 Phase 2)
 
 `otp.saga.Saga(Context)` runs 1–32 named steps on the calling thread.
@@ -819,6 +845,7 @@ zig build run-tour-09   # authorized remote spawn, monitor and shutdown
 zig build run-tour-10   # async RPC and partial results across three nodes
 zig build run-tour-11   # filter readings and accumulate a running total
 zig build run-tour-12   # compensate a failed checkout
+zig build run-tour-13   # external JSON to EDF and back
 ```
 
 - `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
@@ -1006,7 +1033,7 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   mixed-version service tests and host loader leases.
 - **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
   injection, seeded lifecycle tests, generated EDF checks and soak runs.
-- **v0.9.0 in progress:** typed pipelines and local sagas; JSON, scaffolding
+- **v0.9.0 in progress:** typed pipelines, local sagas and JSON; scaffolding
   and performance tuning next.
 - **v1.0.0:** API and wire stabilization.
 

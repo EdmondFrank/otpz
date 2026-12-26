@@ -135,6 +135,21 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## JSON boundary
+
+`otp.json` delegates typed documents to Zig's JSON implementation rather than
+adding a second transport protocol. No handshake, EDF tags or observer output
+change. `Pid.jsonParse` accepts only the canonical decimal observer spelling,
+checking the node and process components against their native widths. Parsing
+an identifier does not authenticate a peer or confer authority over an actor.
+
+Owned parsing requests `alloc_always`; borrowed parsing uses `alloc_if_needed`.
+Both retain an arena for containers and escaped text. Convert to EDF while the
+parsed value remains valid; the new encoded bytes have independent ownership.
+The encoder validates the serialized document and releases it on failure.
+The size check is a document policy, not a bound on temporary allocations.
+JSON follows Zig's mappings, not an isomorphic encoding of all EDF values.
+
 ## Local saga execution
 
 `Saga(Context).run` borrows an immutable step list and an exclusive mutable

@@ -8988,3 +8988,119 @@ test "saga: failed refund does not prevent releasing a reservation through an ac
     try std.testing.expect(order.receipt == null);
     try std.testing.expectEqual(10, try CounterSrv.call(n, order.inventory, .get, 1000));
 }
+
+const JsonUpdate = struct {
+    pid: Pid,
+    label: []const u8,
+    count: u64,
+    mode: enum { ready, busy },
+    samples: []const i32,
+    note: ?[]const u8 = null,
+};
+const json_update =
+    \\{"mode":"ready","label":"ok","pid":"<0.3.99>","count":"9007199254740993","samples":[-2,0,9],"note":"snow \u2603"}
+;
+
+test "json: owned input survives overwrite, borrowed strings alias only when unescaped" {
+    const a = std.testing.allocator;
+    var input = json_update.*;
+    const owned = try otp.json.decode(JsonUpdate, a, &input);
+    defer owned.deinit();
+    {
+        const borrowed = try otp.json.decodeBorrowed(JsonUpdate, a, &input);
+        defer borrowed.deinit();
+        try std.testing.expectEqualDeep(owned.value, borrowed.value);
+        const start = @intFromPtr(&input);
+        const label = @intFromPtr(borrowed.value.label.ptr);
+        try std.testing.expect(label >= start and label < start + input.len);
+        try std.testing.expectEqualStrings("snow ☃", borrowed.value.note.?);
+    }
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("ok", owned.value.label);
+    try std.testing.expectEqualStrings("snow ☃", owned.value.note.?);
+    try std.testing.expectEqualSlices(i32, &.{ -2, 0, 9 }, owned.value.samples);
+}
+
+test "json: external document to EDF and back preserves PID, text and wide integers" {
+    const a = std.testing.allocator;
+    const doc = try otp.json.decode(JsonUpdate, a, json_update);
+    defer doc.deinit();
+    try std.testing.expectEqual(Pid{ .node = 3, .id = 99 }, doc.value.pid);
+    try std.testing.expectEqual(9007199254740993, doc.value.count);
+    const wire = try otp.edf.encode(a, doc.value);
+    defer a.free(wire);
+    const decoded = try otp.edf.decode(JsonUpdate, a, wire);
+    defer otp.edf.deinit(JsonUpdate, a, decoded);
+    const text = try otp.json.encode(a, decoded);
+    defer a.free(text);
+    const external = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer external.deinit();
+    const fields = external.value.object;
+    try std.testing.expectEqualStrings("<0.3.99>", fields.get("pid").?.string);
+    try std.testing.expectEqualStrings("9007199254740993", fields.get("count").?.string);
+    const again = try otp.json.decodeBorrowed(JsonUpdate, a, text);
+    defer again.deinit();
+    try std.testing.expectEqualDeep(doc.value, again.value);
+}
+
+test "json: numeric boundaries, canonical PID syntax and observer compatibility" {
+    const a = std.testing.allocator;
+    const nums = [_]i64{ std.math.minInt(i64), -(1 << 53), -(1 << 53) + 1, 0, (1 << 53) - 1, 1 << 53, std.math.maxInt(i64) };
+    const text = try otp.json.encode(a, nums);
+    defer a.free(text);
+    const parsed = try otp.json.decode([nums.len]i64, a, text);
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(nums, parsed.value);
+    const external = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer external.deinit();
+    for (external.value.array.items, 0..) |v, i| {
+        if (i >= 2 and i <= 4) try std.testing.expect(v == .integer) else try std.testing.expect(v == .string);
+    }
+    for ([_]Pid{ Pid.zero, .{ .node = std.math.maxInt(u32), .id = std.math.maxInt(u64) } }) |pid| {
+        const bytes = try otp.json.encode(a, pid);
+        defer a.free(bytes);
+        const back = try otp.json.decode(Pid, a, bytes);
+        defer back.deinit();
+        try std.testing.expectEqual(pid, back.value);
+    }
+    for ([_][]const u8{ "\"<1.2.3>\"", "\"<0.01.2>\"", "\"<0.1.-1>\"", "\"<0.1.2.3>\"", "\"<0.4294967296.2>\"", "\"<0.1.18446744073709551616>\"", "{}", "[]", "null" }) |bad| {
+        if (otp.json.decode(Pid, a, bad)) |unexpected| {
+            unexpected.deinit();
+            return error.ExpectedInvalidPid;
+        } else |_| {}
+    }
+}
+
+test "json: strict fields, invalid syntax, nonfinite output and document limits" {
+    const a = std.testing.allocator;
+    const T = struct { value: u8 };
+    try std.testing.expectError(error.DuplicateField, otp.json.decode(T, a, "{\"value\":1,\"value\":2}"));
+    try std.testing.expectError(error.UnknownField, otp.json.decodeBorrowed(T, a, "{\"extra\":1}"));
+    try std.testing.expectError(error.MissingField, otp.json.decode(T, a, "{}"));
+    try std.testing.expectError(error.SyntaxError, otp.json.decode(T, a, "{\"value\":1}{}"));
+    try std.testing.expectError(error.Overflow, otp.json.decode(u8, a, "256"));
+    try std.testing.expectError(error.InvalidJson, otp.json.encode(a, std.math.inf(f64)));
+    const buf = try a.alloc(u8, otp.json.max_document_bytes + 1);
+    defer a.free(buf);
+    @memset(buf, ' ');
+    buf[0] = '1';
+    const exact = try otp.json.decode(u8, a, buf[0..otp.json.max_document_bytes]);
+    defer exact.deinit();
+    try std.testing.expectEqual(1, exact.value);
+    try std.testing.expectError(error.DocumentTooLarge, otp.json.decode(u8, a, buf));
+    try std.testing.expectError(error.DocumentTooLarge, otp.json.decodeBorrowed(u8, a, buf));
+    try std.testing.expectError(error.DocumentTooLarge, otp.json.encode(a, buf));
+}
+
+fn jsonAllocations(a: std.mem.Allocator) !void {
+    const doc = try otp.json.decode(JsonUpdate, a, json_update);
+    defer doc.deinit();
+    const bytes = try otp.json.encode(a, doc.value);
+    defer a.free(bytes);
+    const borrowed = try otp.json.decodeBorrowed(JsonUpdate, a, bytes);
+    defer borrowed.deinit();
+    try std.testing.expectEqualDeep(doc.value, borrowed.value);
+}
+test "json: clean up every partial allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, jsonAllocations, .{});
+}

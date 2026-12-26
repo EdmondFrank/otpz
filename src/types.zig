@@ -22,6 +22,25 @@ pub const Pid = struct {
         try w.print("<0.{d}.{d}>", .{ self.node, self.id });
     }
 
+    /// Read the same canonical <0.node.id> form emitted by the observer.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Pid {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        const text = try std.json.innerParse([]const u8, alloc, source, options);
+        if (text.len < 7 or text.len > 35 or !std.mem.startsWith(u8, text, "<0.") or text[text.len - 1] != '>') return error.UnexpectedToken;
+        const parts = text[3 .. text.len - 1];
+        const dot = std.mem.findScalar(u8, parts, '.') orelse return error.UnexpectedToken;
+        const node = parts[0..dot];
+        const id = parts[dot + 1 ..];
+        for ([_][]const u8{ node, id }) |digits| {
+            if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return error.InvalidNumber;
+            for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidNumber;
+        }
+        return .{
+            .node = std.fmt.parseInt(u32, node, 10) catch return error.InvalidNumber,
+            .id = std.fmt.parseInt(u64, id, 10) catch return error.InvalidNumber,
+        };
+    }
+
     /// JSON representation used by the observer API: the pid string.
     pub fn jsonStringify(self: Pid, jws: anytype) !void {
         try jws.print("\"<0.{d}.{d}>\"", .{ self.node, self.id });

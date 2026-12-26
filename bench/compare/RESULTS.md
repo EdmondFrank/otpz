@@ -574,3 +574,22 @@ included. An initial five-run comparison showed a 4.2% increase for filtered
 pipeline items. Nine further paired runs alternating execution order against
 `525c1de` gave 1,956.5 → 1,967.0 ns filtered, 2,010.4 → 2,019.0 ns for four
 stages and 81.7 → 81.7 ns per batched item. The larger difference did not persist.
+
+## v0.9.0 Phase 3 — typed JSON documents
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Medians of three calibrated runs of
+`zig build bench -- --json` on a small worker record with text, PID, count,
+boolean and float. Includes cleanup and result checks.
+
+| Operation | ns/op |
+| --- | ---: |
+| Allocate, encode and validate | 240.9 |
+| Decode owned | 237.7 |
+| Decode borrowed | 201.3 |
+| Encode and decode owned | 480.1 |
+
+Three alternating default-suite comparisons against `b5fb4de` gave EDF struct
+encode 31.6 → 32.7 ns, decode 51.8 → 49.5 ns and round trip 84.9 → 84.4 ns.
+EDF encoding uses a reusable buffer, unlike the allocating JSON case. The
+wire codec was unchanged. Python's JSON parser independently verified Tour 13's
+PID and exact wide integer string after a JSON → EDF → JSON conversion.

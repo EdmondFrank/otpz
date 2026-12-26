@@ -638,6 +638,45 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
+const JsonBench = struct {
+    alloc: Allocator,
+    text: []const u8,
+    const value = Worker{ .name = "worker", .pid = .{ .node = 3, .id = 99 }, .n = 42, .flag = true, .ratio = 0.5 };
+    fn encode(c: *const JsonBench) anyerror!void {
+        const bytes = try otp.json.encode(c.alloc, value);
+        defer c.alloc.free(bytes);
+        if (!std.mem.eql(u8, bytes, c.text)) return error.BadEncoding;
+    }
+    fn check(w: Worker) !void {
+        if (!w.pid.eql(value.pid) or !std.mem.eql(u8, w.name, value.name) or w.n != value.n or w.flag != value.flag or w.ratio != value.ratio) return error.BadValue;
+    }
+    fn owned(c: *const JsonBench) anyerror!void {
+        const doc = try otp.json.decode(Worker, c.alloc, c.text);
+        defer doc.deinit();
+        try check(doc.value);
+    }
+    fn borrowed(c: *const JsonBench) anyerror!void {
+        const doc = try otp.json.decodeBorrowed(Worker, c.alloc, c.text);
+        defer doc.deinit();
+        try check(doc.value);
+    }
+    fn roundtrip(c: *const JsonBench) anyerror!void {
+        const bytes = try otp.json.encode(c.alloc, value);
+        defer c.alloc.free(bytes);
+        const doc = try otp.json.decode(Worker, c.alloc, bytes);
+        defer doc.deinit();
+        try check(doc.value);
+    }
+    fn run(bench: *const Bench, a: Allocator) !void {
+        const c = JsonBench{ .alloc = a, .text = try otp.json.encode(a, value) };
+        defer a.free(c.text);
+        try bench.run("json.encode.struct", &c, encode, 1);
+        try bench.run("json.decode.owned", &c, owned, 1);
+        try bench.run("json.decode.borrowed", &c, borrowed, 1);
+        try bench.run("json.roundtrip.struct", &c, roundtrip, 1);
+    }
+};
+
 const SagaBench = struct {
     const Flow = otp.saga.Saga(SagaBench);
     balance: usize = 0,
@@ -1261,6 +1300,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--pipeline")) return PipelineBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--saga")) return SagaBench.run(&bench);
+        if (std.mem.eql(u8, arg, "--json")) return JsonBench.run(&bench, alloc);
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);
