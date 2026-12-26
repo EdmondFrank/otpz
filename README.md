@@ -159,6 +159,23 @@ before deduplication. Provider errors abort before dialing. Inspect each
 returned `result` for dial failures and free the outcome slice with `alloc`.
 Only use trusted providers. The caller controls refresh scheduling.
 
+### Distributed names
+
+Start `otp.global.start(node)` once on every participating node. The directory
+uses the reserved `$otpz_global_v1` local name. `try otp.global.register(node,
+"counter", pid)` exports the owner's existing local name or registers it if
+unnamed. `try otp.global.unregister(node, "counter", pid)` withdraws only the
+export. Local unregistration and owner exit also clear it.
+
+`try otp.global.resolve(node, "counter", 1000)` returns `winner` (optional
+PID), `claims` and `unavailable`. It queries the local directory and a snapshot
+of direct peers. The lowest unsigned node ID wins; other owners keep running.
+`unavailable` counts failed queries, **not disconnected nodes**. Different
+partitions can see different winners. This is routing, not a lock or authority
+to start a replacement. Export affects directory visibility, not RPC permissions.
+
+Run `zig build bench -- --cluster` to measure refresh and lookup costs.
+
 ### Typed RPC
 
 ```zig
@@ -389,7 +406,8 @@ phases/included apps and tree badges for dynamic, significant and
 authenticated distribution, optional mutual TLS, peer lifecycle, remote process
 operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
-- **Next — v0.4.0:** cluster coordination, discovery and application failover.
+- **v0.4.0 in progress:** discovery and distributed names implemented. Next:
+  process groups, membership subscriptions and application failover.
 - **v0.5.0–v0.6.0:** shared storage, standard behaviours and diagnostics.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

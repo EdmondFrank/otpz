@@ -407,6 +407,7 @@ pub const Proc = struct {
     io: std.Io,
     pid: Pid,
     name: ?[]const u8 = null,
+    exported: bool = false,
     name_buf: [128]u8 = undefined,
     behavior: Behavior,
     state: ProcState = .runnable,
@@ -1285,7 +1286,10 @@ pub const Node = struct {
         if (self.names.get(name)) |id| {
             if (self.procs.get(id)) |p| {
                 if (p.name) |n| {
-                    if (std.mem.eql(u8, n, name)) p.name = null;
+                    if (std.mem.eql(u8, n, name)) {
+                        p.name = null;
+                        p.exported = false;
+                    }
                 }
             }
             _ = self.names.remove(name);

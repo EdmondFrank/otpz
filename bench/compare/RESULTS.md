@@ -1,5 +1,22 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.4.0 discovery and names (otpz only)
+
+`zig build bench -- --cluster`, ReleaseFast, Zig 0.17.0, macOS arm64.
+Medians of three runs: one already-connected seed refresh **48.2 ns/op**
+(no provider or dial), two-node name resolution **38.83 µs/op** (one local
+and one authenticated loopback TCP query, no TLS). These are not connection
+setup or partition latency measurements. Same short smoke workloads as below:
+
+| Stage | Local 1:1 ops/s | Network 1:1 ops/s | Pub/sub (3,000) ops/s |
+|---|---:|---:|---:|
+| Before discovery | 41,495,205 | 399,645 | 7,463,448 |
+| Discovery | 23,369,717 | 389,683 | 9,696,970 |
+| Distributed names | 39,689,092 | 429,577 | 9,756,098 |
+
+Local ping varied substantially. Five extra local-only runs after discovery
+had a median of 37,944,055 ops/s; no stable speedup is implied.
+
 ## v0.3.0 distribution phase checks (otpz only)
 
 Zig 0.17.0, macOS arm64, ReleaseFast benchmarks over authenticated loopback

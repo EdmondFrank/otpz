@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.4.0 — cluster coordination & discovery.** The four v0.3.0 phases
+**In progress: v0.4.0 — cluster coordination & discovery.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -319,13 +319,18 @@ Use verified TLS outside trusted networks. See tours 09 and 10.
 **Phase 1 — static peers and pluggable discovery (complete).** Explicit,
 additive refresh with bounded candidates and authenticated name checks.
 
-**Phase 2 — distributed names.** Add distributed names with
-explicit conflict resolution and process groups with membership subscriptions
-([global](https://www.erlang.org/doc/apps/kernel/global.html),
-[pg](https://www.erlang.org/doc/apps/kernel/pg.html)). Document topology and
-partition guarantees before adding multi-hop routes where needed. Exercise
-application start/stop, takeover and failover under partition and rejoin;
-a lost connection alone is not proof that the old owner stopped.
+**Phase 2 — distributed names (complete).** The opt-in directory resolves
+exported names across direct peers. Lowest node ID wins among visible claims;
+no consensus or automatic termination. Three-node tests cover partition,
+rejoin, withdrawal and owner exit. See [global](https://www.erlang.org/doc/apps/kernel/global.html).
+
+**Phase 3 — process groups (next).** Group membership and subscriptions
+([pg](https://www.erlang.org/doc/apps/kernel/pg.html)), including cleanup and
+reconciliation on reconnect. Document topology before adding multi-hop routes.
+
+**Phase 4 — distributed applications.** Exercise start/stop, takeover and
+failover under partition and rejoin. A lost connection alone is not proof
+that the old owner stopped.
 
 ## Follow-on milestones
 

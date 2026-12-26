@@ -6266,3 +6266,81 @@ test "discovery: stable static precedence, provider lifetime, bounded refresh an
     try std.testing.expectEqual(0, empty.len);
     try std.testing.expect(n.dist.connected(b.id));
 }
+
+test "global: export ownership, local collisions, withdrawal and process reuse" {
+    const g = otp.global;
+    const node = try makeTestNode(std.testing.allocator, "exports");
+    defer node.deinit();
+    const p = try CounterSrv.start(node, .{}, .{ .name = "private" });
+    const q = try CounterSrv.start(node, .{}, .{});
+    try std.testing.expectError(error.DirectoryNotStarted, g.register(node, "private", p));
+    _ = try g.start(node);
+    try std.testing.expectError(error.NameTaken, g.start(node));
+    try std.testing.expectError(error.InvalidName, g.register(node, "", p));
+    try std.testing.expectError(error.InvalidName, g.register(node, &@as([129]u8, @splat('a')), p));
+    try std.testing.expectError(error.InvalidTimeout, g.resolve(node, "private", 0));
+    try std.testing.expectError(error.NoProcess, g.register(node, "private", Pid.zero));
+    try std.testing.expect((try g.resolve(node, "private", 1000)).winner == null);
+    try g.register(node, "private", p);
+    try g.register(node, "private", p);
+    try std.testing.expectError(error.NameTaken, g.register(node, "private", q));
+    try std.testing.expectError(error.NotOwner, g.unregister(node, "private", q));
+    try g.unregister(node, "private", p);
+    try std.testing.expectEqual(p, node.whereis("private").?);
+    try std.testing.expectEqual(0, (try g.resolve(node, "private", 1000)).claims);
+    try g.register(node, "private", p);
+    node.unregisterName("private");
+    try node.registerName(p, "renamed");
+    try std.testing.expectEqual(0, (try g.resolve(node, "renamed", 1000)).claims);
+    try g.register(node, "renamed", p);
+    node.kill(p);
+    try std.testing.expect(runtime.waitDead(node, p, 1000));
+    _ = try CounterSrv.start(node, .{}, .{ .name = "renamed" });
+    try std.testing.expectEqual(0, (try g.resolve(node, "renamed", 1000)).claims);
+}
+
+test "global: three-node mesh, deterministic conflict, partition, rejoin and promotion" {
+    const g = otp.global;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const addr_b = "127.0.0.1:49682";
+    const addr_c = "127.0.0.1:49683";
+    const a = try Node.init(alloc, io, "global-a", .{ .cookie = "fixture", .log_sink = .none });
+    defer a.deinit();
+    const b = try Node.init(alloc, io, "global-b", .{ .cookie = "fixture", .log_sink = .none, .listen = addr_b });
+    defer b.deinit();
+    const c = try Node.init(alloc, io, "global-c", .{ .cookie = "fixture", .log_sink = .none, .listen = addr_c });
+    defer c.deinit();
+    _ = try g.start(a);
+    _ = try g.start(b);
+    const seeds = otp.discovery.Sources{ .peers = &.{ .{ .name = b.name, .address = addr_b }, .{ .name = c.name, .address = addr_c } } };
+    const outcomes = try otp.discovery.refresh(a, seeds, alloc);
+    defer alloc.free(outcomes);
+    for (outcomes) |out| try out.result;
+    try std.testing.expectEqual(1, (try g.resolve(a, "svc", 1000)).unavailable);
+    _ = try g.start(c);
+    _ = try b.dist.connect(addr_c);
+    try awaitPeer(c, b.id, true);
+    const left = try CounterSrv.start(b, .{}, .{});
+    const right = try CounterSrv.start(c, .{}, .{});
+    try g.register(b, "svc", left);
+    try g.register(c, "svc", right);
+    const winner = if (b.id < c.id) left else right;
+    const backup = if (b.id < c.id) right else left;
+    for ([_]*Node{ a, b, c }) |n| {
+        const result = try g.resolve(n, "svc", 1000);
+        try std.testing.expectEqual(2, result.claims);
+        try std.testing.expectEqual(0, result.unavailable);
+        try std.testing.expectEqual(winner, result.winner.?);
+    }
+    a.dist.disconnect(winner.node);
+    try std.testing.expectEqual(backup, (try g.resolve(a, "svc", 1000)).winner.?);
+    const rejoin = try otp.discovery.refresh(a, seeds, alloc);
+    defer alloc.free(rejoin);
+    for (rejoin) |out| try out.result;
+    try std.testing.expectEqual(winner, (try g.resolve(a, "svc", 1000)).winner.?);
+    const owner = if (winner.node == b.id) b else c;
+    owner.kill(winner);
+    try std.testing.expect(runtime.waitDead(owner, winner, 1000));
+    try std.testing.expectEqual(backup, (try g.resolve(a, "svc", 1000)).winner.?);
+}

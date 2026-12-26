@@ -561,6 +561,40 @@ fn getRun(c: *const GetCtx) anyerror!void {
 // main
 // ---------------------------------------------------------------------------
 
+const ClusterBench = struct {
+    node: *Node,
+    owner: Pid,
+    sources: otp.discovery.Sources,
+
+    fn refresh(c: *const ClusterBench) anyerror!void {
+        const results = try otp.discovery.refresh(c.node, c.sources, c.node.alloc);
+        defer c.node.alloc.free(results);
+        try results[0].result;
+    }
+    fn resolve(c: *const ClusterBench) anyerror!void {
+        const result = try otp.global.resolve(c.node, "sink", 2000);
+        if (result.unavailable != 0 or result.claims != 1 or !result.winner.?.eql(c.owner)) return error.BadResolution;
+    }
+};
+
+fn clusterBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
+    var cookie: [32]u8 = undefined;
+    try io.randomSecure(&cookie);
+    const address = "127.0.0.1:49684";
+    const host = try Node.init(alloc, io, "bench-host", .{ .listen = address, .cookie = &cookie, .log_sink = .none });
+    defer host.deinit();
+    const client = try Node.init(alloc, io, "bench-client", .{ .cookie = &cookie, .log_sink = .none });
+    defer client.deinit();
+    _ = try otp.global.start(host);
+    _ = try otp.global.start(client);
+    const owner = try SinkSrv.start(host, {}, .{});
+    try otp.global.register(host, "sink", owner);
+    const ctx = ClusterBench{ .node = client, .owner = owner, .sources = .{ .peers = &.{.{ .name = "bench-host", .address = address }} } };
+    try ctx.refresh();
+    try bench.run("discovery.refresh.connected", &ctx, ClusterBench.refresh, 1);
+    try bench.run("global.resolve.two_nodes", &ctx, ClusterBench.resolve, 1);
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa_state: std.heap.SafeAllocator = .init(init.gpa, .{});
     defer {
@@ -569,6 +603,9 @@ pub fn main(init: std.process.Init) !void {
     const alloc = gpa_state.allocator();
     const io = init.io;
     const bench = Bench{ .io = io };
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    if (args.next()) |arg| if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
     var encbuf = otp.edf.Buffer.init(alloc);
     defer encbuf.deinit();
 
