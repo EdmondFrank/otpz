@@ -490,7 +490,7 @@ allocated bytes. Keep vtables immutable and alive while registered.
 - `softPurge` returns `true` on retirement, `false` for current-only,
   `ModuleNotLoaded` for unknown names and `ModuleBusy` for pinned old code
   or an active upgrade. Legacy `purge` returns 1 on retirement and 0 otherwise.
-  Neither operation kills actors or unloads native binaries.
+  Neither kills actors. Retirement releases a host-provided lease, if any.
 - Call `upgrade` outside the scheduler. `upgradeTimeout(node, name, ms)`
   overrides the 2,000 ms default. Deadlines are cooperative: synchronous
   delivery or a blocking callback can delay return. Success counts confirmed
@@ -498,6 +498,32 @@ allocated bytes. Keep vtables immutable and alive while registered.
   completed changes stand, failed actors keep their old state and queued
   requests expire. Inspect `whichModules` (`old_procs`, `old_starting`,
   `upgrading`) and retry remaining actors before purging.
+
+### Host loaders and rolling upgrades
+
+For host-managed code, pass a trusted local adapter instead of a bare vtable:
+
+```zig
+const loader = otp.hotload.Loader{ .context = &host, .acquire = Host.acquire };
+try otp.hotload.loadWith(node, "counter", 2, loader);
+_ = try otp.hotload.upgrade(node, "counter");
+_ = try otp.hotload.softPurge(node, "counter");
+```
+
+`acquire(context, name, vsn)` returns `!otp.hotload.LoadedModule` with
+`name`, `vsn`, `vt`, `handle` and `release`. Return an independent lease
+on every success. The registry checks identity and releases redundant or
+rejected acquisitions immediately. A resident version keeps its lease until
+safe retirement or node teardown. Call from a management thread. The host
+must authenticate artifacts, check ABI compatibility and keep callbacks and
+handles valid. No paths or loading commands are accepted over RPC.
+
+Roll one node at a time: keep request and reply formats compatible, migrate,
+check service replies and old references, then retire and advance. Pause on
+failure; other nodes are not rolled back automatically. The loopback test
+keeps a caller connected to two service nodes, queues a call across each
+upgrade and retries a refused second deployment. It uses compiled-in vtables,
+not OS dynamic linking or different otpz runtime builds.
 
 Run `zig build bench -- --modules` to measure registry operations.
 
@@ -667,7 +693,7 @@ here to register the process name and to open the results collector's file).
   Fiber stacks are pooled lazily by size and do not grow mid-execution; pass
   `SpawnOptions.stack_bytes` when a process needs a larger stack.
 - Hot code loading is in-process (two-version module registry, Erlang-style);
-  loading new native code from a shared library is left as an extension point.
+  `hotload.loadWith` takes a trusted host adapter, not a built-in shared-library loader.
 
 ## Structured logging
 
@@ -800,8 +826,10 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   explicit distributed application placement.
 - **v0.5.0 implemented:** typed sets, persistent terms, registry metadata,
   supervised event handlers and bounded worker pools.
-- **v0.6.0:** diagnostics and observability.
-- **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
+- **v0.6.0 implemented:** diagnostics and observability.
+- **v0.7.0 implemented:** typed migration, safe purge, local release plans,
+  mixed-version service tests and host loader leases.
+- **v0.8.0–v1.0.0:** reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.
 
 See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)

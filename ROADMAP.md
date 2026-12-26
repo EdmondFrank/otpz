@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.7.0 — hot upgrades & release management.** The four v0.3.0 phases
+**Next: v0.8.0 — testing & fault injection.** All four v0.7.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -361,7 +361,7 @@ unattended election and recovery after coordinator loss.
 - **Phase 4 (complete):** opt-in, bounded abnormal-exit snapshots, exclusive
   JSON export, read-only observer and CLI integration. See `zig build bench -- --dumps`.
 
-### v0.7.0 — Hot upgrades & release management
+### v0.7.0 — Hot upgrades & release management (complete)
 
 1. [x] Typed `gen_server` and `gen_statem` state migration: bounded local
    `code_change` batches, ownership, suspension preservation and rollback.
@@ -369,7 +369,9 @@ unattended election and recovery after coordinator loss.
    purge while old code is referenced. Report failed or timed-out upgrades.
 3. [x] Plan dependency-ordered local upgrades and reverse downgrades with
    `otp.release`; commit typed state across application groups atomically.
-4. [ ] Exercise mixed-version rolling upgrades and pluggable native loading.
+4. [x] Exercise rolling EDF service upgrades over live RPC sessions and add
+   a trusted host loader interface with version-scoped leases. This tests
+   mixed application versions, not different wire protocols or a platform ABI.
 
 See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 

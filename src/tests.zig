@@ -8186,3 +8186,155 @@ test "release: prepare in graph order, preflight every app and roll back either 
         try std.testing.expectEqual(1, try S.call(n, pid, .read, 1000));
     }
 }
+
+const TestLoader = struct {
+    opens: usize = 0,
+    closes: usize = 0,
+    mismatch: bool = false,
+    reject: bool = false,
+    vt: *const hotload.ModuleVTable = &hot_v1.vtable,
+
+    fn loader(self: *TestLoader) hotload.Loader {
+        return .{ .context = self, .acquire = acquire };
+    }
+    fn acquire(raw: *anyopaque, name: []const u8, vsn: u64) !hotload.LoadedModule {
+        const self: *TestLoader = @ptrCast(@alignCast(raw));
+        if (self.reject) return error.UntrustedModule;
+        self.opens += 1;
+        return .{ .name = if (self.mismatch) "wrong" else name, .vsn = vsn, .vt = self.vt, .handle = self, .release = close };
+    }
+    fn close(raw: *anyopaque) void {
+        const self: *TestLoader = @ptrCast(@alignCast(raw));
+        self.closes += 1;
+        std.debug.assert(self.closes <= self.opens);
+    }
+};
+
+fn loaderAllocation(a: std.mem.Allocator) !void {
+    var host = TestLoader{};
+    defer std.debug.assert(host.opens == host.closes);
+    var registry = hotload.Registry.init(a, std.testing.io);
+    defer registry.deinit();
+    try registry.loadWith("one", 1, host.loader());
+    try registry.loadWith("one", 2, host.loader());
+    try registry.loadWith("two", 1, host.loader());
+}
+
+test "hotload: loader leases unwind on allocation failure and rejected installations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loaderAllocation, .{});
+    var host = TestLoader{};
+    {
+        const n = try makeTestNode(std.testing.allocator, "loader-ownership");
+        defer n.deinit();
+        const load = hotload.loadWith;
+        const loader = host.loader();
+        const fails = std.testing.expectError;
+        try fails(error.InvalidVersion, load(n, "one", 0, loader));
+        try fails(error.InvalidName, load(n, "", 1, loader));
+        host.reject = true;
+        try fails(error.UntrustedModule, load(n, "one", 1, loader));
+        try std.testing.expectEqual(0, host.opens);
+        host.reject = false;
+        host.mismatch = true;
+        try fails(error.ModuleMismatch, load(n, "one", 1, loader));
+        try fails(error.ModuleNotLoaded, hotload.softPurge(n, "one"));
+        host.mismatch = false;
+        try load(n, "one", 1, loader);
+        try load(n, "one", 1, loader);
+        try fails(error.VersionConflict, hotload.load(n, "one", 1, host.vt));
+        host.vt = &hot_v2.vtable;
+        try fails(error.VersionConflict, load(n, "one", 1, loader));
+        try load(n, "one", 2, loader);
+        try fails(error.PurgeRequired, load(n, "one", 3, loader));
+        try std.testing.expectEqual(2, host.opens - host.closes);
+        try std.testing.expect(try hotload.softPurge(n, "one"));
+        try std.testing.expectEqual(1, host.opens - host.closes);
+        const Check = struct {
+            fn run(node: *Node, raw: *anyopaque) void {
+                const h: *TestLoader = @ptrCast(@alignCast(raw));
+                std.testing.expectError(error.WouldBlock, hotload.loadWith(node, "one", 4, h.loader())) catch unreachable;
+                std.testing.expectError(error.WouldBlock, hotload.softPurge(node, "one")) catch unreachable;
+            }
+        };
+        try load(n, "one", 3, loader);
+        n.runOnScheduler(Check.run, &host);
+        try std.testing.expectEqual(2, host.opens - host.closes);
+    }
+    try std.testing.expectEqual(host.opens, host.closes);
+}
+
+const RollingPeer = struct {
+    const name = "rolling-service";
+    const get: HotV1.Request = .get;
+    fn startPeer(client: *Node, label: []const u8, cookie: []const u8, host: *TestLoader) !*Node {
+        const n = try Node.init(std.testing.allocator, std.testing.io, label, .{ .log_sink = .none, .cookie = cookie, .listen = "127.0.0.1:0" });
+        errdefer n.deinit();
+        try hotload.loadWith(n, name, 1, host.loader());
+        _ = try hotload.start(n, name, HotV1.Args{ .start = 5 }, .{ .name = name });
+        var buf: [64]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "{f}", .{n.dist.server.?.socket.address});
+        try std.testing.expectEqual(n.id, try client.dist.connectNamed(label, addr));
+        return n;
+    }
+    fn read(client: *Node, n: *Node, expected: i64) !void {
+        try std.testing.expectEqual(expected, try otp.rpc.call(client, n.id, name, get, i64, 2000, client.alloc));
+    }
+    fn advance(client: *Node, n: *Node, host: *TestLoader) !void {
+        host.vt = &hot_v2.vtable;
+        try hotload.loadWith(n, name, 2, host.loader());
+        try std.testing.expectError(error.ModuleBusy, hotload.softPurge(n, name));
+        try std.testing.expectEqual(0, host.closes);
+        const pid = n.whereis(name) orelse return error.NoProcess;
+        try sys.@"suspend"(n, pid, 1000);
+        var pending = try otp.rpc.request(client, n.id, name, get, i64, 3000);
+        defer pending.deinit();
+        var arena = std.heap.ArenaAllocator.init(n.alloc);
+        defer arena.deinit();
+        for (0..500) |_| {
+            const status = try sys.getStatus(n, pid, 1000, arena.allocator());
+            if (status.mailbox_len != 0) break;
+            sleepMs(1);
+        } else return error.Timeout;
+        try std.testing.expectEqual(1, try hotload.upgrade(n, name));
+        try std.testing.expect(try hotload.softPurge(n, name));
+        try std.testing.expectEqual(1, host.closes);
+        try std.testing.expect(!pending.ready());
+        try sys.@"resume"(n, pid, 1000);
+        try std.testing.expectEqual(105, try pending.collect(client.alloc));
+        try read(client, n, 105);
+    }
+};
+
+test "release: rolling EDF service upgrades keep live RPC sessions across mixed versions" {
+    const R = RollingPeer;
+    var first = TestLoader{};
+    var second = TestLoader{};
+    var cookie: [32]u8 = undefined;
+    std.testing.io.random(&cookie);
+    {
+        const c = try Node.init(std.testing.allocator, std.testing.io, "roll-client", .{ .log_sink = .none, .cookie = &cookie });
+        defer c.deinit();
+        const a = try R.startPeer(c, "roll-a", &cookie, &first);
+        defer a.deinit();
+        const b = try R.startPeer(c, "roll-b", &cookie, &second);
+        defer b.deinit();
+        const sa = c.dist.session(a.id);
+        const sb = c.dist.session(b.id);
+        try R.read(c, a, 5);
+        try R.read(c, b, 5);
+        try R.advance(c, a, &first);
+        second.reject = true;
+        try std.testing.expectError(error.UntrustedModule, hotload.loadWith(b, R.name, 2, second.loader()));
+        try R.read(c, b, 5);
+        const add: HotV1.Request = .{ .add = 2 };
+        try std.testing.expectEqual(7, try otp.rpc.call(c, a.id, R.name, add, i64, 2000, c.alloc));
+        try R.read(c, a, 307);
+        second.reject = false;
+        try R.advance(c, b, &second);
+        try R.read(c, a, 307);
+        try std.testing.expectEqual(sa, c.dist.session(a.id));
+        try std.testing.expectEqual(sb, c.dist.session(b.id));
+    }
+    try std.testing.expectEqual(first.opens, first.closes);
+    try std.testing.expectEqual(second.opens, second.closes);
+}

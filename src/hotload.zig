@@ -54,11 +54,39 @@ pub const ModuleVTable = struct {
     terminate: ?*const fn (ctx: *Ctx, state: []const u8, reason: ExitReason) void = null,
 };
 
+/// A trusted host adapter resolves an allowlisted module identity. Each
+/// successful acquisition transfers one independent lease, even on a cache hit.
+pub const Loader = struct {
+    context: *anyopaque,
+    acquire: *const fn (*anyopaque, []const u8, u64) anyerror!LoadedModule,
+};
+
+/// The host keeps the vtable and its code alive until release. The release
+/// trampoline itself must live in the host, not the image being unloaded.
+pub const LoadedModule = struct {
+    name: []const u8,
+    vsn: u64,
+    vt: *const ModuleVTable,
+    handle: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
+const Lease = struct {
+    handle: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
 pub const Version = struct {
     vsn: u64,
     vt: *const ModuleVTable,
     pids: std.ArrayList(Pid) = .empty,
     starting: usize = 0,
+    lease: ?Lease = null,
+
+    fn deinit(self: *Version, alloc: Allocator) void {
+        self.pids.deinit(alloc);
+        if (self.lease) |lease| lease.release(lease.handle);
+    }
 
     fn remove(self: *Version, pid: Pid) void {
         for (self.pids.items, 0..) |id, i| {
@@ -106,7 +134,7 @@ pub const Registry = struct {
 
     pub fn deinit(self: *Registry) void {
         for (self.entries.items) |*e| {
-            for (e.versions.items) |*v| v.pids.deinit(self.alloc);
+            for (e.versions.items) |*v| v.deinit(self.alloc);
             e.versions.deinit(self.alloc);
             self.alloc.free(e.name);
         }
@@ -121,6 +149,23 @@ pub const Registry = struct {
     }
 
     pub fn load(self: *Registry, name: []const u8, vsn: u64, vt: *const ModuleVTable) !void {
+        _ = try self.install(name, vsn, vt, null);
+    }
+
+    /// Acquire outside the mutex. A concurrent installation may win; in that
+    /// case return the spare lease after install has released the mutex.
+    pub fn loadWith(self: *Registry, name: []const u8, vsn: u64, loader: Loader) !void {
+        if (runtime.inScheduler()) return error.WouldBlock;
+        if (name.len == 0) return error.InvalidName;
+        if (vsn == 0) return error.InvalidVersion;
+        const loaded = try loader.acquire(loader.context, name, vsn);
+        var adopted = false;
+        defer if (!adopted) loaded.release(loaded.handle);
+        if (loaded.vsn != vsn or !std.mem.eql(u8, loaded.name, name)) return error.ModuleMismatch;
+        adopted = try self.install(name, vsn, loaded.vt, .{ .handle = loaded.handle, .release = loaded.release });
+    }
+
+    fn install(self: *Registry, name: []const u8, vsn: u64, vt: *const ModuleVTable, lease: ?Lease) !bool {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (name.len == 0) return error.InvalidName;
@@ -128,17 +173,18 @@ pub const Registry = struct {
         if (self.find(name)) |e| {
             const versions = e.versions.items;
             const current = versions[versions.len - 1];
-            if (current.vsn == vsn and current.vt == vt) return;
+            if (current.vsn == vsn and current.vt == vt and (current.lease == null) == (lease == null)) return false;
             for (versions) |v| if (v.vsn == vsn) return error.VersionConflict;
             if (versions.len == 2) return error.PurgeRequired;
-            try e.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt });
-            return;
+            try e.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt, .lease = lease });
+            return true;
         }
         var entry = Entry{ .name = try self.alloc.dupe(u8, name) };
         errdefer self.alloc.free(entry.name);
         errdefer entry.versions.deinit(self.alloc);
-        try entry.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt });
+        try entry.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt, .lease = lease });
         try self.entries.append(self.alloc, entry);
+        return true;
     }
 };
 
@@ -299,6 +345,12 @@ pub fn load(node: *Node, name: []const u8, vsn: u64, vt: *const ModuleVTable) !v
     return node.modules.load(name, vsn, vt);
 }
 
+/// Install a host-provided module locally. Never accepts a path from the wire.
+pub fn loadWith(node: *Node, name: []const u8, vsn: u64, loader: Loader) !void {
+    if (node.shutting_down.load(.acquire)) return error.ShuttingDown;
+    return node.modules.loadWith(name, vsn, loader);
+}
+
 /// Spawn a process running the current version of module `name`.
 pub fn start(node: *Node, name: []const u8, args: anytype, opts: runtime.SpawnOptions) !Pid {
     const args_bytes = try edf.encode(node.alloc, args);
@@ -417,13 +469,16 @@ pub fn upgradeTimeout(node: *Node, name: []const u8, timeout_ms: u32) !usize {
 pub fn softPurge(node: *Node, name: []const u8) !bool {
     const reg = &node.modules;
     reg.mu.lockUncancelable(reg.io);
-    defer reg.mu.unlock(reg.io);
-    const e = reg.find(name) orelse return error.ModuleNotLoaded;
-    if (e.versions.items.len == 1) return false;
-    const old = e.versions.items[0];
-    if (e.active != null or old.starting != 0 or old.pids.items.len != 0) return error.ModuleBusy;
-    var retired = e.versions.orderedRemove(0);
-    retired.pids.deinit(reg.alloc);
+    var retired = blk: {
+        defer reg.mu.unlock(reg.io);
+        const e = reg.find(name) orelse return error.ModuleNotLoaded;
+        if (e.versions.items.len == 1) return false;
+        const old = e.versions.items[0];
+        if (e.active != null or old.starting != 0 or old.pids.items.len != 0) return error.ModuleBusy;
+        if (old.lease != null and runtime.inScheduler()) return error.WouldBlock;
+        break :blk e.versions.orderedRemove(0);
+    };
+    retired.deinit(reg.alloc);
     return true;
 }
 

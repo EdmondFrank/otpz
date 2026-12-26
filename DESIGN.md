@@ -135,6 +135,25 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Host-managed module lifetime
+
+`hotload.loadWith` acquires a host lease outside the registry lock. The host
+must allowlist identities and verify image provenance and compatibility before
+executing code. This Zig vtable is not a stable cross-compiler C ABI. An
+adapter can bridge a native ABI, but otpz never resolves arbitrary file paths.
+A bare `load` is a borrowed vtable; it cannot substitute for a leased registration
+of the same version. Each successful acquisition needs an independent reference
+because a duplicate or racing install may immediately release its own handle.
+
+Publication transfers the lease only after registry allocation succeeds.
+Startup reservations, actor membership through termination and active upgrades
+protect the resident version. Purge detaches the version under the mutex and
+runs the host release callback after unlocking. Node teardown releases remaining
+leases after scheduler shutdown. The host trampoline must outlive the image,
+be thread-safe and infallible, and not reenter a tearing-down node. The host
+must track any code references outside the registry, including background work;
+releasing a registry lease alone does not prove a library can be unmapped.
+
 ## Local release plans
 
 `release.plan` reuses the application startup dependency walk. Unlike startup,

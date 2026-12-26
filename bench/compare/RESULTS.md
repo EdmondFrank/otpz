@@ -435,3 +435,20 @@ mixed typed round trip 4,162.6 → 4,245.2 ns (+2.0%); rollback 2,033.6 →
 2,062.4 ns (+1.4%). Both ranges overlapped; these small differences are
 reported rather than treated as a demonstrated regression. Measurements
 exclude peer communication, application restarts and native code loading.
+
+## v0.7.0 Phase 4 — host loader leases and rolling service upgrades
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five alternating `--modules` runs
+against a fresh `1df40ad` build, medians in ns/op:
+
+| Operation | Baseline | Phase 4 |
+| --- | ---: | ---: |
+| Bare load and idle purge | 12.6 | 11.5 |
+| Reject pinned purge | 8.3 | 5.3 |
+| Load, migrate one actor and retire | 3,169.3 | 3,040.6 |
+| Host acquire, install and retire | — | 17.7 |
+
+The adapter returns a compiled-in vtable and checks outstanding lease counts.
+No filesystem access, signature verification or dynamic linker cost is included.
+Short timings vary; no repeatable slowdown appeared on the existing workloads.
+The three-node rolling RPC test checks correctness, not network throughput.

@@ -734,6 +734,22 @@ const ModuleBench = struct {
     node: *Node,
     version: u64 = 1,
 
+    leases: usize = 0,
+
+    fn acquire(raw: *anyopaque, name: []const u8, vsn: u64) !hot.LoadedModule {
+        const c: *ModuleBench = @ptrCast(@alignCast(raw));
+        c.leases += 1;
+        return .{ .name = name, .vsn = vsn, .vt = vt, .handle = c, .release = releaseLease };
+    }
+    fn releaseLease(raw: *anyopaque) void {
+        const c: *ModuleBench = @ptrCast(@alignCast(raw));
+        c.leases -= 1;
+    }
+    fn leased(c: *ModuleBench) anyerror!void {
+        c.version += 1;
+        try hot.loadWith(c.node, "leased", c.version, .{ .context = c, .acquire = acquire });
+        if (!try hot.softPurge(c.node, "leased") or c.leases != 1) return error.BadLeaseCount;
+    }
     fn cycle(c: *ModuleBench) anyerror!void {
         c.version += 1;
         try hot.load(c.node, "idle", c.version, vt);
@@ -765,6 +781,8 @@ const ModuleBench = struct {
         if (try hot.upgrade(n, "live") != 1 or !try hot.softPurge(n, "live")) return error.NotMigrated;
         c.version = 2;
         try bench.run("modules.load_upgrade_purge", &c, migrate, 1);
+        try hot.loadWith(n, "leased", c.version, .{ .context = &c, .acquire = acquire });
+        try bench.run("modules.leased_load_purge", &c, leased, 1);
     }
 };
 
