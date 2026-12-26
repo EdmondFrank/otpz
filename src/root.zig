@@ -10,6 +10,7 @@ pub const supervisor = @import("supervisor.zig");
 pub const distributed_application = @import("distributed_application.zig");
 pub const application = @import("application.zig");
 pub const sys = @import("sys.zig");
+pub const ets = @import("ets.zig");
 pub const pg = @import("pg.zig");
 pub const global = @import("global.zig");
 pub const discovery = @import("discovery.zig");

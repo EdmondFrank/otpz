@@ -6639,3 +6639,137 @@ test "distributed application: timed-out start retains its claim until acknowled
     try std.testing.expect(otp.application.isRunning(c, "singleton"));
     try placement.stop();
 }
+
+const TestSet = otp.ets.Table([]const u8, i64);
+const TableOwner = struct {
+    pub const State = void;
+    pub const Request = union(enum) { create: otp.ets.Access, write: u64, transfer: struct { id: u64, to: Pid }, drop: u64 };
+    pub const Reply = struct { id: u64 = 0, status: enum { ok, denied, missing, same } = .ok };
+    pub fn init(_: std.mem.Allocator, _: void) !State {}
+    pub fn handle_call(_: *State, ctx: *gen_server.Context, _: Pid, _: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        const result = execute(ctx.node, req) catch |err| return .{ .reply = .{ .status = switch (err) {
+            error.AccessDenied => .denied,
+            error.NoProcess => .missing,
+            error.SameOwner => .same,
+            else => return err,
+        } } };
+        return .{ .reply = result };
+    }
+    fn execute(node: *Node, req: Request) !Reply {
+        switch (req) {
+            .create => |access| {
+                const t = try TestSet.create(node, .{ .access = access, .max_entries = 2 });
+                try t.put("counter", 0);
+                return .{ .id = t.id };
+            },
+            .write => |id| try (TestSet{ .node = node, .id = id }).put("counter", 1),
+            .transfer => |r| try (TestSet{ .node = node, .id = r.id }).giveAway(r.to),
+            .drop => |id| try (TestSet{ .node = node, .id = id }).drop(),
+        }
+        return .{};
+    }
+};
+const OwnerServer = gen_server.Server(TableOwner);
+fn testSet(node: *Node, owner: Pid, access: otp.ets.Access) !TestSet {
+    const reply = try OwnerServer.call(node, owner, .{ .create = access }, 1000);
+    return .{ .node = node, .id = reply.id };
+}
+
+test "ets: access modes, typed handles, transfer and owner cleanup" {
+    const n = try makeTestNode(std.testing.allocator, "tables");
+    defer n.deinit();
+    const owner = try OwnerServer.start(n, {}, .{});
+    const next = try OwnerServer.start(n, {}, .{});
+    try std.testing.expectError(error.NotInProcess, TestSet.create(n, .{}));
+    const private = try testSet(n, owner, .private);
+    const t = try testSet(n, owner, .protected);
+    try std.testing.expectError(error.AccessDenied, private.get("counter"));
+    try std.testing.expectError(error.AccessDenied, t.put("counter", 4));
+    try std.testing.expectError(error.AccessDenied, t.drop());
+    const wrong = otp.ets.Table(u32, u32){ .node = n, .id = t.id };
+    try std.testing.expectError(error.WrongTableType, wrong.get(0));
+    try std.testing.expectEqual(.denied, (try OwnerServer.call(n, next, .{ .write = t.id }, 1000)).status);
+    try std.testing.expectEqual(.same, (try OwnerServer.call(n, owner, .{ .transfer = .{ .id = t.id, .to = owner } }, 1000)).status);
+    try std.testing.expectEqual(.missing, (try OwnerServer.call(n, owner, .{ .transfer = .{ .id = t.id, .to = Pid.zero } }, 1000)).status);
+    try std.testing.expectEqual(.ok, (try OwnerServer.call(n, owner, .{ .transfer = .{ .id = t.id, .to = next } }, 1000)).status);
+    try std.testing.expectEqual(.denied, (try OwnerServer.call(n, owner, .{ .drop = t.id }, 1000)).status);
+    n.kill(owner);
+    try std.testing.expect(runtime.waitDead(n, owner, 1000));
+    try std.testing.expectError(error.TableGone, private.count());
+    try std.testing.expectEqual(.ok, (try OwnerServer.call(n, next, .{ .write = t.id }, 1000)).status);
+    try std.testing.expectEqual(1, (try t.get("counter")).?);
+    try std.testing.expectEqual(.ok, (try OwnerServer.call(n, next, .{ .drop = t.id }, 1000)).status);
+    try std.testing.expectError(error.TableGone, t.get("counter"));
+}
+
+test "ets: copied keys, capacity, replace and overflow are atomic" {
+    const n = try makeTestNode(std.testing.allocator, "updates");
+    defer n.deinit();
+    const owner = try OwnerServer.start(n, {}, .{});
+    const t = try testSet(n, owner, .public);
+    var key = [_]u8{ 'a', 'b' };
+    try std.testing.expect(try t.insertNew(&key, 8));
+    key[0] = 'x';
+    try std.testing.expectEqual(8, (try t.get("ab")).?);
+    try std.testing.expect(!try t.insertNew("ab", 1));
+    try std.testing.expectError(error.TableFull, t.put("other", 3));
+    try std.testing.expect(!try t.compareExchange("ab", 1, 3));
+    try std.testing.expect(try t.compareExchange("ab", 8, 9));
+    try std.testing.expectEqual(9, (try t.take("ab")).?);
+    try std.testing.expect(try t.take("ab") == null);
+    try std.testing.expectError(error.NotFound, t.add("ab", 1));
+    try t.put("counter", std.math.maxInt(i64));
+    try std.testing.expectError(error.Overflow, t.add("counter", 1));
+    try std.testing.expectEqual(std.math.maxInt(i64), (try t.get("counter")).?);
+    try t.put("counter", std.math.minInt(i64));
+    try std.testing.expectError(error.Overflow, t.add("counter", -1));
+    try std.testing.expectEqual(1, try t.count());
+}
+
+const TableRace = struct {
+    t: TestSet,
+    reads: std.atomic.Value(u32) = .init(0),
+    gone: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    fn increment(self: *TableRace) void {
+        for (0..2000) |_| _ = self.t.add("counter", 1) catch return self.failed.store(true, .release);
+    }
+    fn read(self: *TableRace) void {
+        for (0..1000000) |_| {
+            const value = self.t.get("counter") catch |err| {
+                if (err == error.TableGone) _ = self.gone.fetchAdd(1, .release) else self.failed.store(true, .release);
+                return;
+            };
+            if (value == null or value.? != 8000) return self.failed.store(true, .release);
+            _ = self.reads.fetchAdd(1, .release);
+        }
+    }
+    fn run(self: *TableRace, comptime worker: fn (*TableRace) void, owner: ?Pid) !void {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, worker, .{self});
+            started += 1;
+        }
+        if (owner) |pid| {
+            for (0..500) |_| {
+                if (self.reads.load(.acquire) > 100) break;
+                sleepMs(1);
+            }
+            self.t.node.kill(pid);
+        }
+    }
+};
+test "ets: concurrent increments and concurrent readers during owner exit" {
+    const n = try makeTestNode(std.testing.allocator, "race");
+    defer n.deinit();
+    const owner = try OwnerServer.start(n, {}, .{});
+    var race = TableRace{ .t = try testSet(n, owner, .public) };
+    try race.run(TableRace.increment, null);
+    try std.testing.expectEqual(8000, (try race.t.get("counter")).?);
+    try race.run(TableRace.read, owner);
+    try std.testing.expect(!race.failed.load(.acquire));
+    try std.testing.expect(race.reads.load(.acquire) > 100);
+    try std.testing.expectEqual(4, race.gone.load(.acquire));
+}

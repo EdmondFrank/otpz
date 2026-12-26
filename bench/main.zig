@@ -561,6 +561,33 @@ fn getRun(c: *const GetCtx) anyerror!void {
 // main
 // ---------------------------------------------------------------------------
 
+const BenchSet = otp.ets.Table(u64, u64);
+const SetOwner = struct {
+    pub const State = void;
+    pub const Reply = u64;
+    pub fn init(_: Allocator, _: void) !State {}
+    pub fn handle_call(_: *State, ctx: *otp.gen_server.Context, _: Pid, _: otp.Ref, _: void) !otp.gen_server.CallAction(u64) {
+        const t = try BenchSet.create(ctx.node, .{ .access = .public });
+        for (0..1024) |key| try t.put(key, key);
+        return .{ .reply = t.id };
+    }
+};
+fn readSet(t: *const BenchSet) anyerror!void {
+    if ((try t.get(512)) != 512) return error.InvalidValue;
+}
+fn addSet(t: *const BenchSet) anyerror!void {
+    _ = try t.add(0, 1);
+}
+fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
+    const n = try Node.init(alloc, io, "bench-ets", .{ .log_sink = .none });
+    defer n.deinit();
+    const S = otp.gen_server.Server(SetOwner);
+    const owner = try S.start(n, {}, .{});
+    const table = BenchSet{ .node = n, .id = try S.call(n, owner, {}, 2000) };
+    try bench.run("ets.get", &table, readSet, 1);
+    try bench.run("ets.add", &table, addSet, 1);
+}
+
 const Handoff = struct {
     placement: *otp.distributed_application.Placement,
     local: otp.distributed_application.Host,
@@ -633,7 +660,10 @@ pub fn main(init: std.process.Init) !void {
     const bench = Bench{ .io = io };
     var args = init.minimal.args.iterate();
     _ = args.next();
-    if (args.next()) |arg| if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
+    if (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
+    }
     var encbuf = otp.edf.Buffer.init(alloc);
     defer encbuf.deinit();
 

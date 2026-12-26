@@ -77,6 +77,17 @@ After coordinator loss, fence all possible owners before configuring a new
 coordinator and restarting agents. No quorum, durable journal or automatic
 split-brain recovery is provided.
 
+## Table ownership and concurrency
+
+`ets.Table(K,V)` stores a node reference and a typed registry ID. A shared
+registry lock pins storage from permission check through value copy. Each
+set has a reader/writer lock; operations acquire the registry lock first.
+Exclusive registry access serializes transfer, drop and process cleanup with
+outstanding operations. The scheduler scans registered tables on process
+exit. No operation yields a fiber, calls user code or returns a storage pointer
+while holding a lock. Table permissions are runtime conventions for trusted
+in-process code, not a sandbox. Shutdown requires external users to quiesce.
+
 ## Runtime model
 
 - **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and

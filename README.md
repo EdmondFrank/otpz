@@ -100,6 +100,33 @@ const n = try CounterSrv.call(node, pid, req, 1000); // 15
   allocated (256 entries) and freed on disable or exit. See
   `examples/tour/08_sys.zig`.
 
+## Typed tables (v0.5.0 Phase 1)
+
+Create an ETS-inspired set inside a process callback. Share its ID with local
+processes, not the node pointer. Example with a `gen_server` context:
+
+```zig
+const Counters = otp.ets.Table([]const u8, i64);
+const counters = try Counters.create(ctx.node, .{ .access = .public, .max_entries = 1024 });
+try counters.put("requests", 0);
+const total = try counters.add("requests", 1);
+```
+
+A local reader can reconstruct `Counters{ .node = node, .id = id }`. Handles
+are valid only until node teardown. Join external threads before `Node.deinit`.
+The owner can `giveAway` to another live local PID or `drop` the table. Owner
+exit drops all remaining tables; stale operations return `error.TableGone`.
+
+- `private`: owner only. `protected` (default): shared reads, owner writes.
+  `public`: shared reads and writes. External threads are never owners.
+- Use pointer-free values and hashable value keys or `[]const u8` keys. String
+  keys are copied. `get` and `take` return optional values, not borrowed pointers.
+- `insertNew`, `compareExchange`, `take` and checked integer `add` are atomic
+  per operation. Overflow leaves the old value intact. The default limit is
+  65,536 distinct entries; replacement at capacity is allowed.
+
+Run `zig build bench -- --tables` for uncontended lookup and increment timings.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -466,7 +493,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
 - **v0.4.0 implemented:** discovery, distributed names, process groups and
   explicit distributed application placement.
-- **v0.5.0–v0.6.0:** shared storage, standard behaviours and diagnostics.
+- **v0.5.0 in progress:** typed sets implemented; read-mostly configuration is next.
+- **v0.6.0:** diagnostics and observability.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.
 

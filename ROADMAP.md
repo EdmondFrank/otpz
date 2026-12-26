@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.5.0 — shared storage & standard behaviours.** The four v0.3.0 phases
+**In progress: v0.5.0 — shared storage & standard behaviours.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -338,11 +338,14 @@ unattended election and recovery after coordinator loss.
 
 ### v0.5.0 — Shared storage & standard behaviours
 
-Build [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)-inspired typed
-concurrent tables with permissions, atomic updates, owner transfer and cleanup
-on exit. Add a read-mostly configuration cache, local registry metadata and
-subscriptions, stateful supervised event handlers and bounded worker pools.
-Test concurrent readers during owner exit and backpressure under saturation.
+- **Phase 1 (complete):** [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)-inspired
+  typed sets, access permissions, atomic updates, ownership transfer and exit
+  cleanup. Tests cover concurrent readers during owner exit and writer contention.
+- **Phase 2 (next):** read-mostly configuration cache with safe replacement
+  and explicit reader lifetime.
+- **Phase 3:** local registry metadata and subscriptions.
+- **Phase 4:** stateful supervised event handlers.
+- **Phase 5:** bounded worker pools, overload and backpressure tests.
 
 ### v0.6.0 — Observability & diagnostics
 

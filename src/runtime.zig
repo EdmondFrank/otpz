@@ -776,6 +776,7 @@ pub const Node = struct {
     placement_mu: std.Io.Mutex = .init,
     placement_revisions: std.StringHashMapUnmanaged(u64) = .empty,
     application_agent_installed: std.atomic.Value(bool) = .init(false),
+    tables: @import("ets.zig").Registry = .{},
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
     created_ns: i96 = 0,
@@ -889,6 +890,7 @@ pub const Node = struct {
         var placement_names = self.placement_revisions.keyIterator();
         while (placement_names.next()) |name| self.alloc.free(name.*);
         self.placement_revisions.deinit(self.alloc);
+        self.tables.deinit(self.alloc);
         self.pg.deinit(self.alloc);
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);
@@ -2589,6 +2591,7 @@ pub const Node = struct {
         p.mailbox_payload_bytes = 0;
         self.detachTimerIfSet(&p.timeout_timer);
         sys_mod.freeTraceRing(self.alloc, p);
+        self.tables.exited(self, p.pid);
         self.pg.exited(self, p.pid);
         self.dist.unsubscribe(p.pid);
         self.events.onProcExit(self, p);
