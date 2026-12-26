@@ -578,6 +578,21 @@ fn readSet(t: *const BenchSet) anyerror!void {
 fn addSet(t: *const BenchSet) anyerror!void {
     _ = try t.add(0, 1);
 }
+const TermBench = struct {
+    cache: *otp.persistent_term.Cache,
+    fn read(c: *const TermBench) anyerror!void {
+        var lease = c.cache.get("feature") orelse return error.Missing;
+        defer lease.release();
+        if (lease.bytes().len != 2) return error.InvalidValue;
+    }
+    fn unchanged(c: *const TermBench) anyerror!void {
+        if (try c.cache.put("feature", "on")) return error.UnexpectedUpdate;
+    }
+    fn replace(c: *const TermBench) anyerror!void {
+        _ = try c.cache.put("feature", "off");
+        _ = try c.cache.put("feature", "on");
+    }
+};
 fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     const n = try Node.init(alloc, io, "bench-ets", .{ .log_sink = .none });
     defer n.deinit();
@@ -586,6 +601,11 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     const table = BenchSet{ .node = n, .id = try S.call(n, owner, {}, 2000) };
     try bench.run("ets.get", &table, readSet, 1);
     try bench.run("ets.add", &table, addSet, 1);
+    const terms = TermBench{ .cache = &n.persistent_term };
+    _ = try terms.cache.put("feature", "on");
+    try bench.run("term.get_release", &terms, TermBench.read, 1);
+    try bench.run("term.unchanged", &terms, TermBench.unchanged, 1);
+    try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
 const Handoff = struct {

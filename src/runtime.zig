@@ -9,6 +9,7 @@ const edf = @import("edf.zig");
 const log_mod = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
 const remote = @import("remote.zig");
+const terms = @import("persistent_term.zig");
 const dist_mod = @import("dist.zig");
 const hotload_mod = @import("hotload.zig");
 const sys_mod = @import("sys.zig");
@@ -484,6 +485,7 @@ pub const Proc = struct {
 };
 
 pub const NodeOptions = struct {
+    persistent_term: terms.Options = .{},
     distribution: dist_mod.Options = .{},
     cookie: []const u8 = "",
     log_level: log_mod.Level = .info,
@@ -776,6 +778,7 @@ pub const Node = struct {
     placement_mu: std.Io.Mutex = .init,
     placement_revisions: std.StringHashMapUnmanaged(u64) = .empty,
     application_agent_installed: std.atomic.Value(bool) = .init(false),
+    persistent_term: terms.Cache,
     tables: @import("ets.zig").Registry = .{},
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
@@ -831,6 +834,7 @@ pub const Node = struct {
             .name = name_copy,
             .cookie = cookie_copy,
             .options = opts,
+            .persistent_term = terms.Cache.init(alloc, io, opts.persistent_term),
             .log = log_mod.Logger.init(alloc, io, opts.log_level, opts.log_sink),
             .metrics = metrics_mod.Metrics.init(alloc),
             .dist = undefined,
@@ -890,6 +894,7 @@ pub const Node = struct {
         var placement_names = self.placement_revisions.keyIterator();
         while (placement_names.next()) |name| self.alloc.free(name.*);
         self.placement_revisions.deinit(self.alloc);
+        self.persistent_term.deinit();
         self.tables.deinit(self.alloc);
         self.pg.deinit(self.alloc);
         self.events.deinit(self);

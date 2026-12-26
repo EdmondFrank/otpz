@@ -6773,3 +6773,114 @@ test "ets: concurrent increments and concurrent readers during owner exit" {
     try std.testing.expect(race.reads.load(.acquire) > 100);
     try std.testing.expectEqual(4, race.gone.load(.acquire));
 }
+
+test "persistent_term: copied inputs, unchanged writes, retired leases and capacity recovery" {
+    const n = try Node.init(std.testing.allocator, std.testing.io, "terms", .{ .persistent_term = .{ .max_entries = 1, .max_bytes = 7 }, .log_sink = .none });
+    defer n.deinit();
+    const cache = &n.persistent_term;
+    try std.testing.expect(cache.get("k") == null);
+    try std.testing.expectError(error.InvalidKey, cache.put("", "x"));
+    var key = [_]u8{'k'};
+    var data = [_]u8{ 'o', 'l', 'd' };
+    try std.testing.expect(try cache.put(&key, &data));
+    key[0] = 'x';
+    data[0] = 'x';
+    var old = cache.get("k").?;
+    defer old.release();
+    try std.testing.expect(!try cache.put("k", "old"));
+    try std.testing.expectError(error.CacheFull, cache.put("other", ""));
+    try std.testing.expectError(error.CacheFull, cache.put("k", "four"));
+    try std.testing.expect(try cache.put("k", "new"));
+    var current = cache.get("k").?;
+    defer current.release();
+    try std.testing.expectEqualStrings("new", current.bytes());
+    try std.testing.expectEqualStrings("old", old.bytes());
+    try std.testing.expectEqual(7, cache.stats().charged_bytes);
+    try std.testing.expect(cache.erase("k"));
+    try std.testing.expect(!cache.erase("k"));
+    try std.testing.expect(cache.get("k") == null);
+    try std.testing.expectEqualStrings("new", current.bytes());
+    try std.testing.expectEqual(6, cache.stats().charged_bytes);
+    old.release();
+    old.release();
+    current.release();
+    try std.testing.expectEqual(0, cache.stats().charged_bytes);
+    try std.testing.expectEqual(0, cache.stats().leases);
+    try std.testing.expect(try cache.put("k", "123456"));
+    try std.testing.expect(try cache.put("k", "abcdef"));
+    try std.testing.expect(try cache.put("k", ""));
+    var empty = cache.get("k").?;
+    defer empty.release();
+    try std.testing.expectEqual(0, empty.bytes().len);
+}
+
+fn termAllocationTest(a: std.mem.Allocator) !void {
+    var cache = otp.persistent_term.Cache.init(a, std.testing.io, .{});
+    defer cache.deinit();
+    _ = try cache.put("key", "v1");
+    var v = cache.get("key").?;
+    defer v.release();
+    _ = cache.put("key", "v2") catch |err| {
+        var still = cache.get("key").?;
+        defer still.release();
+        try std.testing.expectEqualStrings("v1", still.bytes());
+        try std.testing.expectEqual(5, cache.stats().charged_bytes);
+        return err;
+    };
+    try std.testing.expectEqualStrings("v1", v.bytes());
+}
+test "persistent_term: allocation failures preserve published value" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, termAllocationTest, .{});
+}
+
+const TermRace = struct {
+    cache: *otp.persistent_term.Cache,
+    started: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    invalid: std.atomic.Value(bool) = .init(false),
+    fn reader(self: *TermRace) void {
+        var first = self.cache.get("config").?;
+        defer first.release();
+        _ = self.started.fetchAdd(1, .release);
+        while (!self.stop.load(.acquire)) {
+            var v = self.cache.get("config") orelse continue;
+            defer v.release();
+            const b = v.bytes();
+            if (!std.mem.eql(u8, b, "one") and !std.mem.eql(u8, b, "second version")) self.invalid.store(true, .release);
+        }
+        if (!std.mem.eql(u8, first.bytes(), "one")) self.invalid.store(true, .release);
+    }
+};
+test "persistent_term: concurrent readers retain complete versions during replacement and erase" {
+    const n = try makeTestNode(std.testing.allocator, "cache-race");
+    defer n.deinit();
+    const c = &n.persistent_term;
+    _ = try c.put("config", "one");
+    var race = TermRace{ .cache = c };
+    {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            race.stop.store(true, .release);
+            for (threads[0..started]) |t| t.join();
+        }
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, TermRace.reader, .{&race});
+            started += 1;
+        }
+        for (0..1000) |_| {
+            if (race.started.load(.acquire) == 4) break;
+            sleepMs(1);
+        }
+        try std.testing.expectEqual(4, race.started.load(.acquire));
+        for (0..2000) |i| {
+            if (i % 7 == 0) _ = c.erase("config");
+            _ = try c.put("config", if (i % 2 == 0) "second version" else "one");
+        }
+        _ = c.erase("config");
+        try std.testing.expect(c.stats().charged_bytes >= 3);
+    }
+    try std.testing.expect(!race.invalid.load(.acquire));
+    try std.testing.expectEqual(0, c.stats().charged_bytes);
+    try std.testing.expectEqual(0, c.stats().leases);
+}

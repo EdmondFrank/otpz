@@ -127,6 +127,30 @@ exit drops all remaining tables; stale operations return `error.TableGone`.
 
 Run `zig build bench -- --tables` for uncontended lookup and increment timings.
 
+## Read-mostly configuration (v0.5.0 Phase 2)
+
+`node.persistent_term` stores immutable byte values under nonempty byte keys.
+It is node-local, independent of application environment layers and never
+written to disk. `put` copies inputs and returns false for an unchanged value.
+
+```zig
+_ = try node.persistent_term.put("region", "east");
+if (node.persistent_term.get("region")) |value| {
+    var lease = value;
+    defer lease.release();
+    const region = lease.bytes(); // valid through replacement or erase
+    _ = region;
+}
+```
+
+Treat each lease as single-owner. Never independently release copies or keep a
+slice past release. Release all leases and join external users before node
+teardown. `erase` returns whether the key existed. `stats()` reports entries,
+charged bytes and leases. Configure `NodeOptions.persistent_term.max_entries`
+(default 4,096) and `max_bytes` (16 MiB). Pinned old values still count, so
+`error.CacheFull` can mean a reader must release its lease. Failed updates
+preserve the published value. Use `zig build bench -- --tables` for timings.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -493,7 +517,7 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
 - **v0.4.0 implemented:** discovery, distributed names, process groups and
   explicit distributed application placement.
-- **v0.5.0 in progress:** typed sets implemented; read-mostly configuration is next.
+- **v0.5.0 in progress:** typed sets and persistent terms implemented; registry metadata is next.
 - **v0.6.0:** diagnostics and observability.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

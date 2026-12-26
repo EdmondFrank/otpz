@@ -341,9 +341,9 @@ unattended election and recovery after coordinator loss.
 - **Phase 1 (complete):** [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)-inspired
   typed sets, access permissions, atomic updates, ownership transfer and exit
   cleanup. Tests cover concurrent readers during owner exit and writer contention.
-- **Phase 2 (next):** read-mostly configuration cache with safe replacement
-  and explicit reader lifetime.
-- **Phase 3:** local registry metadata and subscriptions.
+- **Phase 2 (complete):** [persistent_term](https://www.erlang.org/doc/apps/erts/persistent_term.html)-inspired
+  byte cache with immutable leases, bounded storage and safe replacement.
+- **Phase 3 (next):** local registry metadata and subscriptions.
 - **Phase 4:** stateful supervised event handlers.
 - **Phase 5:** bounded worker pools, overload and backpressure tests.
 

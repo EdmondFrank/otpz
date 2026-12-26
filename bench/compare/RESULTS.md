@@ -1,5 +1,15 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.5.0 persistent terms (otpz only)
+
+`zig build bench -- --tables`, Zig 0.17.0 ReleaseFast, macOS arm64, three-run
+medians. One uncontended hot key: **5.6 ns** for get, length check and release,
+**5.8 ns** for an unchanged put and **74.6 ns** per pair of replacements
+(`on` → `off` → `on`). These do not measure contended or large-value latency.
+ETS get/add medians before → after were 6.3/9.7 → 6.0/8.0 ns. Short local
+and network ping medians were 36.1M/331K → 40.6M/405K ops/s. Local throughput
+varied from 11.3M to 40.9M after the change; these are regression smoke tests.
+
 ## v0.5.0 typed sets (otpz only)
 
 `zig build bench -- --tables`, ReleaseFast, Zig 0.17.0, macOS arm64. Three-run

@@ -77,6 +77,17 @@ After coordinator loss, fence all possible owners before configuring a new
 coordinator and restarting agents. No quorum, durable journal or automatic
 split-brain recovery is provided.
 
+## Persistent term lifetime
+
+A shared lock protects the interval between lookup and pinning a version.
+The reader then uses the immutable slice without a lock or value copy. Unlike
+BEAM persistent terms, lookup itself is not lock-free. Writers publish under
+an exclusive lock, dropping only the map reference to the old version. The
+last release frees it. The byte limit covers live keys and all retained value
+bytes, excluding allocator and map overhead and temporary replacement storage.
+Cache allocation uses the node allocator; concurrent users require a
+thread-safe allocator. This cache is intended for trusted, infrequent writes.
+
 ## Table ownership and concurrency
 
 `ets.Table(K,V)` stores a node reference and a typed registry ID. A shared
