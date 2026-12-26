@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.9.0 — ecosystem & performance.** All four v0.8.0 phases
+**In progress: v0.9.0 — ecosystem & performance.** All four v0.8.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -389,9 +389,13 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
 ### v0.9.0 — Ecosystem & performance
 
-Add pipeline stages, saga helpers, JSON alongside EDF and a project generator
-with runnable examples. Profile scheduler and allocator changes against local
-and distributed workloads; report tail latency as well as throughput.
+1. [x] Typed pipeline stages with bounded admission, filtering, per-worker
+   state, end-to-end deadlines and a runnable example.
+2. [ ] Saga helpers with ordered compensation and explicit failure reporting.
+3. [ ] JSON alongside EDF, with ownership and interoperability tests.
+4. [ ] Project generator with runnable examples.
+5. [ ] Profile scheduler and allocator changes against local and distributed
+   workloads; report tail latency as well as throughput.
 
 ### v1.0.0 — Production stabilization
 

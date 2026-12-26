@@ -135,6 +135,25 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Bounded pipeline stages
+
+A pipeline composes a compile-time list of worker types into a single pool
+implementation. Each worker initializes its stages in declaration order and
+destroys them in reverse, including partial initialization. A job passes
+values directly between stages. This avoids intermediate queues and workers
+waiting on one another. It does not provide independently scheduled stages,
+fan-out or cross-node streaming. Capacity is the worker count plus the queue
+limit; parallelism is across items, not within an item.
+
+The pool supplies the same absolute awake-clock deadline to every stage.
+If it expires between stages, the adapter stops and the pool reports a timeout
+without restarting the worker. Callback errors use the ordinary restart path;
+no earlier stage is replayed. A result arriving after expiration is discarded.
+This is why inputs and outputs must be self-contained or externally managed.
+A pending ticket cannot block the scheduler, including scheduler inspection
+callbacks without a current actor. Close cancels queued jobs but allows an
+already-running chain to finish. Release all tickets before destroying the pool.
+
 ## Seeded test model and teardown
 
 `src/scenarios.zig` drives a two-node fixture with a seeded action stream

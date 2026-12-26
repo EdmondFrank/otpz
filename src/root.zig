@@ -25,6 +25,7 @@ pub const hotload = @import("hotload.zig");
 pub const release = @import("release.zig");
 pub const fiber = @import("fiber.zig");
 pub const worker_pool = @import("worker_pool.zig");
+pub const pipeline = @import("pipeline.zig");
 pub const pool = @import("pool.zig");
 pub const inspect = @import("inspect.zig");
 pub const observer = @import("observer.zig");

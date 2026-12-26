@@ -24,6 +24,15 @@ pub const Stats = struct {
 /// Impl supplies Task, Result, State, init(allocator), run(*State, Task), and
 /// optionally deinit(*State, allocator). Tasks and results are shallow copies.
 pub fn Pool(comptime Impl: type) type {
+    return PoolImpl(Impl, false);
+}
+
+/// Pipeline adapter: pass the same absolute deadline used by the ticket.
+pub fn DeadlinePool(comptime Impl: type) type {
+    return PoolImpl(Impl, true);
+}
+
+fn PoolImpl(comptime Impl: type, comptime with_deadline: bool) type {
     return struct {
         const Self = @This();
         const Job = struct {
@@ -60,7 +69,7 @@ pub fn Pool(comptime Impl: type) type {
                 const p = t.pool;
                 p.mu.lockUncancelable(p.io);
                 defer p.mu.unlock(p.io);
-                if (j.status != .finished and !p.expired(j) and runtime.currentProc() != null) return error.WouldBlock;
+                if (j.status != .finished and !p.expired(j) and runtime.inScheduler()) return error.WouldBlock;
                 defer t.deinit();
                 while (j.status != .finished) {
                     if (j.deadline) |deadline| {
@@ -225,7 +234,10 @@ pub fn Pool(comptime Impl: type) type {
                 j.status = .running;
                 p.counters.running += 1;
                 p.mu.unlock(p.io);
-                const result: anyerror!Impl.Result = Impl.run(&state, j.task);
+                const result: anyerror!Impl.Result = if (with_deadline)
+                    Impl.runWithDeadline(&state, j.task, p.io, j.deadline)
+                else
+                    Impl.run(&state, j.task);
                 p.mu.lockUncancelable(p.io);
                 p.counters.running -= 1;
                 const failed = if (result) |_| false else |_| true;

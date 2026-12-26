@@ -8675,3 +8675,175 @@ test "dist: cancel idle accept on immediate and repeated listener teardown" {
         }
     }
 }
+
+const PipelineCount = struct {
+    pub const Task = i32;
+    pub const State = u32;
+    pub const Result = u32;
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn run(count: *State, input: Task) !?Result {
+        if (input < 0) return null;
+        count.* += 1;
+        return @as(u32, @intCast(input)) + count.*;
+    }
+};
+const PipelineSum = struct {
+    pub const Task = u32;
+    pub const State = u64;
+    pub const Result = u64;
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn run(sum: *State, input: Task) !?Result {
+        if (input == 99) return error.StageRejected;
+        sum.* += input;
+        return sum.*;
+    }
+};
+
+test "pipeline: typed composition, filtering, FIFO and downstream failure reset the chain" {
+    const P = otp.pipeline.Pipeline(&.{ PipelineCount, PipelineSum });
+    const p = try P.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 5, .max_restarts = 1 });
+    defer p.deinit();
+    var tickets: [6]P.Ticket = undefined;
+    var submitted: usize = 0;
+    defer for (tickets[0..submitted]) |*ticket| ticket.deinit();
+    for ([_]i32{ 2, -1, 5, 96, 0, 1 }, &tickets) |value, *ticket| {
+        ticket.* = try p.submit(value, 0);
+        submitted += 1;
+    }
+    // Collect in reverse: submission order, not ticket order, drives state.
+    try std.testing.expectEqual(4, (try tickets[5].collect()).?);
+    try std.testing.expectEqual(1, (try tickets[4].collect()).?);
+    try std.testing.expectError(error.StageRejected, tickets[3].collect());
+    try std.testing.expectEqual(10, (try tickets[2].collect()).?);
+    try std.testing.expect((try tickets[1].collect()) == null);
+    try std.testing.expectEqual(3, (try tickets[0].collect()).?);
+    try std.testing.expectError(error.AlreadyCollected, tickets[0].collect());
+    const stats = p.stats();
+    try std.testing.expectEqual(1, stats.restarts);
+    try std.testing.expectEqual(1, stats.failed);
+    try std.testing.expectEqual(5, stats.completed);
+}
+
+const PipelineGate = struct {
+    pub const Task = *PoolFixture.Gate;
+    pub const Result = u32;
+    pub const State = u32;
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn run(count: *State, gate: Task) !?Result {
+        gate.started.set(std.testing.io);
+        gate.go.waitUncancelable(std.testing.io);
+        count.* += 1;
+        return count.*;
+    }
+};
+
+test "pipeline: independent workers, overload, scheduler guard and close" {
+    const P = otp.pipeline.Pipeline(&.{ PipelineGate, PipelineSum });
+    var left = PoolFixture.Gate{};
+    var right = PoolFixture.Gate{};
+    const p = try P.init(std.testing.allocator, std.testing.io, .{ .workers = 2, .queue_capacity = 1 });
+    defer p.deinit();
+    defer left.open();
+    defer right.open();
+    var first = try p.submit(&left, 0);
+    defer first.deinit();
+    var second = try p.submit(&right, 0);
+    defer second.deinit();
+    try left.wait();
+    try right.wait();
+    var queued = try p.submit(&right, 0);
+    defer queued.deinit();
+    try std.testing.expectError(error.Overloaded, p.submit(&right, 0));
+    const Probe = struct {
+        fn run(_: *Node, raw: *anyopaque) void {
+            const ticket: *P.Ticket = @ptrCast(@alignCast(raw));
+            std.testing.expectError(error.WouldBlock, ticket.collect()) catch unreachable;
+        }
+    };
+    const n = try makeTestNode(std.testing.allocator, "pipeline-guard");
+    defer n.deinit();
+    n.runOnScheduler(Probe.run, &first);
+    try std.testing.expect(!first.ready());
+    p.close();
+    try std.testing.expectError(error.Closed, queued.collect());
+    try std.testing.expectError(error.Closed, p.submit(&left, 0));
+    left.open();
+    right.open();
+    try std.testing.expectEqual(1, (try first.collect()).?);
+    try std.testing.expectEqual(1, (try second.collect()).?);
+    try std.testing.expectEqual(1, p.stats().cancelled);
+}
+
+test "pipeline: expiration between stages skips downstream work without restart" {
+    const P = otp.pipeline.Pipeline(&.{ PipelineGate, PipelineSum });
+    var gate = PoolFixture.Gate{};
+    const p = try P.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 1 });
+    defer p.deinit();
+    defer gate.open();
+    var timed = try p.submit(&gate, 100);
+    defer timed.deinit();
+    try gate.wait();
+    try std.testing.expectError(error.Timeout, timed.collect());
+    var after = try p.submit(&gate, 0);
+    defer after.deinit();
+    gate.open();
+    // Stage one finished both jobs; the sum must include only the second.
+    try std.testing.expectEqual(2, (try after.collect()).?);
+    try std.testing.expectEqual(1, p.stats().expired);
+    try std.testing.expectEqual(0, p.stats().restarts);
+}
+
+test "pipeline: partial init unwinds owned stages in reverse and single-stage tickets can be discarded" {
+    const Owned = struct {
+        pub const Task = u32;
+        pub const Result = u32;
+        pub const State = []u8;
+        var live: u8 = 0;
+        pub fn init(a: std.mem.Allocator) !State {
+            const buf = try a.alloc(u8, 1);
+            live += 1;
+            buf[0] = live;
+            return buf;
+        }
+        pub fn deinit(s: *State, a: std.mem.Allocator) void {
+            std.debug.assert(s.*[0] == live);
+            live -= 1;
+            a.free(s.*);
+        }
+        pub fn run(_: *State, v: Task) !?Result {
+            return v;
+        }
+    };
+    const Fail = struct {
+        pub const Task = u32;
+        pub const State = void;
+        pub const Result = u32;
+        pub fn init(_: std.mem.Allocator) !State {
+            return error.InitFailed;
+        }
+        pub fn run(_: *State, v: Task) !?Result {
+            return v;
+        }
+    };
+    const Broken = otp.pipeline.Pipeline(&.{ Owned, Owned, Fail });
+    try std.testing.expectError(error.InitFailed, Broken.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 0 }));
+    try std.testing.expectEqual(0, Owned.live);
+    const Single = otp.pipeline.Pipeline(&.{Owned});
+    {
+        const p = try Single.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 1 });
+        defer p.deinit();
+        var dropped = try p.submit(1, 0);
+        dropped.deinit();
+        var next = try p.submit(7, 0);
+        defer next.deinit();
+        try std.testing.expectEqual(7, (try next.collect()).?);
+        try std.testing.expectEqual(2, p.stats().completed);
+    }
+    try std.testing.expectEqual(0, Owned.live);
+}

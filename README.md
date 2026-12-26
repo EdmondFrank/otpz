@@ -206,6 +206,35 @@ owner exit removes the handler. Ordinary handlers are removed on error. All
 callbacks share the manager fiber: do not block or synchronously call it from
 a callback. Run `zig build bench -- --events` for dispatch benchmarks.
 
+## Typed pipelines (v0.9.0 Phase 1)
+
+`otp.pipeline.Pipeline` runs 1–32 stages in sequence on a bounded worker
+pool. Each stage declares `Task`, `Result`, `State`, `init(alloc) !State`,
+`run(*State, Task) !?Result` and optionally `deinit(*State, alloc)`. Adjacent
+result and input types must match at compile time. A `null` result filters
+out the item, skipping later stages without failing the worker.
+
+```zig
+const Readings = otp.pipeline.Pipeline(&.{ Positive, Sum });
+const readings = try Readings.init(alloc, io, .{ .workers = 1, .queue_capacity = 8 });
+defer readings.deinit();
+var ticket = try readings.submit(5, 1000);
+defer ticket.deinit();
+if (try ticket.collect()) |total| std.debug.print("total: {d}\n", .{total});
+```
+
+See [the complete tour](examples/tour/11_pipeline.zig) or run
+`zig build run-tour-11`. Use one worker for a single ordered accumulator;
+multiple workers have independent state and may finish out of order. A stage
+error fails that item and resets the whole worker chain within the restart
+budget. Filtering counts as completion. A single submission deadline covers
+queueing and all stages. Expiration skips subsequent stages but cannot undo
+state changes or interrupt running code.
+
+The worker pool rules below apply to overload, shutdown and ownership. Keep
+owned buffers in stage state, not in tickets or intermediate results. Never
+return a pointer into a worker's state. Benchmark with `zig build bench -- --pipeline`.
+
 ## Bounded worker pools (v0.5.0 Phase 5)
 
 `otp.worker_pool.Pool(Impl)` runs blocking jobs on fixed OS threads, separate
@@ -227,7 +256,7 @@ queue slots are reserved. Zero queue capacity allows only worker slots.
 Deadlines start at submission (milliseconds, zero disables). Expired queued
 jobs are skipped; running callbacks cannot be interrupted. A timeout is not
 cancellation. `collect` consumes a ticket except for `error.WouldBlock` from
-a process fiber; use `ready()` before collecting there. Never copy tickets.
+the scheduler; use `ready()` before collecting there. Never copy tickets.
 `ticket.deinit()` abandons the result, not the job. Tasks and results are
 shallow copies: use self-contained values or externally managed memory that
 outlives execution, even after timeout. Never return pointers into worker state.
@@ -752,6 +781,7 @@ zig build run-tour-07   # application phases, hooks, included apps, layered env
 zig build run-tour-08   # sys debug protocol: state, trace and suspend/resume
 zig build run-tour-09   # authorized remote spawn, monitor and shutdown
 zig build run-tour-10   # async RPC and partial results across three nodes
+zig build run-tour-11   # filter readings and accumulate a running total
 ```
 
 - `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
@@ -939,8 +969,9 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   mixed-version service tests and host loader leases.
 - **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
   injection, seeded lifecycle tests, generated EDF checks and soak runs.
-- **v0.9.0–v1.0.0:**
-  ecosystem tools, performance tuning and API/wire stabilization.
+- **v0.9.0 in progress:** typed pipelines; saga helpers, JSON, scaffolding
+  and performance tuning next.
+- **v1.0.0:** API and wire stabilization.
 
 See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)
 for the mapping to [Erlang/OTP](https://www.erlang.org/doc/readme.html) and

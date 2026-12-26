@@ -638,6 +638,60 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
+const PipelineBench = struct {
+    const Add = struct {
+        pub const State = void;
+        pub const Task = u64;
+        pub const Result = u64;
+        pub fn init(_: Allocator) !State {}
+        pub fn run(_: *State, value: Task) !?Result {
+            if (value == 0) return null;
+            return value + 1;
+        }
+    };
+    const P = otp.pipeline.Pipeline(&.{ Add, Add, Add, Add });
+    pool: *P,
+
+    fn roundtrip(c: *const PipelineBench) anyerror!void {
+        var ticket = try c.pool.submit(1, 0);
+        if (try ticket.collect() != 5) return error.BadResult;
+    }
+    fn filtered(c: *const PipelineBench) anyerror!void {
+        var ticket = try c.pool.submit(0, 0);
+        if (try ticket.collect() != null) return error.BadResult;
+    }
+    fn batch(c: *const PipelineBench) anyerror!void {
+        var tickets: [64]P.Ticket = undefined;
+        var submitted: usize = 0;
+        defer for (tickets[0..submitted]) |*ticket| ticket.deinit();
+        for (&tickets, 1..) |*ticket, i| {
+            ticket.* = try c.pool.submit(i, 0);
+            submitted += 1;
+        }
+        for (&tickets, 1..) |*ticket, i| {
+            if (try ticket.collect() != i + 4) return error.BadResult;
+        }
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const pool = try P.init(a, io, .{ .workers = 1, .queue_capacity = 63 });
+        defer pool.deinit();
+        const c = PipelineBench{ .pool = pool };
+        try bench.run("pipeline.four", &c, roundtrip, 1);
+        try bench.run("pipeline.filtered", &c, filtered, 1);
+        try bench.run("pipeline.batch64", &c, batch, 64);
+        var samples: [4096]u64 = undefined;
+        for (&samples) |*ns| {
+            const start = std.Io.Timestamp.now(io, .awake);
+            try c.roundtrip();
+            ns.* = @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+        }
+        std.mem.sortUnstable(u64, &samples, {}, std.sort.asc(u64));
+        std.debug.print("pipeline.four latency: p50={d} ns p95={d} ns p99={d} ns\n", .{
+            samples[2047], samples[3891], samples[4055],
+        });
+    }
+};
+
 const WorkerBench = struct {
     const Gate = struct { io: std.Io, started: std.Io.Event = .unset, go: std.Io.Event = .unset };
     const Impl = struct {
@@ -1162,6 +1216,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--pipeline")) return PipelineBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);

@@ -536,3 +536,22 @@ using the same capped benchmark source on both sides, medians:
 
 All capped comparisons completed. These short loopback samples do not
 establish tail latency or guarantee port availability under sustained churn.
+
+## v0.9.0 Phase 1 — bounded typed pipelines
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five alternating runs against a fresh
+`3ad62c6` build. `--pool` medians: worker round trip 1,997.0 → 1,978.3 ns;
+full-queue rejection 3.0 → 3.0 ns. No material regression observed.
+
+`zig build bench -- --pipeline`, one worker, queue capacity 63, no deadline:
+
+| Operation | Median run average |
+| --- | ---: |
+| Four scalar transformations and collection | 1,967.1 ns |
+| Filter at first stage and collect | 1,965.8 ns |
+| 64 tickets, four stages, per item | 81.5 ns |
+
+Median of five per-run latency percentiles (4,096 individual four-stage
+round trips per run): p50 1,708 ns, p95 4,041 ns, p99 4,542 ns. Results are
+checked. These trivial stages may be inlined or folded; this measures queue
+and ticket overhead, not application work or sustained multi-worker capacity.
