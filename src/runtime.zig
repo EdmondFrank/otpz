@@ -404,7 +404,10 @@ const Msg = struct {
 const MsgPool = pool.Pool(Msg);
 pub const CallError = error{ NoProcess, Timeout, TargetDown };
 
+const ReplyScratch = [64]u8;
+
 pub const PendingCall = struct {
+    scratch: ?*ReplyScratch = null,
     connection: u64 = 0,
     control: ?remote.Attachment = null,
     transport_failed: bool = false,
@@ -422,10 +425,15 @@ pub const PendingCall = struct {
 };
 
 pub const Response = struct {
+    borrowed: bool = false,
     payload: Payload = .none,
     lease: ?BufferLease = null,
 
     pub fn release(self: *Response, node: *Node) void {
+        if (self.borrowed) {
+            self.* = .{};
+            return;
+        }
         var buf = PayloadBuf{ .bytes = switch (self.payload) {
             .none => &.{},
             .bytes => |b| b,
@@ -1219,8 +1227,12 @@ pub const Node = struct {
             self.ingress_mu.unlock(self.io);
             return;
         };
-        self.ingress_flag.store(true, .release);
-        self.ingress_cond.signal(self.io);
+        // One scheduler drains the entire queue under ingress_mu. Only the
+        // empty-to-nonempty transition can require a wakeup.
+        if (self.ingress.items.len == 1) {
+            self.ingress_flag.store(true, .release);
+            self.ingress_cond.signal(self.io);
+        }
         self.ingress_mu.unlock(self.io);
     }
 
@@ -1990,12 +2002,12 @@ pub const Node = struct {
         return self.callPayloadTo(caller, .{ .pid = to }, req_payload, timeout_ms);
     }
 
-    pub fn callPayloadTo(self: *Node, caller: Pid, target: SendTarget, req_payload: Payload, timeout_ms: u32) CallError!Payload {
+    pub fn callPayloadTo(self: *Node, _: Pid, target: SendTarget, req_payload: Payload, timeout_ms: u32) CallError!Payload {
         const req_bytes: ?[]u8 = switch (req_payload) {
             .none => null,
             .bytes => |b| b,
         };
-        var resp = try self.callRaw(caller, target, req_bytes, null, timeout_ms, .normal, .call);
+        var resp = try self.callRaw(null, target, req_bytes, null, timeout_ms, .normal, .call);
         if (resp.lease != null) {
             const bytes = self.alloc.dupe(u8, resp.payload.bytes) catch {
                 resp.release(self);
@@ -2014,7 +2026,7 @@ pub const Node = struct {
             self.alloc.free(bytes);
             return error.InvalidTarget;
         }
-        const resp = try self.callRaw(currentPid(self), .{ .pid = .{ .node = id } }, bytes, null, timeout_ms, .normal, .system);
+        const resp = try self.callRaw(null, .{ .pid = .{ .node = id } }, bytes, null, timeout_ms, .normal, .system);
         return resp.payload;
     }
 
@@ -2035,8 +2047,7 @@ pub const Node = struct {
         self.completePendingByRef(ref, .{ .bytes = bytes }, null);
     }
 
-    fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
-        _ = caller;
+    fn callRaw(self: *Node, scratch: ?*ReplyScratch, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         const started = nowNs(self);
         defer self.metrics.sync_call_latency.observe(@intCast(nowNs(self) - started));
         if (self.onScheduler()) {
@@ -2050,7 +2061,7 @@ pub const Node = struct {
             }
             return self.fiberCall(p, target, req_bytes, req_lease, timeout_ms, priority, kind);
         }
-        return self.externalCall(target, req_bytes, req_lease, timeout_ms, priority, kind);
+        return self.externalCall(scratch, target, req_bytes, req_lease, timeout_ms, priority, kind);
     }
 
     fn remoteCallSend(self: *Node, slot: *PendingCall, target: SendTarget, from: Pid, ref: Ref, req_bytes: ?[]u8, req_lease: ?BufferLease, kind: MsgKind) bool {
@@ -2197,13 +2208,13 @@ pub const Node = struct {
         self.runOnScheduler(Cleanup.run, slot);
     }
 
-    fn externalCall(self: *Node, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
+    fn externalCall(self: *Node, scratch: ?*ReplyScratch, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         if (req_lease != null) {
             self.releaseReq(req_bytes, req_lease);
             return error.NoProcess;
         }
         const ref = self.newRef();
-        var slot = PendingCall{ .ref = ref, .waiter = .external };
+        var slot = PendingCall{ .ref = ref, .waiter = .external, .scratch = scratch };
         self.post(.{ .call = .{ .caller = currentPid(self), .target = target, .ref = ref, .payload = req_bytes, .slot = &slot, .priority = priority, .kind = kind } });
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
         const io = self.io;
@@ -2239,7 +2250,11 @@ pub const Node = struct {
         const err = slot.err;
         slot.mu.unlock(io);
         if (err) |e| return e;
-        return .{ .payload = payload, .lease = null };
+        const borrowed = if (scratch) |dst| switch (payload) {
+            .bytes => |b| b.ptr == dst.ptr,
+            .none => false,
+        } else false;
+        return .{ .payload = payload, .borrowed = borrowed };
     }
 
     fn startExternalCall(self: *Node, caller: Pid, target: SendTarget, ref: Ref, req_bytes: ?[]u8, slot: *PendingCall, priority: MessagePriority, kind: MsgKind) void {
@@ -2339,8 +2354,17 @@ pub const Node = struct {
             },
             .external => {
                 var owned: ?[]u8 = bytes;
+                const scratch = slot.scratch;
                 if (lease) |l| {
-                    if (bytes) |b| owned = self.alloc.dupe(u8, b) catch null;
+                    // Typed callers keep scratch alive through decode. The
+                    // timeout path waits for scheduler cancellation before
+                    // returning, so the slot and scratch have the same lifetime.
+                    if (bytes) |b| {
+                        if (scratch != null and b.len <= scratch.?.len) {
+                            owned = scratch.?[0..b.len];
+                            @memcpy(owned.?, b);
+                        } else owned = self.alloc.dupe(u8, b) catch null;
+                    }
                     self.buffers.release(l);
                 }
                 slot.mu.lockUncancelable(self.io);
@@ -2355,7 +2379,7 @@ pub const Node = struct {
                 slot.mu.unlock(self.io);
                 if (!accept) {
                     if (owned) |b| {
-                        if (b.len > 0) self.alloc.free(b);
+                        if (b.len > 0 and (scratch == null or b.ptr != scratch.?.ptr)) self.alloc.free(b);
                     }
                 }
             },
@@ -3571,7 +3595,8 @@ pub fn call(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc
 pub fn callPriority(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator, priority: MessagePriority) !ReplyT {
     const node = lookupNode(to.node) orelse return error.NoProcess;
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, priority, .call);
+    var scratch: ReplyScratch = undefined;
+    var resp = try node.callRaw(&scratch, .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, priority, .call);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,
@@ -3584,7 +3609,7 @@ pub fn callPriority(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u3
 pub fn callSystemValue(to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const node = lookupNode(to.node) orelse return error.NoProcess;
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, .max, .system);
+    var resp = try node.callRaw(null, .{ .pid = to }, buf.bytes, buf.lease, timeout_ms, .max, .system);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,
@@ -3608,7 +3633,7 @@ pub fn sendByName(node: *Node, remote_node: u32, name: []const u8, kind: MsgKind
 
 pub fn callByName(node: *Node, remote_node: u32, name: []const u8, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
     const buf = try node.encodeValue(req);
-    var resp = try node.callRaw(currentPid(node), .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms, currentSendPriority(node), .call);
+    var resp = try node.callRaw(null, .{ .name = .{ .node = remote_node, .name = name } }, buf.bytes, buf.lease, timeout_ms, currentSendPriority(node), .call);
     defer resp.release(node);
     switch (resp.payload) {
         .none => return error.NoProcess,

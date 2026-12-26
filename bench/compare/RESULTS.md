@@ -605,3 +605,31 @@ examples produced `counter: 5` and `positive total: 8`.
 Three alternating JSON benchmark runs against `eb09c85` measured 488.2 →
 479.1 ns per owned round trip. No runtime code changed; this comparison is a
 smoke check, not evidence of a codec speedup.
+
+## v0.9.0 Phase 5 — scheduler and allocation profile
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Seven alternating pairs against
+`c46e16f`, with the same `bench/main.zig` and `bench/profile.zig` on both
+builds. `zig build bench -- --profile` warms up 512 calls and checks 8,192
+serial u32 echoes per path. Median throughput and median of per-run nearest-rank
+percentiles, including external scheduler handoff and EDF encode/decode:
+
+| Path | Calls/s | p50 (µs) | p95 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Local PID, baseline | 289,608 | 3.042 | 4.959 | 6.417 |
+| Local PID, current | 292,926 | 3.000 | 4.958 | 6.167 |
+| TCP by name, baseline | 39,161 | 25.333 | 29.792 | 32.667 |
+| TCP by name, current | 39,693 | 25.000 | 29.209 | 32.334 |
+
+Separate instrumented pass: 1,024 local calls went from 2,048 allocations
+(20,480 requested bytes) to 1,024 (10,240). Loopback stayed at 8,192
+(405,504 bytes). Counts include both fixture nodes' successful raw allocator
+requests, not resize/remap, retained memory or OS allocations. Host payload
+pool fallbacks were zero. Host scheduler idle fractions were approximately
+77% → 79% local and 86% → 87% loopback; these are not CPU utilization.
+
+`otpz-bench-ping --local11 --messages 3000000` measured 36.32M → 36.63M
+messages/s. The allocation reduction is the clearest change. Small timing
+shifts are not evidence of a general speedup. Loopback uses authenticated
+TCP, not TLS or a physical network; one outstanding request does not model
+queueing under load.

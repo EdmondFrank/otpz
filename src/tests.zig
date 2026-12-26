@@ -9177,3 +9177,80 @@ test "new: concurrent attempts publish exactly one starter" {
     try std.testing.expectEqualStrings("shared", (try iter.next(std.testing.io)).?.name);
     try std.testing.expect(try iter.next(std.testing.io) == null);
 }
+
+const ProfileReply = struct {
+    pub const State = [8192]u8;
+    pub const Request = struct { len: u16, byte: u8, delay: u32 = 0 };
+    pub const Reply = []const u8;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return @splat(0);
+    }
+    pub fn handle_call(s: *State, ctx: *gen_server.Context, _: Pid, _: otp.Ref, req: Request) !gen_server.CallAction(Reply) {
+        if (req.delay != 0) runtime.sleep(ctx.node, req.delay);
+        const data = s[0..req.len];
+        @memset(data, req.byte);
+        return .{ .reply = data };
+    }
+};
+const ProfileSrv = gen_server.Server(ProfileReply);
+
+test "runtime: local reply scratch boundary, retained decoded values and late replies" {
+    const n = try makeTestNode(std.testing.allocator, "reply-boundaries");
+    defer n.deinit();
+    const p = try ProfileSrv.start(n, {}, .{ .name = "svc" });
+    const held = try ProfileSrv.call(n, p, .{ .len = 58, .byte = 13 }, 1000);
+    defer n.alloc.free(held);
+    try std.testing.expectEqual(64, try otp.edf.encodedSize(held));
+    for ([_]u16{ 0, 1, 57, 58, 59, 256, 8192 }) |len| {
+        const bytes = try ProfileSrv.call(n, p, .{ .len = len, .byte = 42 }, 1000);
+        defer n.alloc.free(bytes);
+        try std.testing.expectEqual(len, bytes.len);
+        try std.testing.expect(std.mem.allEqual(u8, bytes, 42));
+    }
+    try std.testing.expectError(error.Timeout, ProfileSrv.call(n, p, .{ .len = 12, .byte = 1, .delay = 25 }, 1));
+    var req = try otp.rpc.request(n, n.id, "svc", ProfileReply.Request{ .len = 9, .byte = 3 }, []const u8, 2000);
+    defer req.deinit();
+    const reply = try req.collect(n.alloc);
+    defer n.alloc.free(reply);
+    try std.testing.expectEqual(9, reply.len);
+    try std.testing.expect(std.mem.allEqual(u8, reply, 3));
+    try std.testing.expect(std.mem.allEqual(u8, held, 13));
+    try std.testing.expectEqual(0, (try otp.testing.snapshot(n, p)).pending_calls);
+}
+
+test "runtime: concurrent external callers retain independent reply storage" {
+    const Caller = struct {
+        node: *Node,
+        pid: Pid,
+        byte: u8,
+        result: anyerror!void = undefined,
+        fn run(self: *@This()) void {
+            self.result = self.check();
+        }
+        fn check(self: *@This()) !void {
+            for (0..128) |i| {
+                const len: u16 = if (i % 2 == 0) 58 else 59;
+                const bytes = try ProfileSrv.call(self.node, self.pid, .{ .len = len, .byte = self.byte }, 2000);
+                defer self.node.alloc.free(bytes);
+                try std.testing.expectEqual(len, bytes.len);
+                try std.testing.expect(std.mem.allEqual(u8, bytes, self.byte));
+            }
+        }
+    };
+    const n = try makeTestNode(std.testing.allocator, "reply-concurrency");
+    defer n.deinit();
+    const p = try ProfileSrv.start(n, {}, .{});
+    var callers: [4]Caller = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&callers, &threads, 1..) |*caller, *thread, i| {
+            caller.* = .{ .node = n, .pid = p, .byte = @intCast(i) };
+            thread.* = try std.Thread.spawn(.{}, Caller.run, .{caller});
+            started += 1;
+        }
+    }
+    for (callers) |caller| try caller.result;
+    try std.testing.expectEqual(0, (try otp.testing.snapshot(n, p)).pending_calls);
+}

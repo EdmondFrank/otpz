@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.9.0 — ecosystem & performance.** All four v0.8.0 phases
+**Next: v1.0.0 — production stabilization.** All five v0.9.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -387,7 +387,7 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    leak-checked soak runs. Report replay commands and recent lifecycle events.
    Coverage is generative, not arbitrary-byte or coverage-guided fuzzing.
 
-### v0.9.0 — Ecosystem & performance
+### v0.9.0 — Ecosystem & performance (complete)
 
 1. [x] Typed pipeline stages with bounded admission, filtering, per-worker
    state, end-to-end deadlines and a runnable example.
@@ -397,8 +397,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    observer PID compatibility and cross-codec tests.
 4. [x] Offline `zig build new -- NAME` generator with tested counter and
    pipeline examples, exclusive publication and a local otpz dependency.
-5. [ ] Profile scheduler and allocator changes against local and distributed
-   workloads; report tail latency as well as throughput.
+5. [x] Profile scheduler and allocator changes against local and loopback
+   calls; publish throughput and p50/p95/p99 in [results](bench/compare/RESULTS.md).
 
 ### v1.0.0 — Production stabilization
 

@@ -1301,6 +1301,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--pipeline")) return PipelineBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--saga")) return SagaBench.run(&bench);
         if (std.mem.eql(u8, arg, "--json")) return JsonBench.run(&bench, alloc);
+        if (std.mem.eql(u8, arg, "--profile")) return @import("profile.zig").run(alloc, io);
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);

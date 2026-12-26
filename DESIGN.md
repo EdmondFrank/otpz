@@ -135,6 +135,22 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Scheduler ingress and small replies
+
+The scheduler drains the command queue under `ingress_mu`. A producer signals
+only on transition from empty to nonempty. Clearing the flag and checking the
+queue before sleeping use the same mutex, so subsequent producers in a batch
+need not signal again. This does not change the scheduler's actor batch limit.
+
+A synchronous external typed PID call supplies 64 bytes of caller-owned
+scratch space. The scheduler copies a small pooled EDF reply there before
+signaling completion and releases the pool lease on the scheduler. The caller
+decodes before its frame returns; the response wrapper never frees borrowed
+scratch. A timeout waits for cancellation acknowledgment before returning.
+Larger payloads retain the owned fallback. Fiber calls, raw payload APIs,
+split-phase tickets and remote replies do not borrow this storage. Decoded
+values retain their existing ownership rules.
+
 ## Offline project generator
 
 `zig build new -- NAME` runs a host tool from the checkout root, independent

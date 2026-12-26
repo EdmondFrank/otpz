@@ -756,6 +756,12 @@ property-based testing, not coverage-guided fuzzing of arbitrary bytes.
 
 ## Benchmarks
 
+`zig build bench -- --profile` measures serial local PID calls and named TCP
+loopback calls. It checks every reply and reports calls/s and p50/p95/p99 in
+nanoseconds. A separate pass counts allocator requests, buffer pool fallbacks
+and host scheduler idle time. See [measured comparisons](bench/compare/RESULTS.md).
+These are small-message measurements, not loaded-service latency guarantees.
+
 ```
 zig build bench            # EDF codec, runtime, gen_statem, supervisor, application, sys, metrics
 zig build bench-ping       # ping suite aligned with ergo-services/benchmarks/ping
@@ -1054,8 +1060,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   mixed-version service tests and host loader leases.
 - **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
   injection, seeded lifecycle tests, generated EDF checks and soak runs.
-- **v0.9.0 in progress:** typed pipelines, local sagas, JSON and project
-  scaffolding; performance tuning next.
+- **v0.9.0 implemented:** typed pipelines, local sagas, JSON, project
+  scaffolding and scheduler/allocator profiling.
 - **v1.0.0:** API and wire stabilization.
 
 See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)
