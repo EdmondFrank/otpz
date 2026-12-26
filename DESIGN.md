@@ -268,7 +268,23 @@ state or mailbox contents. These are diagnostic events, not durable crash dumps.
 - **Hot loading**: module versions are stored per name; processes hold their
   vtable and EDF-encoded state; `upgrade` enqueues `system` envelopes that
   trigger `code_change`/`migrate` and registry bookkeeping; `purge` removes
-  versions with no live processes.
+  only unreferenced old versions. See [OTP code management](https://www.erlang.org/doc/apps/kernel/code.html).
+
+  Each name has a current and at most one old version. Under the registry
+  mutex, start reserves a PID slot and pins the selected version. The scheduler
+  publishes the PID before initialization can run. Spawn failure cancels the
+  reservation; destruction releases the PID after termination. Never hold the
+  registry mutex across scheduler dispatch or migration callbacks.
+
+  An upgrade snapshots old PIDs and claims a per-module request reference.
+  Each actor checks the reference and deadline before preparing and again
+  before publication. The old PID pins both versions during preparation:
+  a third load requires retiring the old version first. Re-find entries after
+  unlocking because other module loads may move registry storage. Reserve
+  destination capacity (including concurrent starts) before transferring
+  membership, vtable and state under the lock. Only then count a migration.
+  Delivery failure, exit, timeout or callback error is not success. Recovery
+  is per actor, not a distributed or module-wide rollback.
 
 - **Sys debug protocol**: `.system` envelopes (priority `.max`, EDF wire
   with a magic discriminator, leaving hotload's empty system payload intact)

@@ -718,6 +718,56 @@ const DumpBench = struct {
     }
 };
 
+const ModuleBench = struct {
+    const Impl = struct {
+        pub const State = u64;
+        pub const Reply = u64;
+        pub fn handle_call(state: *State, _: *otp.hotload.Ctx, _: void) !gen_server.CallAction(Reply) {
+            return .{ .reply = state.* };
+        }
+        pub fn init(_: Allocator, _: void) !State {
+            return 1;
+        }
+    };
+    const vt = &otp.hotload.module(Impl).vtable;
+    const hot = otp.hotload;
+    node: *Node,
+    version: u64 = 1,
+
+    fn cycle(c: *ModuleBench) anyerror!void {
+        c.version += 1;
+        try hot.load(c.node, "idle", c.version, vt);
+        if (!try hot.softPurge(c.node, "idle")) return error.NotPurged;
+    }
+    fn pinned(c: *ModuleBench) anyerror!void {
+        _ = hot.softPurge(c.node, "live") catch |err| {
+            if (err == error.ModuleBusy) return;
+            return err;
+        };
+        return error.LostReference;
+    }
+    fn migrate(c: *ModuleBench) anyerror!void {
+        c.version += 1;
+        try hot.load(c.node, "live", c.version, vt);
+        if (try hot.upgrade(c.node, "live") != 1) return error.NotMigrated;
+        if (!try hot.softPurge(c.node, "live")) return error.NotPurged;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "module-bench", .{ .log_sink = .none });
+        defer n.deinit();
+        var c = ModuleBench{ .node = n };
+        try hot.load(n, "idle", 1, vt);
+        try bench.run("modules.load_purge", &c, cycle, 1);
+        try hot.load(n, "live", 1, vt);
+        _ = try hot.start(n, "live", {}, .{});
+        try hot.load(n, "live", 2, vt);
+        try bench.run("modules.pinned", &c, pinned, 1);
+        if (try hot.upgrade(n, "live") != 1 or !try hot.softPurge(n, "live")) return error.NotMigrated;
+        c.version = 2;
+        try bench.run("modules.load_upgrade_purge", &c, migrate, 1);
+    }
+};
+
 const UpgradeBench = struct {
     node: *Node,
     ids: []const Pid,
@@ -959,6 +1009,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--modules")) return ModuleBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);

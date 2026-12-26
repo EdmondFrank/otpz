@@ -7894,3 +7894,156 @@ test "hotload: yielded actor and scheduler reentry cannot migrate" {
     } else return error.Timeout;
     try std.testing.expectError(error.ProcessBusy, hotload.changeCode(n, &.{p}, migration_up));
 }
+
+test "hotload: owned names, immutable version identity and explicit retirement" {
+    const n = try makeTestNode(std.testing.allocator, "registry-limits");
+    defer n.deinit();
+    const fails = std.testing.expectError;
+    var name = "live".*;
+    try fails(error.ModuleNotLoaded, hotload.softPurge(n, "live"));
+    try fails(error.InvalidName, hotload.load(n, "", 1, &hot_v1.vtable));
+    try fails(error.InvalidVersion, hotload.load(n, "live", 0, &hot_v1.vtable));
+    try hotload.load(n, &name, 1, &hot_v1.vtable);
+    const args = HotV1.Args{ .start = 42 };
+    const pid = try hotload.start(n, &name, args, .{ .name = "actor" });
+    name[0] = 'x';
+    try fails(error.NameTaken, hotload.start(n, "live", args, .{ .name = "actor" }));
+    try hotload.load(n, "live", 1, &hot_v1.vtable);
+    try fails(error.VersionConflict, hotload.load(n, "live", 1, &hot_v2.vtable));
+    try std.testing.expect(!try hotload.softPurge(n, "live"));
+    try hotload.load(n, "live", 2, &hot_v2.vtable);
+    try fails(error.VersionConflict, hotload.load(n, "live", 1, &hot_v1.vtable));
+    try fails(error.PurgeRequired, hotload.load(n, "live", 3, &hot_v1.vtable));
+    try fails(error.ModuleBusy, hotload.softPurge(n, "live"));
+    try std.testing.expectEqual(0, hotload.purge(n, "live"));
+    try std.testing.expectEqual(42, try hotload.call(n, pid, @as(HotV1.Request, .get), i64, 1000, n.alloc));
+    n.stop(pid, ExitReason.shutdown);
+    waitDead(n, pid);
+    try fails(error.PurgeRequired, hotload.load(n, "live", 3, &hot_v1.vtable));
+    try std.testing.expect(try hotload.softPurge(n, "live"));
+    try std.testing.expect(!try hotload.softPurge(n, "live"));
+    try hotload.load(n, "live", 1, &hot_v1.vtable);
+    try std.testing.expectEqual(0, try hotload.upgrade(n, "live"));
+}
+
+test "hotload: refused migration keeps old actor callable and pinned until retry" {
+    const Retry = struct {
+        var reject = std.atomic.Value(bool).init(true);
+        fn migrate(a: std.mem.Allocator, v: u64, bytes: []const u8) ![]u8 {
+            if (reject.load(.acquire)) return error.Refused;
+            return hot_v2.vtable.code_change.?(a, v, bytes);
+        }
+    };
+    var vt = hot_v2.vtable;
+    vt.code_change = Retry.migrate;
+    const n = try makeTestNode(std.testing.allocator, "retry-change");
+    defer n.deinit();
+    const name = "retry";
+    try hotload.load(n, name, 1, &hot_v1.vtable);
+    const pid = try hotload.start(n, name, HotV1.Args{ .start = 3 }, .{});
+    try hotload.load(n, name, 2, &vt);
+    try std.testing.expectError(error.Timeout, hotload.upgradeTimeout(n, name, 0));
+    try std.testing.expectError(error.Refused, hotload.upgrade(n, name));
+    try std.testing.expectError(error.ModuleBusy, hotload.softPurge(n, name));
+    try std.testing.expectEqual(3, try hotload.call(n, pid, @as(HotV1.Request, .get), i64, 1000, n.alloc));
+    Retry.reject.store(false, .release);
+    try std.testing.expectEqual(1, try hotload.upgrade(n, name));
+    try std.testing.expectEqual(103, try hotload.call(n, pid, @as(HotV1.Request, .get), i64, 1000, n.alloc));
+    try std.testing.expect(try hotload.softPurge(n, name));
+    try hotload.load(n, name, 3, &hot_v1.vtable);
+    try std.testing.expectError(error.ModuleBusy, hotload.softPurge(n, name));
+}
+
+fn registryAllocation(a: std.mem.Allocator) !void {
+    var registry = hotload.Registry.init(a, std.testing.io);
+    defer registry.deinit();
+    try registry.load("one", 1, &hot_v1.vtable);
+    try registry.load("one", 2, &hot_v2.vtable);
+    try registry.load("two", 1, &hot_v1.vtable);
+}
+fn snapshotAllocation(a: std.mem.Allocator, n: *Node) !void {
+    const mods = try hotload.whichModules(n, a);
+    defer a.free(mods);
+    defer for (mods) |m| a.free(m.name);
+    try std.testing.expectEqual(2, mods.len);
+}
+test "hotload: registry and snapshot ownership under allocation failure" {
+    const ta = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(ta, registryAllocation, .{});
+    const n = try makeTestNode(ta, "registry-oom");
+    defer n.deinit();
+    try hotload.load(n, "one", 1, &hot_v1.vtable);
+    try hotload.load(n, "two", 1, &hot_v1.vtable);
+    try std.testing.checkAllAllocationFailures(ta, snapshotAllocation, .{n});
+}
+
+test "hotload: failed init never leaves a phantom version reference" {
+    const Fail = struct {
+        fn init(_: *hotload.Ctx, _: ?[]const u8, _: []const u8) ![]u8 {
+            return error.BadInit;
+        }
+    };
+    var vt = hot_v1.vtable;
+    vt.init = Fail.init;
+    const n = try makeTestNode(std.testing.allocator, "failed-init");
+    defer n.deinit();
+    try hotload.load(n, "fail", 1, &vt);
+    for (0..32) |_| {
+        const pid = try hotload.start(n, "fail", HotV1.Args{}, .{});
+        waitDead(n, pid);
+    }
+    try hotload.load(n, "fail", 2, &hot_v2.vtable);
+    try std.testing.expect(try hotload.softPurge(n, "fail"));
+}
+
+test "hotload: concurrent upgrade exclusion, new starts and stale queued changes" {
+    const Gate = struct {
+        var entered = std.atomic.Value(bool).init(false);
+        var release = std.atomic.Value(bool).init(false);
+        fn init(ctx: *hotload.Ctx, old: ?[]const u8, args: []const u8) ![]u8 {
+            entered.store(true, .release);
+            while (!release.load(.acquire)) runtime.yield(ctx.node);
+            return hot_v1.vtable.init(ctx, old, args);
+        }
+        fn run(n: *Node, result: *anyerror!usize) void {
+            result.* = hotload.upgradeTimeout(n, "gate", 250);
+        }
+    };
+    var vt = hot_v1.vtable;
+    vt.init = Gate.init;
+    const n = try makeTestNode(std.testing.allocator, "gate-change");
+    defer n.deinit();
+    defer Gate.release.store(true, .release);
+    try hotload.load(n, "gate", 1, &vt);
+    const args = HotV1.Args{ .start = 7 };
+    const pid = try hotload.start(n, "gate", args, .{});
+    for (0..1000) |_| {
+        if (Gate.entered.load(.acquire)) break;
+        sleepMs(1);
+    } else return error.Timeout;
+    try hotload.load(n, "gate", 2, &hot_v2.vtable);
+    var result: anyerror!usize = undefined;
+    {
+        const thread = try std.Thread.spawn(.{}, Gate.run, .{ n, &result });
+        defer thread.join();
+        for (0..100) |_| {
+            const mods = try hotload.whichModules(n, n.alloc);
+            defer n.alloc.free(mods);
+            defer n.alloc.free(mods[0].name);
+            if (mods[0].upgrading) {
+                try std.testing.expectEqual(1, mods[0].old_procs);
+                break;
+            }
+            sleepMs(1);
+        } else return error.Timeout;
+        try std.testing.expectError(error.ModuleBusy, hotload.upgrade(n, "gate"));
+        try std.testing.expectError(error.ModuleBusy, hotload.softPurge(n, "gate"));
+        const fresh = try hotload.start(n, "gate", args, .{});
+        try std.testing.expectEqual(7, try hotload.call(n, fresh, @as(HotV1.Request, .get), i64, 1000, n.alloc));
+    }
+    try std.testing.expectError(error.Timeout, result);
+    Gate.release.store(true, .release);
+    try std.testing.expectEqual(7, try hotload.call(n, pid, @as(HotV1.Request, .get), i64, 1000, n.alloc));
+    try std.testing.expectEqual(1, try hotload.upgrade(n, "gate"));
+    try std.testing.expect(try hotload.softPurge(n, "gate"));
+}

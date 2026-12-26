@@ -448,7 +448,27 @@ _ = hotload.purge(node, hot_v2.name);                   // drop unused old versi
 ```
 
 `Impl.migrate(alloc, old_vsn, old_state_bytes) !State` converts state across
-versions; without it the state is re-decoded as the new `State` shape.
+versions; without it the state is re-decoded as the new `State` shape.The generated adapter gives `migrate` a temporary arena and encodes its
+result before releasing it. Raw vtable callbacks must return independently
+allocated bytes. Keep vtables immutable and alive while registered.
+
+- `load` copies the nonempty name. Versions are nonzero IDs, not an ordering.
+  Repeating the current ID and identical vtable pointer is a no-op. Reusing a
+  resident ID otherwise returns `VersionConflict`. A third version requires
+  explicit retirement of the old one (`PurgeRequired`).
+- `softPurge` returns `true` on retirement, `false` for current-only,
+  `ModuleNotLoaded` for unknown names and `ModuleBusy` for pinned old code
+  or an active upgrade. Legacy `purge` returns 1 on retirement and 0 otherwise.
+  Neither operation kills actors or unloads native binaries.
+- Call `upgrade` outside the scheduler. `upgradeTimeout(node, name, ms)`
+  overrides the 2,000 ms default. Deadlines are cooperative: synchronous
+  delivery or a blocking callback can delay return. Success counts confirmed
+  migrations. Unlike `changeCode`, a failure can leave a mixed population:
+  completed changes stand, failed actors keep their old state and queued
+  requests expire. Inspect `whichModules` (`old_procs`, `old_starting`,
+  `upgrading`) and retry remaining actors before purging.
+
+Run `zig build bench -- --modules` to measure registry operations.
 
 ## Testing
 

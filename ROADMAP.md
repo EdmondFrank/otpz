@@ -365,7 +365,8 @@ unattended election and recovery after coordinator loss.
 
 1. [x] Typed `gen_server` and `gen_statem` state migration: bounded local
    `code_change` batches, ownership, suspension preservation and rollback.
-2. [ ] Define registry lifecycle and safe purge rules for referenced versions.
+2. [x] Enforce two resident versions, track starts and migrations, and refuse
+   purge while old code is referenced. Report failed or timed-out upgrades.
 3. [ ] Order declarative upgrade/downgrade plans by application dependencies.
 4. [ ] Exercise mixed-version rolling upgrades and pluggable native loading.
 

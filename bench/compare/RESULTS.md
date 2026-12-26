@@ -397,3 +397,22 @@ previous 3,804.4). Short 100k local ping runs varied sharply, including
 12.70M/s against a prior 40.10M/s. Five alternating million-message runs
 against a fresh build of `87ef753` gave medians of 36.79M/s baseline and
 37.00M/s current. No repeatable slowdown in this comparison.
+
+## v0.7.0 Phase 2 — EDF registry lifecycle
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Three calibrated `--modules` runs
+following warmup, medians on a small registry with scalar EDF state:
+
+| Operation | ns/op |
+| --- | ---: |
+| Load next version and retire idle old version | 9.9 |
+| Refuse soft purge while old actor is pinned | 5.5 |
+| Load, migrate one actor, confirm and retire | 3,044.0 |
+
+The first two cases reuse registry capacity. The third includes scheduler
+handoff and deadline checks; a missed first completion poll can add a 1 ms
+sleep. These are throughput averages, not latency bounds.
+
+After noisy initial results, five alternating `--upgrade` runs against a
+fresh build of `9addfb1` showed mixed typed round trips at 4,186.0 → 4,213.9
+ns/op (+0.7%) and rollback at 1,996.6 → 1,997.0 ns/op (effectively flat).

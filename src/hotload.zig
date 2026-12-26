@@ -58,11 +58,40 @@ pub const Version = struct {
     vsn: u64,
     vt: *const ModuleVTable,
     pids: std.ArrayList(Pid) = .empty,
+    starting: usize = 0,
+
+    fn remove(self: *Version, pid: Pid) void {
+        for (self.pids.items, 0..) |id, i| {
+            if (id.eql(pid)) {
+                _ = self.pids.swapRemove(i);
+                return;
+            }
+        }
+        unreachable;
+    }
+};
+
+const Upgrade = struct {
+    ref: Ref,
+    started: std.Io.Timestamp,
+    limit_ns: i96,
+    migrated: usize = 0,
+    failure: ?anyerror = null,
+
+    fn expired(self: Upgrade, io: std.Io) bool {
+        return self.started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds >= self.limit_ns;
+    }
 };
 
 pub const Entry = struct {
     name: []const u8,
     versions: std.ArrayList(Version) = .empty,
+    active: ?Upgrade = null,
+
+    fn version(self: *Entry, vsn: u64) *Version {
+        for (self.versions.items) |*v| if (v.vsn == vsn) return v;
+        unreachable;
+    }
 };
 
 pub const Registry = struct {
@@ -79,6 +108,7 @@ pub const Registry = struct {
         for (self.entries.items) |*e| {
             for (e.versions.items) |*v| v.pids.deinit(self.alloc);
             e.versions.deinit(self.alloc);
+            self.alloc.free(e.name);
         }
         self.entries.deinit(self.alloc);
     }
@@ -93,21 +123,22 @@ pub const Registry = struct {
     pub fn load(self: *Registry, name: []const u8, vsn: u64, vt: *const ModuleVTable) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (name.len == 0) return error.InvalidName;
+        if (vsn == 0) return error.InvalidVersion;
         if (self.find(name)) |e| {
-            if (e.versions.items.len > 0) {
-                const last = &e.versions.items[e.versions.items.len - 1];
-                if (last.vsn == vsn) {
-                    last.vt = vt;
-                    return;
-                }
-            }
+            const versions = e.versions.items;
+            const current = versions[versions.len - 1];
+            if (current.vsn == vsn and current.vt == vt) return;
+            for (versions) |v| if (v.vsn == vsn) return error.VersionConflict;
+            if (versions.len == 2) return error.PurgeRequired;
             try e.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt });
-        } else {
-            var entry = Entry{ .name = name };
-            errdefer entry.versions.deinit(self.alloc);
-            try entry.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt });
-            try self.entries.append(self.alloc, entry);
+            return;
         }
+        var entry = Entry{ .name = try self.alloc.dupe(u8, name) };
+        errdefer self.alloc.free(entry.name);
+        errdefer entry.versions.deinit(self.alloc);
+        try entry.versions.append(self.alloc, .{ .vsn = vsn, .vt = vt });
+        try self.entries.append(self.alloc, entry);
     }
 };
 
@@ -163,70 +194,64 @@ const HotProc = struct {
         const self: *HotProc = @ptrCast(@alignCast(ptr));
         const reg = &self.node.modules;
         reg.mu.lockUncancelable(self.node.io);
-        if (reg.find(self.module_name)) |e| {
-            for (e.versions.items) |*v| {
-                var i: usize = 0;
-                while (i < v.pids.items.len) {
-                    if (v.pids.items[i].eql(self.pid)) {
-                        _ = v.pids.orderedRemove(i);
-                    } else i += 1;
-                }
-            }
-        }
+        reg.find(self.module_name).?.version(self.vsn).remove(self.pid);
         reg.mu.unlock(self.node.io);
         if (self.state.len > 0) alloc.free(self.state);
         if (self.start_args.len > 0) alloc.free(self.start_args);
         alloc.destroy(self);
     }
 
-    fn codeChange(self: *HotProc, ctx: *Ctx) anyerror!void {
+    fn codeChange(self: *HotProc, ref: Ref) void {
         const reg = &self.node.modules;
-        reg.mu.lockUncancelable(self.node.io);
-        const e = reg.find(self.module_name);
-        if (e == null or e.?.versions.items.len == 0) {
-            reg.mu.unlock(self.node.io);
+        reg.mu.lockUncancelable(reg.io);
+        const entry = reg.find(self.module_name).?;
+        // A timed-out request must not apply to a later generation.
+        if (entry.active == null or entry.active.?.ref != ref or entry.versions.items[0].vsn != self.vsn) {
+            reg.mu.unlock(reg.io);
             return;
         }
-        const cur = &e.?.versions.items[e.?.versions.items.len - 1];
-        const new_vsn = cur.vsn;
-        const new_vt = cur.vt;
-        reg.mu.unlock(self.node.io);
-        if (new_vsn == self.vsn) return;
-
-        const new_state = if (new_vt.code_change) |cc|
-            try cc(self.alloc, self.vsn, self.state)
-        else blk: {
-            const copy = try self.alloc.dupe(u8, self.state);
-            break :blk copy;
-        };
-        self.alloc.free(self.state);
-        self.state = new_state;
-        const old_vsn = self.vsn;
-        self.vsn = new_vsn;
-        self.vt = new_vt;
-        _ = ctx;
-
-        reg.mu.lockUncancelable(self.node.io);
-        if (reg.find(self.module_name)) |e2| {
-            for (e2.versions.items) |*v| {
-                if (v.vsn == old_vsn) {
-                    var i: usize = 0;
-                    while (i < v.pids.items.len) {
-                        if (v.pids.items[i].eql(self.pid)) {
-                            _ = v.pids.orderedRemove(i);
-                        } else i += 1;
-                    }
-                }
-                if (v.vsn == new_vsn) {
-                    var present = false;
-                    for (v.pids.items) |pid| {
-                        if (pid.eql(self.pid)) present = true;
-                    }
-                    if (!present) v.pids.append(reg.alloc, self.pid) catch {};
-                }
-            }
+        if (entry.active.?.expired(reg.io)) {
+            entry.active.?.failure = error.Timeout;
+            reg.mu.unlock(reg.io);
+            return;
         }
-        reg.mu.unlock(self.node.io);
+        const vt = entry.versions.items[1].vt;
+        reg.mu.unlock(reg.io);
+
+        const result = if (vt.code_change) |cc|
+            cc(self.alloc, self.vsn, self.state)
+        else
+            self.alloc.dupe(u8, self.state);
+
+        reg.mu.lockUncancelable(reg.io);
+        defer reg.mu.unlock(reg.io);
+        const e = reg.find(self.module_name).?;
+        const state = result catch |err| {
+            if (e.active != null and e.active.?.ref == ref) e.active.?.failure = err;
+            return;
+        };
+        if (e.active == null or e.active.?.ref != ref) {
+            self.alloc.free(state);
+            return;
+        }
+        if (e.active.?.expired(reg.io)) {
+            self.alloc.free(state);
+            e.active.?.failure = error.Timeout;
+            return;
+        }
+        const current = &e.versions.items[1];
+        current.pids.ensureUnusedCapacity(reg.alloc, current.starting + 1) catch |err| {
+            self.alloc.free(state);
+            e.active.?.failure = err;
+            return;
+        };
+        current.pids.appendAssumeCapacity(self.pid);
+        e.versions.items[0].remove(self.pid);
+        self.alloc.free(self.state);
+        self.state = state;
+        self.vsn = current.vsn;
+        self.vt = vt;
+        e.active.?.migrated += 1;
     }
 
     fn handleFn(ptr: *anyopaque, p: *Proc, env: *types.Envelope) anyerror!void {
@@ -257,7 +282,7 @@ const HotProc = struct {
                 try self.vt.info(&ctx, &self.state, payload_bytes, env.from, &stop_out);
                 if (stop_out) |sr| self.applyStop(p, sr);
             },
-            .system => try self.codeChange(&ctx),
+            .system => self.codeChange(env.ref),
             else => {},
         }
     }
@@ -280,40 +305,50 @@ pub fn start(node: *Node, name: []const u8, args: anytype, opts: runtime.SpawnOp
     errdefer node.alloc.free(args_bytes);
     const reg = &node.modules;
     reg.mu.lockUncancelable(node.io);
-    const e = reg.find(name);
-    if (e == null or e.?.versions.items.len == 0) {
-        reg.mu.unlock(node.io);
+    const entry = reg.find(name) orelse {
+        reg.mu.unlock(reg.io);
         return error.ModuleNotLoaded;
-    }
-    const cur = e.?.versions.items[e.?.versions.items.len - 1];
-    const vsn = cur.vsn;
-    const vt = cur.vt;
-    reg.mu.unlock(node.io);
-
-    const self = try node.alloc.create(HotProc);
-    self.* = .{
-        .node = node,
-        .alloc = node.alloc,
-        .module_name = name,
-        .vsn = vsn,
-        .vt = vt,
-        .start_args = args_bytes,
     };
-    const b = runtime.Behavior{ .ctx = @ptrCast(self), .vtable = &HotProc.vtable, .name = name, .kind = .actor };
-    const pid = node.spawn(b, opts) catch |err| {
-        node.alloc.free(args_bytes);
-        node.alloc.destroy(self);
+    const cur = &entry.versions.items[entry.versions.items.len - 1];
+    cur.pids.ensureUnusedCapacity(reg.alloc, cur.starting + 1) catch |err| {
+        reg.mu.unlock(reg.io);
         return err;
     };
-    self.pid = pid;
-    reg.mu.lockUncancelable(node.io);
-    if (reg.find(name)) |e2| {
-        if (e2.versions.items.len > 0) {
-            e2.versions.items[e2.versions.items.len - 1].pids.append(node.alloc, pid) catch {};
-        }
+    cur.starting += 1;
+    const module_name = entry.name;
+    const vsn = cur.vsn;
+    const vt = cur.vt;
+    reg.mu.unlock(reg.io);
+    errdefer {
+        reg.mu.lockUncancelable(reg.io);
+        reg.find(module_name).?.version(vsn).starting -= 1;
+        reg.mu.unlock(reg.io);
     }
-    reg.mu.unlock(node.io);
-    return pid;
+    const self = try node.alloc.create(HotProc);
+    errdefer node.alloc.destroy(self);
+    self.* = .{ .node = node, .alloc = node.alloc, .module_name = module_name, .vsn = vsn, .vt = vt, .start_args = args_bytes };
+    // Publish the PID before the fiber can initialize or exit.
+    const Spawn = struct {
+        proc: *HotProc,
+        options: runtime.SpawnOptions,
+        result: anyerror!Pid = undefined,
+        fn run(n: *Node, raw: *anyopaque) void {
+            const req: *@This() = @ptrCast(@alignCast(raw));
+            const proc = req.proc;
+            req.result = n.spawn(.{ .ctx = proc, .vtable = &HotProc.vtable, .name = proc.module_name, .kind = .actor }, req.options);
+            const pid = req.result catch return;
+            proc.pid = pid;
+            const registry = &n.modules;
+            registry.mu.lockUncancelable(registry.io);
+            defer registry.mu.unlock(registry.io);
+            const v = registry.find(proc.module_name).?.version(proc.vsn);
+            v.starting -= 1;
+            v.pids.appendAssumeCapacity(pid);
+        }
+    };
+    var req = Spawn{ .proc = self, .options = opts };
+    node.runOnScheduler(Spawn.run, &req);
+    return req.result;
 }
 
 pub fn call(node: *Node, to: Pid, req: anytype, comptime ReplyT: type, timeout_ms: u32, alloc: Allocator) !ReplyT {
@@ -331,65 +366,69 @@ pub fn send(node: *Node, to: Pid, msg: anytype) bool {
     return runtime.send(to, msg);
 }
 
-/// Upgrade every process running an older version of `name` to the current
-/// version. Blocks until they have all processed the code change (or 2s).
+/// Per-actor migration, not a transaction across actors. Retry after failure
+/// to migrate remaining old actors. Never block a scheduler waiting on itself.
 pub fn upgrade(node: *Node, name: []const u8) !usize {
-    const reg = &node.modules;
-    var targets: std.ArrayList(Pid) = .empty;
-    defer targets.deinit(node.alloc);
-    reg.mu.lockUncancelable(node.io);
-    const e = reg.find(name) orelse {
-        reg.mu.unlock(node.io);
-        return error.ModuleNotLoaded;
-    };
-    if (e.versions.items.len < 2) {
-        reg.mu.unlock(node.io);
-        return 0;
-    }
-    const cur_idx = e.versions.items.len - 1;
-    for (e.versions.items[0..cur_idx]) |v| {
-        for (v.pids.items) |pid| targets.append(node.alloc, pid) catch {};
-    }
-    reg.mu.unlock(node.io);
-
-    const count = targets.items.len;
-    for (targets.items) |pid| {
-        _ = node.enqueue(pid, .{ .kind = .system, .to = pid, .from = Pid.zero });
-    }
-    var waited: usize = 0;
-    while (waited < 2000) : (waited += 1) {
-        reg.mu.lockUncancelable(node.io);
-        var pending: usize = 0;
-        if (reg.find(name)) |e2| {
-            const ci = e2.versions.items.len - 1;
-            if (e2.versions.items.len > 1) {
-                for (e2.versions.items[0..ci]) |v| pending += v.pids.items.len;
-            }
-        }
-        reg.mu.unlock(node.io);
-        if (pending == 0) break;
-        std.Io.sleep(node.io, .fromMilliseconds(1), .awake) catch {};
-    }
-    return count;
+    return upgradeTimeout(node, name, 2000);
 }
 
-/// Remove old versions of `name` that no process is running.
-pub fn purge(node: *Node, name: []const u8) usize {
+pub fn upgradeTimeout(node: *Node, name: []const u8, timeout_ms: u32) !usize {
+    if (runtime.inScheduler()) return error.WouldBlock;
     const reg = &node.modules;
-    reg.mu.lockUncancelable(node.io);
-    defer reg.mu.unlock(node.io);
-    const e = reg.find(name) orelse return 0;
-    if (e.versions.items.len <= 1) return 0;
-    var removed: usize = 0;
-    var i: usize = 0;
-    while (i + 1 < e.versions.items.len) {
-        if (e.versions.items[i].pids.items.len == 0) {
-            var v = e.versions.orderedRemove(i);
-            v.pids.deinit(reg.alloc);
-            removed += 1;
-        } else i += 1;
+    const request = Upgrade{ .ref = node.newRef(), .started = std.Io.Timestamp.now(node.io, .awake), .limit_ns = @as(i96, timeout_ms) * std.time.ns_per_ms };
+    const targets = blk: {
+        reg.mu.lockUncancelable(reg.io);
+        defer reg.mu.unlock(reg.io);
+        const e = reg.find(name) orelse return error.ModuleNotLoaded;
+        if (e.versions.items.len == 1) return 0;
+        const old = e.versions.items[0];
+        if (e.active != null or old.starting != 0) return error.ModuleBusy;
+        if (old.pids.items.len == 0) return 0;
+        const ids = try reg.alloc.dupe(Pid, old.pids.items);
+        e.active = request;
+        break :blk ids;
+    };
+    defer reg.alloc.free(targets);
+    defer {
+        reg.mu.lockUncancelable(reg.io);
+        reg.find(name).?.active = null;
+        reg.mu.unlock(reg.io);
     }
-    return removed;
+    for (targets) |pid| {
+        if (request.expired(node.io)) return error.Timeout;
+        if (!node.enqueue(pid, .{ .kind = .system, .to = pid, .from = Pid.zero, .ref = request.ref })) return error.DeliveryFailed;
+    }
+    while (true) {
+        {
+            reg.mu.lockUncancelable(reg.io);
+            defer reg.mu.unlock(reg.io);
+            const e = reg.find(name).?;
+            const progress = e.active.?;
+            if (progress.failure) |err| return err;
+            if (progress.migrated == targets.len) return targets.len;
+            if (e.versions.items[0].pids.items.len + progress.migrated < targets.len) return error.ProcessExited;
+        }
+        if (request.expired(node.io)) return error.Timeout;
+        std.Io.sleep(node.io, .fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// Only retire an unreferenced old version. Never kill an actor or drop current.
+pub fn softPurge(node: *Node, name: []const u8) !bool {
+    const reg = &node.modules;
+    reg.mu.lockUncancelable(reg.io);
+    defer reg.mu.unlock(reg.io);
+    const e = reg.find(name) orelse return error.ModuleNotLoaded;
+    if (e.versions.items.len == 1) return false;
+    const old = e.versions.items[0];
+    if (e.active != null or old.starting != 0 or old.pids.items.len != 0) return error.ModuleBusy;
+    var retired = e.versions.orderedRemove(0);
+    retired.pids.deinit(reg.alloc);
+    return true;
+}
+
+pub fn purge(node: *Node, name: []const u8) usize {
+    return @intFromBool(softPurge(node, name) catch false);
 }
 
 pub const ModuleInfo = struct {
@@ -397,6 +436,9 @@ pub const ModuleInfo = struct {
     current_vsn: u64,
     old_vsn: u64,
     procs: u32,
+    old_procs: u32 = 0,
+    old_starting: usize = 0,
+    upgrading: bool = false,
 };
 
 pub fn whichModules(node: *Node, alloc: Allocator) ![]ModuleInfo {
@@ -404,14 +446,24 @@ pub fn whichModules(node: *Node, alloc: Allocator) ![]ModuleInfo {
     reg.mu.lockUncancelable(node.io);
     defer reg.mu.unlock(node.io);
     var out: std.ArrayList(ModuleInfo) = .empty;
-    errdefer out.deinit(alloc);
+    errdefer {
+        for (out.items) |m| alloc.free(m.name);
+        out.deinit(alloc);
+    }
+    try out.ensureTotalCapacity(alloc, reg.entries.items.len);
     for (reg.entries.items) |e| {
-        if (e.versions.items.len == 0) continue;
         const cur = e.versions.items[e.versions.items.len - 1];
-        const old_vsn: u64 = if (e.versions.items.len >= 2) e.versions.items[e.versions.items.len - 2].vsn else 0;
-        var procs: u32 = 0;
-        for (e.versions.items) |v| procs += @intCast(v.pids.items.len);
-        try out.append(alloc, .{ .name = try alloc.dupe(u8, e.name), .current_vsn = cur.vsn, .old_vsn = old_vsn, .procs = procs });
+        const old = if (e.versions.items.len == 2) e.versions.items[0] else null;
+        const old_count = if (old) |v| v.pids.items.len else 0;
+        out.appendAssumeCapacity(.{
+            .name = try alloc.dupe(u8, e.name),
+            .current_vsn = cur.vsn,
+            .old_vsn = if (old) |v| v.vsn else 0,
+            .old_procs = @intCast(old_count),
+            .old_starting = if (old) |v| v.starting else 0,
+            .procs = @intCast(cur.pids.items.len + old_count),
+            .upgrading = e.active != null,
+        });
     }
     return out.toOwnedSlice(alloc);
 }
@@ -528,13 +580,12 @@ pub fn module(comptime Impl: type) type {
         }
 
         fn codeChangeThunk(alloc: Allocator, old_vsn: u64, old_state: []const u8) anyerror![]u8 {
-            if (@hasDecl(Impl, "migrate")) {
-                const st = try Impl.migrate(alloc, old_vsn, old_state);
-                return edf.encode(alloc, st);
-            }
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            const st = try edf.decode(State, arena_state.allocator(), old_state);
+            const st = if (@hasDecl(Impl, "migrate"))
+                try Impl.migrate(arena_state.allocator(), old_vsn, old_state)
+            else
+                try edf.decode(State, arena_state.allocator(), old_state);
             return edf.encode(alloc, st);
         }
 
