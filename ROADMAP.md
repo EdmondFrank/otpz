@@ -379,7 +379,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
 1. [x] Reusable `otp.testing.Cluster` fixtures with ephemeral listeners,
    isolated identities, bounded peer waits and partial-start cleanup.
-2. [ ] Deterministic test clock, mailbox and timer assertions.
+2. [x] Manual scheduler clock, stable equal-deadline ordering, non-intrusive
+   mailbox and timer assertions, and deadline-preserving selective receive.
 3. [ ] Inject message delays and drops, partitions, crashes and restarts.
 4. [ ] Seeded lifecycle tests, decoder fuzzing and leak-checked soak runs.
    Record seeds and event sequences for reproduction.

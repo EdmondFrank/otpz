@@ -1002,6 +1002,41 @@ const Handoff = struct {
     }
 };
 
+const ClockBench = struct {
+    node: *Node,
+    pid: Pid,
+    fn advance(c: *const ClockBench) anyerror!void {
+        try c.node.advanceClock(1);
+    }
+    fn snapshot(c: *const ClockBench) anyerror!void {
+        const view = try otp.testing.snapshot(c.node, c.pid);
+        try view.expectMailbox(0);
+        try view.expectTimers(0, null);
+    }
+    fn expire(c: *const ClockBench) anyerror!void {
+        _ = try c.node.sendAfter(1, .{ .pid = c.pid }, @as(Sink.Msg, .noop));
+        try c.node.advanceClock(1);
+    }
+    fn armCancel(c: *const ClockBench) anyerror!void {
+        const id = try c.node.sendAfter(60000, .{ .pid = c.pid }, @as(Sink.Msg, .noop));
+        if (!c.node.cancelTimer(id)) return error.NotArmed;
+    }
+    fn run(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
+        const n = try Node.init(alloc, io, "clock-bench", .{ .manual_clock = true, .log_sink = .none });
+        defer n.deinit();
+        const c = ClockBench{ .node = n, .pid = try SinkSrv.start(n, {}, .{}) };
+        try bench.run("clock.advance", &c, advance, 1);
+        try bench.run("clock.snapshot", &c, snapshot, 1);
+        try bench.run("clock.arm_cancel", &c, armCancel, 1);
+        const before = (try otp.testing.snapshot(n, c.pid)).now_ms.?;
+        try bench.run("clock.arm_expire", &c, expire, 1);
+        const ticks = (try otp.testing.snapshot(n, c.pid)).now_ms.? - before;
+        if (try SinkSrv.call(n, c.pid, .count, 2000) != ticks) return error.MissingDelivery;
+        try (try otp.testing.snapshot(n, c.pid)).expectTimers(0, null);
+        if (n.snapshot().drops != 0) return error.Dropped;
+    }
+};
+
 const HarnessBench = struct {
     alloc: Allocator,
     io: std.Io,
@@ -1096,6 +1131,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--harness")) return HarnessBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--clock")) return ClockBench.run(&bench, alloc, io);
     }
     var encbuf = otp.edf.Buffer.init(alloc);
     defer encbuf.deinit();

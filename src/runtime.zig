@@ -292,6 +292,12 @@ const Timer = struct {
     pending: bool = true,
     kind: enum { call, wait_dead, sleep, select, proc_timeout, send_timer } = .call,
     heap_index: usize = std.math.maxInt(usize),
+    sequence: u64 = 0,
+
+    fn earlier(a: *const Timer, b: *const Timer) bool {
+        if (a.deadline_ns != b.deadline_ns) return a.deadline_ns < b.deadline_ns;
+        return a.sequence < b.sequence;
+    }
 };
 
 /// Destination of a timer-driven send. Names are owned copies resolved at fire
@@ -544,6 +550,8 @@ pub const NodeOptions = struct {
     /// Reductions (messages sent/received/calls/timer ops) a process may spend
     /// before the scheduler requeues it. 0 disables reduction accounting.
     reduction_budget: u32 = 4000,
+    /// Freeze scheduler deadlines at zero until explicitly advanced by a test.
+    manual_clock: bool = false,
 };
 
 pub const SpawnOptions = struct {
@@ -846,6 +854,8 @@ pub const Node = struct {
     buffers: BufferPool = .{},
     run_head: ?*Proc = null,
     run_tail: ?*Proc = null,
+    manual_ms: std.atomic.Value(u64) = .init(0),
+    timer_sequence: u64 = 0,
     timers: std.ArrayList(*Timer) = .empty,
     send_timers: std.AutoHashMapUnmanaged(Ref, *SendTimer) = .empty,
     named_timers: std.StringHashMapUnmanaged(*SendTimer) = .empty,
@@ -1072,7 +1082,7 @@ pub const Node = struct {
             errdefer _ = self.named_timers.remove(n);
         }
         st.timer = .{
-            .deadline_ns = nowNs(self) + @as(i96, @intCast(after_ms)) * std.time.ns_per_ms,
+            .deadline_ns = timerNowNs(self) + @as(i96, @intCast(after_ms)) * std.time.ns_per_ms,
             .ptr = @ptrCast(st),
             .pending = true,
             .kind = .send_timer,
@@ -1121,7 +1131,7 @@ pub const Node = struct {
             fn run(node: *Node, raw: *anyopaque) void {
                 const c: *@This() = @ptrCast(@alignCast(raw));
                 const st = node.named_timers.get(c.name) orelse return;
-                const now = nowNs(node);
+                const now = timerNowNs(node);
                 const remaining: u64 = if (st.timer.deadline_ns > now)
                     @intCast(@divTrunc(st.timer.deadline_ns - now, std.time.ns_per_ms))
                 else
@@ -2016,7 +2026,7 @@ pub const Node = struct {
         }
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
         if (timeout_ms != 0) {
-            slot.timer = .{ .deadline_ns = nowNs(self) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms, .ptr = @ptrCast(&slot), .pending = true };
+            slot.timer = .{ .deadline_ns = timerNowNs(self) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms, .ptr = @ptrCast(&slot), .pending = true };
             self.pushTimer(&slot.timer);
         }
         while (!slot.done) {
@@ -2058,7 +2068,7 @@ pub const Node = struct {
                 };
             }
         };
-        var start = Start{ .slot = slot, .caller = currentPid(self), .target = target, .bytes = bytes, .deadline = if (timeout_ms == 0) null else nowNs(self) + @as(i96, timeout_ms) * std.time.ns_per_ms };
+        var start = Start{ .slot = slot, .caller = currentPid(self), .target = target, .bytes = bytes, .deadline = if (timeout_ms == 0) null else timerNowNs(self) + @as(i96, timeout_ms) * std.time.ns_per_ms };
         self.runOnScheduler(Start.run, &start);
         _ = self.metrics.calls.fetchAdd(1, .monotonic);
         return slot;
@@ -2683,6 +2693,8 @@ pub const Node = struct {
     }
 
     fn pushTimer(self: *Node, t: *Timer) void {
+        self.timer_sequence +%= 1;
+        t.sequence = self.timer_sequence;
         t.heap_index = self.timers.items.len;
         self.timers.append(self.alloc, t) catch {
             t.heap_index = std.math.maxInt(usize);
@@ -2691,7 +2703,7 @@ pub const Node = struct {
         var i = t.heap_index;
         while (i > 0) {
             const parent = (i - 1) / 2;
-            if (self.timers.items[parent].deadline_ns <= self.timers.items[i].deadline_ns) break;
+            if (!self.timers.items[i].earlier(self.timers.items[parent])) break;
             self.swapTimers(parent, i);
             i = parent;
         }
@@ -2719,7 +2731,7 @@ pub const Node = struct {
         var i = start;
         while (i > 0) {
             const parent = (i - 1) / 2;
-            if (self.timers.items[parent].deadline_ns <= self.timers.items[i].deadline_ns) break;
+            if (!self.timers.items[i].earlier(self.timers.items[parent])) break;
             self.swapTimers(parent, i);
             i = parent;
         }
@@ -2733,17 +2745,47 @@ pub const Node = struct {
             if (l >= n) break;
             const r = l + 1;
             var m = l;
-            if (r < n and self.timers.items[r].deadline_ns < self.timers.items[l].deadline_ns) m = r;
-            if (self.timers.items[i].deadline_ns <= self.timers.items[m].deadline_ns) break;
+            if (r < n and self.timers.items[r].earlier(self.timers.items[l])) m = r;
+            if (!self.timers.items[m].earlier(self.timers.items[i])) break;
             self.swapTimers(i, m);
             i = m;
         }
     }
 
+    /// Complete expiration on the scheduler. This is not a barrier for
+    /// execution of the actor callbacks made runnable by those timers.
+    pub fn advanceClock(self: *Node, delta_ms: u64) !void {
+        if (!self.options.manual_clock) return error.RealClock;
+        if (inScheduler()) return error.WouldBlock;
+        const Advance = struct {
+            delta: u64,
+            result: anyerror!void = {},
+            fn run(n: *Node, raw: *anyopaque) void {
+                const req: *@This() = @ptrCast(@alignCast(raw));
+                if (n.stopping) {
+                    req.result = error.ShuttingDown;
+                    return;
+                }
+                const next = std.math.add(u64, n.manual_ms.load(.monotonic), req.delta) catch {
+                    req.result = error.ClockOverflow;
+                    return;
+                };
+                n.manual_ms.store(next, .release);
+                n.processTimers();
+            }
+        };
+        var req = Advance{ .delta = delta_ms };
+        self.runOnScheduler(Advance.run, &req);
+        return req.result;
+    }
+
     fn processTimers(self: *Node) void {
         if (self.timers.items.len == 0) return;
-        const now = nowNs(self);
-        while (self.timers.items.len > 0 and self.timers.items[0].deadline_ns <= now) {
+        const now = timerNowNs(self);
+        // No test driver remains during teardown. Wake parked fibers, but
+        // discard future sends instead of delivering or rearming them.
+        const draining = self.stopping and self.options.manual_clock;
+        while (self.timers.items.len > 0 and (draining or self.timers.items[0].deadline_ns <= now)) {
             const t = self.timers.items[0];
             self.detachTimer(t);
             switch (t.kind) {
@@ -2788,6 +2830,10 @@ pub const Node = struct {
                 },
                 .send_timer => {
                     const st: *SendTimer = @ptrCast(@alignCast(t.ptr.?));
+                    if (draining) {
+                        self.destroySendTimer(st);
+                        continue;
+                    }
                     self.fireSendTimer(st);
                     if (st.repeat_ms > 0) {
                         st.timer.deadline_ns = now + @as(i96, @intCast(st.repeat_ms)) * std.time.ns_per_ms;
@@ -2895,6 +2941,11 @@ pub const Node = struct {
     }
 };
 
+fn timerNowNs(node: *Node) i96 {
+    if (node.options.manual_clock) return @as(i96, node.manual_ms.load(.acquire)) * std.time.ns_per_ms;
+    return nowNs(node);
+}
+
 fn nowNs(node: *Node) i96 {
     return std.Io.Timestamp.now(node.io, .awake).nanoseconds;
 }
@@ -2927,7 +2978,7 @@ fn schedulerMain(node: *Node) void {
         node.ingress_mu.lockUncancelable(io);
         if (node.ingress.items.len == 0 and !node.exiting) {
             const idle_start = nowNs(node);
-            if (node.timers.items.len > 0) {
+            if (!node.options.manual_clock and node.timers.items.len > 0) {
                 const timeout: std.Io.Timeout = .{ .deadline = std.Io.Timestamp.fromNanoseconds(node.timers.items[0].deadline_ns).withClock(.awake) };
                 node.ingress_cond.waitTimeout(io, &node.ingress_mu, timeout) catch {};
             } else {
@@ -3174,7 +3225,7 @@ pub fn setProcTimeout(p: *Proc, timeout_ms: u32) void {
     p.timeout_fired = false;
     if (timeout_ms == 0) return;
     p.timeout_timer = .{
-        .deadline_ns = nowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms,
+        .deadline_ns = timerNowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms,
         .ptr = @ptrCast(p),
         .pending = true,
         .kind = .proc_timeout,
@@ -3231,6 +3282,8 @@ pub fn receive(node: *Node, selector: ReceiveSelector, timeout_ms: ?u32) Receive
     if (!node.onScheduler()) return error.NotOnScheduler;
     const p = current_proc orelse return error.NotInProcess;
     if (p.node != node) return error.NotInProcess;
+    // An unmatched message wakes the selector but must not renew its budget.
+    const deadline = if (timeout_ms) |ms| timerNowNs(node) + @as(i96, ms) * std.time.ns_per_ms else null;
     while (true) {
         if (Node.findControl(p)) |m| {
             node.applyControlStop(p, m);
@@ -3258,13 +3311,11 @@ pub fn receive(node: *Node, selector: ReceiveSelector, timeout_ms: ?u32) Receive
             bumpReductions(node, 1);
             return Received{ .node = node, .env = env, .priority = m.priority, .raw = @ptrCast(m) };
         }
-        if (timeout_ms) |ms| {
-            if (ms == 0) return null;
-        }
         var req = SelectReq{ .proc = p };
-        if (timeout_ms) |ms| {
+        if (deadline) |end| {
+            if (timerNowNs(node) >= end) return null;
             req.timer = .{
-                .deadline_ns = nowNs(node) + @as(i96, @intCast(ms)) * std.time.ns_per_ms,
+                .deadline_ns = end,
                 .ptr = @ptrCast(&req),
                 .pending = true,
                 .kind = .select,
@@ -3287,7 +3338,7 @@ pub fn sleep(node: *Node, ms: u64) void {
     if (current_proc) |p| {
         if (p.node == node and node.onScheduler()) {
             var req = SleepReq{ .proc = p, .timer = .{
-                .deadline_ns = nowNs(node) + @as(i96, @intCast(ms)) * std.time.ns_per_ms,
+                .deadline_ns = timerNowNs(node) + @as(i96, @intCast(ms)) * std.time.ns_per_ms,
                 .kind = .sleep,
             } };
             req.timer.ptr = @ptrCast(&req);
@@ -3315,13 +3366,13 @@ pub fn waitDead(node: *Node, pid: Pid, timeout_ms: u64) bool {
 
 fn waitDeadFiber(node: *Node, p: *Proc, pid: Pid, timeout_ms: u64) bool {
     if (!node.isAliveDirect(pid)) return true;
-    const deadline: ?i96 = if (timeout_ms == 0) null else nowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    const deadline: ?i96 = if (timeout_ms == 0) null else timerNowNs(node) + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
     while (true) {
         if (!node.isAliveDirect(pid)) return true;
         const target = node.procs.get(pid.id) orelse return true;
         if (!target.alive.load(.acquire) or target.state == .finished) return true;
         if (deadline) |d| {
-            if (nowNs(node) >= d) return !node.isAliveDirect(pid);
+            if (timerNowNs(node) >= d) return !node.isAliveDirect(pid);
         }
         var req = WaitDeadReq{ .proc = p, .target = pid };
         req.linked = true;

@@ -471,3 +471,22 @@ The cluster benchmark now uses isolated names and ephemeral ports. Connected
 refresh increased 0.9 ns with longer names; no production runtime path changed.
 Pair lifecycle includes authentication, scheduler threads and cleanup. Run
 averages ranged from 310 to 491 µs; these are not tail latency measurements.
+
+## v0.8.0 Phase 2 — manual scheduler clock
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five calibrated `--clock` runs,
+medians including external scheduler handoff:
+
+| Operation | ns/op |
+| --- | ---: |
+| Advance one millisecond, empty heap | 1,896.7 |
+| Read mailbox and timer snapshot | 1,845.9 |
+| Arm and cancel one send | 3,825.6 |
+| Arm and expire one send | 3,940.2 |
+
+The expiry case verifies the final actor count against elapsed manual ticks,
+including warmup, and checks for drops. It does not wait for a reply per tick.
+Five alternating default-clock comparisons with a fresh `240613f` build gave
+36.43M → 36.47M messages/s for million-message local ping and 3,595.6 →
+3,586.4 ns/op for tracing-disabled calls. Both first ping runs were near
+19M/s; no sustained slowdown appeared. These are not large-heap measurements.

@@ -135,6 +135,29 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Manual scheduler time
+
+`NodeOptions.manual_clock` selects a node-local, monotonic millisecond counter
+instead of the awake clock for scheduler heap deadlines. The counter is atomic
+because split-phase RPCs sample time at submission off the scheduler. Only the
+scheduler advances it. Checked addition rejects overflow without changing time.
+Ordinary nodes retain timed condition waits; manual nodes wait for ingress
+rather than passing virtual deadlines to the OS. `advanceClock(0)` processes
+already-due timers without advancing time.
+
+The timer heap compares deadline then insertion sequence. Equal deadlines
+therefore fire in arm order, independent of heap removal and cancellation.
+Periodic sends coalesce missed intervals. Selective receive computes one
+absolute deadline so unrelated wakeups cannot extend the timeout. Shutdown
+of a manual node wakes timed fiber waits and discards future sends, including
+repeating ones, without requiring a driver to keep ticking.
+
+`testing.snapshot` reads aggregate heap size, send count, next deadline and
+optional mailbox depth, payload bytes and selective-wait flag in a single
+scheduler turn. It does not enqueue an actor message or cancel idle timeouts.
+Scheduling, transport and external watchdogs are not virtualized. This gives
+deterministic deadline tests, not deterministic interleaving across threads.
+
 ## Loopback cluster fixtures
 
 `otp.testing.Cluster` owns independent nodes on the real runtime. Each fixture

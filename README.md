@@ -558,6 +558,37 @@ thread. Join callers and dispose of request handles before `deinit`; never
 individually free fixture nodes. Run `zig build bench -- --harness` to
 measure two-node setup, connection, teardown and link probes.
 
+### Manual scheduler time
+
+Set `.manual_clock = true` in `NodeOptions` (also available in
+`Cluster.initWith`). The node starts at zero milliseconds. For an idle
+server that accepts `Worker.Msg.tick`, suspend delivery to observe its queue:
+
+```zig
+try otp.sys.@"suspend"(node, pid, 1000);
+_ = try node.sendAfter(10, .{ .pid = pid }, @as(Worker.Msg, .tick));
+try node.advanceClock(9);
+const before = try otp.testing.snapshot(node, pid);
+try before.expectMailbox(0);
+try before.expectTimers(1, 1); // node-wide count and ms until next deadline
+try node.advanceClock(1);
+const after = try otp.testing.snapshot(node, pid);
+try after.expectMailbox(1);
+try after.expectTimers(0, null);
+try otp.sys.@"resume"(node, pid, 1000);
+```
+
+Advance from a non-scheduler thread. Expiration finishes before return, but
+actor callbacks can still be pending. Use a reply or observed state as a
+barrier. A large jump fires each periodic send once and rearms it from the
+new time. `snapshot(node, null)` skips the mailbox. Timer counts include
+actor waits and asynchronous requests, not just delayed sends.
+
+Scheduler timers, including fiber sleeps and `rpc.request` deadlines, use
+manual time. Do not block the only driver collecting a pending request.
+External synchronous call timeouts, network deadlines, metrics and OS sleeps
+remain real. Run `zig build bench -- --clock` to measure clock operations.
+
 ## Benchmarks
 
 ```
@@ -853,7 +884,7 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 - **v0.6.0 implemented:** diagnostics and observability.
 - **v0.7.0 implemented:** typed migration, safe purge, local release plans,
   mixed-version service tests and host loader leases.
-- **v0.8.0 in progress:** reusable multi-node tests; clock and fault injection next.
+- **v0.8.0 in progress:** multi-node fixtures and manual scheduler time; fault injection next.
 - **v0.9.0–v1.0.0:**
   ecosystem tools, performance tuning and API/wire stabilization.
 

@@ -3670,7 +3670,7 @@ test "runtime: kill skips queued messages, reports killed and works off-schedule
 
 test "runtime: timers - delayed first fire, replacement and name resolution" {
     const ta = std.testing.allocator;
-    const node = try makeTestNode(ta, "test-timers-edge");
+    const node = try Node.init(ta, std.testing.io, "test-timers-edge", .{ .manual_clock = true, .log_sink = .none });
     defer node.deinit();
 
     const pid = try CounterSrv.start(node, .{}, .{ .name = "timer_edge" });
@@ -3680,18 +3680,18 @@ test "runtime: timers - delayed first fire, replacement and name resolution" {
     _ = try node.startTimer("delayed", 200, 15, target, Counter.Msg{ .add_async = 1 });
     const info = node.readNamedTimer("delayed").?;
     try std.testing.expectEqual(@as(u64, 15), info.interval_ms);
-    try std.testing.expect(info.remaining_ms <= 200);
-    try std.testing.expectEqual(@as(i64, 0), try CounterSrv.call(node, pid, .get, 1000));
-    var i: usize = 0;
-    while (i < 2000) : (i += 1) {
-        if ((try CounterSrv.call(node, pid, .get, 1000)) >= 1) break;
-        sleepMs(1);
-    }
-    try std.testing.expect((try CounterSrv.call(node, pid, .get, 1000)) >= 1);
+    try std.testing.expectEqual(200, info.remaining_ms);
+    try node.advanceClock(199);
+    try std.testing.expectEqual(1, node.readNamedTimer("delayed").?.remaining_ms);
+    try std.testing.expectEqual(0, try CounterSrv.call(node, pid, .get, 1000));
+    try node.advanceClock(1);
+    try std.testing.expectEqual(1, try CounterSrv.call(node, pid, .get, 1000));
+    try node.advanceClock(150);
+    try std.testing.expectEqual(2, try CounterSrv.call(node, pid, .get, 1000));
+    try std.testing.expectEqual(15, node.readNamedTimer("delayed").?.remaining_ms);
     try std.testing.expect(node.cancelNamedTimer("delayed"));
-    sleepMs(10);
     const settled = try CounterSrv.call(node, pid, .get, 1000);
-    sleepMs(40);
+    try node.advanceClock(1000);
     try std.testing.expectEqual(settled, try CounterSrv.call(node, pid, .get, 1000));
     try std.testing.expect(!node.cancelNamedTimer("missing"));
 
@@ -3703,37 +3703,24 @@ test "runtime: timers - delayed first fire, replacement and name resolution" {
     const rep = node.readNamedTimer("replace").?;
     try std.testing.expectEqual(new_ref, rep.id);
     try std.testing.expectEqual(@as(u64, 10), rep.interval_ms);
-    i = 0;
-    while (i < 2000) : (i += 1) {
-        if ((try CounterSrv.call(node, pid, .get, 1000)) >= settled + 1) break;
-        sleepMs(1);
-    }
+    try node.advanceClock(10);
     try std.testing.expect(node.cancelNamedTimer("replace"));
-    sleepMs(10);
     const after_rep = try CounterSrv.call(node, pid, .get, 1000);
-    sleepMs(40);
+    try node.advanceClock(1000);
     try std.testing.expectEqual(after_rep, try CounterSrv.call(node, pid, .get, 1000));
     // Only the replacement (+1 per tick) fired, never the old +1000 timer.
-    try std.testing.expect(after_rep < settled + 100);
+    try std.testing.expectEqual(settled + 1, after_rep);
 
     // sendAfterByName resolves the registered name when the timer fires.
     _ = try node.sendAfterByName(20, "late_name", Counter.Msg{ .add_async = 4 });
     const late = try CounterSrv.start(node, .{}, .{ .name = "late_name" });
-    i = 0;
-    while (i < 2000) : (i += 1) {
-        if ((try CounterSrv.call(node, late, .get, 1000)) >= 4) break;
-        sleepMs(1);
-    }
+    try node.advanceClock(20);
     try std.testing.expectEqual(@as(i64, 4), try CounterSrv.call(node, late, .get, 1000));
 
     // A missing named target drops the message instead of crashing.
     const drops_before = node.snapshot().drops;
     _ = try node.sendAfterByName(10, "no_such_name", Counter.Msg{ .add_async = 1 });
-    i = 0;
-    while (i < 2000) : (i += 1) {
-        if (node.snapshot().drops > drops_before) break;
-        sleepMs(1);
-    }
+    try node.advanceClock(10);
     try std.testing.expect(node.snapshot().drops > drops_before);
 
     // Recurring timers duplicate the encoded payload on every fire.
@@ -3769,14 +3756,11 @@ test "runtime: timers - delayed first fire, replacement and name resolution" {
     const PayloadSrv = gen_server.Server(Payload);
     const ppid = try PayloadSrv.start(node, {}, .{});
     _ = try node.startNamedTimer("payload_timer", 10, .{ .pid = ppid }, Payload.Msg{ .note = "hello" });
-    i = 0;
-    while (i < 2000) : (i += 1) {
-        if ((try PayloadSrv.call(node, ppid, .report, 1000)).count >= 2) break;
-        sleepMs(1);
-    }
+    try node.advanceClock(10);
+    try node.advanceClock(10);
     try std.testing.expect(node.cancelNamedTimer("payload_timer"));
     const final_rep = try PayloadSrv.call(node, ppid, .report, 1000);
-    try std.testing.expect(final_rep.count >= 2);
+    try std.testing.expectEqual(2, final_rep.count);
     try std.testing.expectEqual(@as(usize, 5), final_rep.last_len);
 }
 
@@ -8410,4 +8394,136 @@ test "testing.Cluster: bounded waits, idempotent mesh and isolated link replacem
     try c.mesh();
     try std.testing.expect(original != a.dist.session(b.id).?.connection);
     try std.testing.expectEqual(stable, b.dist.session(third.id).?.connection);
+}
+
+test "manual clock: suspended mailbox, equal deadline order, cancellation and snapshot errors" {
+    const n = try Node.init(std.testing.allocator, std.testing.io, "manual-mailbox", .{ .manual_clock = true, .log_sink = .none });
+    defer n.deinit();
+    const p = try CounterSrv.start(n, .{}, .{});
+    try sys.@"suspend"(n, p, 1000);
+    const probe = otp.testing.snapshot;
+    const initial = try probe(n, p);
+    try initial.expectMailbox(0);
+    try initial.expectTimers(0, null);
+    try std.testing.expectEqual(0, initial.now_ms.?);
+    try std.testing.expectError(error.NoProcess, probe(n, Pid.zero));
+    try std.testing.expectError(error.NoMailbox, (try probe(n, null)).expectMailbox(0));
+    try std.testing.expectError(error.UnexpectedMailboxDepth, initial.expectMailbox(1));
+    try std.testing.expectError(error.UnexpectedTimerCount, initial.expectTimers(1, null));
+    try std.testing.expectError(error.UnexpectedDeadline, initial.expectTimers(0, 1));
+    const target = runtime.SendTarget{ .pid = p };
+    _ = try n.sendAfter(10, target, Counter.Msg{ .add_async = 10 });
+    const canceled = try n.sendAfter(10, target, Counter.Msg{ .add_async = 100 });
+    _ = try n.sendAfter(10, target, @as(Counter.Msg, .reset));
+    _ = try n.sendAfter(10, target, Counter.Msg{ .add_async = 3 });
+    try std.testing.expect(n.cancelTimer(canceled));
+    try n.advanceClock(9);
+    const before = try probe(n, p);
+    try before.expectMailbox(0);
+    try before.expectTimers(3, 1);
+    try std.testing.expectEqual(3, before.sends);
+    try n.advanceClock(1);
+    const after = try probe(n, p);
+    try after.expectTimers(0, null);
+    try after.expectMailbox(3);
+    try std.testing.expect(after.payload_bytes.? > 0);
+    try sys.@"resume"(n, p, 1000);
+    try std.testing.expectEqual(3, try CounterSrv.call(n, p, .get, 1000));
+    try (try probe(n, p)).expectMailbox(0);
+}
+
+test "manual clock: independent nodes, async RPC deadline, overflow and scheduler guard" {
+    var c = try otp.testing.Cluster.initWith(std.testing.allocator, std.testing.io, &.{
+        .{ .label = "manual", .options = .{ .manual_clock = true, .log_sink = .none } },
+        .{ .label = "real" },
+    });
+    defer c.deinit();
+    const n = try c.node(0);
+    const real = try c.node(1);
+    try std.testing.expectError(error.RealClock, real.advanceClock(1));
+    try std.testing.expect((try otp.testing.snapshot(real, null)).now_ms == null);
+    const Probe = struct {
+        fn run(node: *Node, _: *anyopaque) void {
+            std.testing.expectError(error.WouldBlock, node.advanceClock(0)) catch unreachable;
+        }
+    };
+    n.runOnScheduler(Probe.run, n);
+    const p = try CounterSrv.start(n, .{}, .{ .name = "parked" });
+    try sys.@"suspend"(n, p, 1000);
+    var r = try otp.rpc.request(n, n.id, "parked", @as(Counter.Request, .get), i64, 25);
+    defer r.deinit();
+    try n.advanceClock(24);
+    try (try otp.testing.snapshot(n, p)).expectTimers(1, 1);
+    try std.testing.expect(!r.ready());
+    try n.advanceClock(1);
+    try std.testing.expect(r.ready());
+    try std.testing.expectError(error.Timeout, r.collect(n.alloc));
+    try sys.@"resume"(n, p, 1000);
+    try std.testing.expectEqual(0, try CounterSrv.call(n, p, .get, 1000));
+    try n.advanceClock(std.math.maxInt(u64) - 25);
+    try std.testing.expectError(error.ClockOverflow, n.advanceClock(1));
+    try n.advanceClock(0);
+    try std.testing.expectEqual(std.math.maxInt(u64), (try otp.testing.snapshot(n, null)).now_ms.?);
+}
+
+test "manual clock: cooperative sleep wakes at deadline and shutdown drains parked fibers" {
+    const Sleeper = struct {
+        pub const State = u32;
+        pub const Msg = u64;
+        pub const Request = enum { read };
+        pub const Reply = u32;
+        pub fn init(_: std.mem.Allocator, _: void) !State {
+            return 0;
+        }
+        pub fn handle_cast(s: *State, ctx: *gen_server.Context, ms: Msg) !gen_server.CastAction {
+            runtime.sleep(ctx.node, ms);
+            s.* += 1;
+            return .ok;
+        }
+        pub fn handle_call(s: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: Request) !gen_server.CallAction(Reply) {
+            return .{ .reply = s.* };
+        }
+    };
+    const S = gen_server.Server(Sleeper);
+    const n = try Node.init(std.testing.allocator, std.testing.io, "manual-sleep", .{ .manual_clock = true, .log_sink = .none });
+    defer n.deinit();
+    const p = try S.start(n, {}, .{});
+    for ([_]u64{ 10, 60000 }) |ms| {
+        try std.testing.expect(S.cast(n, p, ms));
+        for (0..1000) |_| {
+            if ((try otp.testing.snapshot(n, p)).timers == 1) break;
+        } else return error.NotParked;
+        try n.advanceClock(ms - 1);
+        try (try otp.testing.snapshot(n, p)).expectTimers(1, 1);
+        if (ms == 10) {
+            try n.advanceClock(1);
+            try std.testing.expectEqual(1, try S.call(n, p, .read, 1000));
+        }
+    }
+    _ = try n.startNamedTimer("pending", 50, .{ .pid = p }, @as(u64, 1));
+    try (try otp.testing.snapshot(n, p)).expectTimers(2, 1);
+}
+
+test "manual clock: skipped messages do not extend selective receive deadline" {
+    const n = try Node.init(std.testing.allocator, std.testing.io, "manual-select", .{ .manual_clock = true, .log_sink = .none });
+    defer n.deinit();
+    const p = try Inc2SelectorSrv.start(n, {}, .{});
+    try std.testing.expect(Inc2SelectorSrv.cast(n, p, .{ .trigger = .{ .timeout_ms = 50 } }));
+    for (0..1000) |_| {
+        if ((try otp.testing.snapshot(n, p)).waiting_select) break;
+    } else return error.NotParked;
+    try n.advanceClock(40);
+    try std.testing.expect(Inc2SelectorSrv.cast(n, p, .note));
+    for (0..1000) |_| {
+        const view = try otp.testing.snapshot(n, p);
+        if (view.waiting_select and view.mailbox == 1) {
+            try view.expectTimers(1, 10);
+            break;
+        }
+    } else return error.NotParked;
+    try n.advanceClock(10);
+    const result = try Inc2SelectorSrv.call(n, p, .status, 1000);
+    try std.testing.expectEqual(1, result.timeouts);
+    try std.testing.expectEqual(1, result.skipped);
+    try (try otp.testing.snapshot(n, p)).expectTimers(0, null);
 }

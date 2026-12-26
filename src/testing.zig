@@ -129,3 +129,53 @@ pub const Cluster = struct {
         }
     }
 };
+
+const Pid = @import("types.zig").Pid;
+
+/// A single scheduler-turn observation. Timer counts and next_ms cover the
+/// whole node, not just the optional mailbox. No system messages are sent.
+pub const Snapshot = struct {
+    now_ms: ?u64 = null,
+    next_ms: ?u64 = null,
+    timers: usize = 0,
+    sends: usize = 0,
+    mailbox: ?u32 = null,
+    waiting_select: bool = false,
+    payload_bytes: ?u64 = null,
+
+    pub fn expectMailbox(self: Snapshot, expected: u32) !void {
+        const actual = self.mailbox orelse return error.NoMailbox;
+        if (actual != expected) return error.UnexpectedMailboxDepth;
+    }
+    pub fn expectTimers(self: Snapshot, count: usize, next_ms: ?u64) !void {
+        if (self.timers != count) return error.UnexpectedTimerCount;
+        if (self.next_ms != next_ms) return error.UnexpectedDeadline;
+    }
+};
+
+pub fn snapshot(n: *Node, pid: ?Pid) !Snapshot {
+    const Probe = struct {
+        target: ?Pid,
+        result: anyerror!Snapshot = error.NoProcess,
+        fn run(node: *Node, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var view = Snapshot{ .timers = node.timers.items.len, .sends = node.send_timers.count() };
+            if (self.target) |id| {
+                const p = node.lookupProc(id) orelse return;
+                view.mailbox = p.mb_count;
+                view.waiting_select = p.state == .waiting_select;
+                view.payload_bytes = p.mailbox_payload_bytes;
+            }
+            if (node.options.manual_clock) view.now_ms = node.manual_ms.load(.acquire);
+            if (view.timers != 0) {
+                const now = if (view.now_ms) |ms| @as(i96, ms) * std.time.ns_per_ms else std.Io.Timestamp.now(node.io, .awake).nanoseconds;
+                const remaining = @max(node.timers.items[0].deadline_ns - now, 0);
+                view.next_ms = @intCast(@divTrunc(remaining, std.time.ns_per_ms));
+            }
+            self.result = view;
+        }
+    };
+    var probe = Probe{ .target = pid };
+    n.runOnScheduler(Probe.run, &probe);
+    return probe.result;
+}
