@@ -1,0 +1,32 @@
+const std = @import("std");
+const otp = @import("otpz");
+
+const Counter = struct {
+    pub const State = u32;
+    pub const Request = u32;
+    pub const Reply = u32;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return 0;
+    }
+    pub fn handle_call(total: *State, _: *otp.gen_server.Context, _: otp.Pid, _: otp.Ref, amount: Request) !otp.gen_server.CallAction(Reply) {
+        total.* = try std.math.add(u32, total.*, amount);
+        return .{ .reply = total.* };
+    }
+};
+
+fn run(a: std.mem.Allocator, io: std.Io) !u32 {
+    const node = try otp.Node.init(a, io, "local-counter", .{ .log_sink = .none });
+    defer node.deinit();
+    const Server = otp.gen_server.Server(Counter);
+    const pid = try Server.start(node, {}, .{});
+    _ = try Server.call(node, pid, 2, 1000);
+    return Server.call(node, pid, 3, 1000);
+}
+
+pub fn main(init: std.process.Init) !void {
+    std.debug.print("counter: {d}\n", .{try run(init.gpa, init.io)});
+}
+
+test "counter retains state between calls" {
+    try std.testing.expectEqual(5, try run(std.testing.allocator, std.testing.io));
+}

@@ -48,6 +48,17 @@ pub fn build(b: *std.Build) void {
         b.step(name, if (soak) "Run seeded multi-node lifecycle soak" else "Run seeded EDF round-trip fuzz checks").dependOn(&runner.step);
     }
 
+    const generator = b.addExecutable(.{ .name = "otpz-new", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/new.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const generate = b.addRunArtifact(generator);
+    generate.setCwd(b.path("."));
+    generate.addPassthruArgs();
+    generate.has_side_effects = true;
+    b.step("new", "Create an offline starter: zig build new -- NAME").dependOn(&generate.step);
+
     // Demo executable.
     const demo_mod = b.createModule(.{
         .root_source_file = b.path("examples/demo.zig"),

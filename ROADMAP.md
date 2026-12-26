@@ -395,7 +395,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    compensation failure reporting, and a runnable checkout example.
 3. [x] Opt-in typed JSON alongside EDF, with owned and borrowed decoding,
    observer PID compatibility and cross-codec tests.
-4. [ ] Project generator with runnable examples.
+4. [x] Offline `zig build new -- NAME` generator with tested counter and
+   pipeline examples, exclusive publication and a local otpz dependency.
 5. [ ] Profile scheduler and allocator changes against local and distributed
    workloads; report tail latency as well as throughput.
 

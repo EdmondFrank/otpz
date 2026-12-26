@@ -135,6 +135,19 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Offline project generator
+
+`zig build new -- NAME` runs a host tool from the checkout root, independent
+of the runtime target. Templates are embedded from `src/starter/`. The
+manifest uses the normalized Zig identifier, a fresh package fingerprint and
+a relative dependency on the parent. No SDK code is copied into the project.
+
+The generator creates an exclusive staging directory beside the destination,
+writes fixed filenames and publishes with `renamePreserve`. A failed publish
+cleans up only the staging directory. Concurrent generators cannot overwrite
+one another. This requires filesystem support for no-replace rename. Cleanup
+on returned errors is best effort; interruption can leave `.otpz-new-*` behind.
+
 ## JSON boundary
 
 `otp.json` delegates typed documents to Zig's JSON implementation rather than

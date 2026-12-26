@@ -593,3 +593,15 @@ encode 31.6 → 32.7 ns, decode 51.8 → 49.5 ns and round trip 84.9 → 84.4 ns
 EDF encoding uses a reusable buffer, unlike the allocating JSON case. The
 wire codec was unchanged. Python's JSON parser independently verified Tour 13's
 PID and exact wide integer string after a JSON → EDF → JSON conversion.
+
+## v0.9.0 Phase 4 — offline starter generation
+
+macOS arm64, Zig 0.17.0. The ReleaseFast `src/new.zig` executable generated
+30 distinct starter directories after one warmup, median 2.46 ms including
+process startup and file publication, excluding compilation and build runner
+startup. Both generated tests passed in Debug and ReleaseSafe. Running the
+examples produced `counter: 5` and `positive total: 8`.
+
+Three alternating JSON benchmark runs against `eb09c85` measured 488.2 →
+479.1 ns per owned round trip. No runtime code changed; this comparison is a
+smoke check, not evidence of a codec speedup.

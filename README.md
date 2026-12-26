@@ -40,6 +40,27 @@ bench/pubsub.zig   distributed pub/sub benchmark (upstream 1M subscribers)
 bench/compare/     otpz vs Go Ergo vs Elixir harness, run.sh and RESULTS.md
 ```
 
+## Generate a project
+
+From the otpz checkout with Zig 0.17.0, create a new child directory:
+
+```sh
+zig build new -- demo-app
+cd demo-app
+zig build test
+zig build run       # counter: 5
+zig build pipeline  # positive total: 8
+```
+
+The starter uses `..` as its local otpz dependency. No download is needed.
+If you move it, update the path in `build.zig.zon`. `zig build` installs
+`zig-out/bin/counter` in the generated project.
+
+Use a fresh name of 1–64 lowercase ASCII letters, digits, hyphens or
+underscores, starting with a letter. Hyphens become underscores in the Zig
+package identifier. Keywords, reserved names and paths are rejected. The
+generator never replaces an existing destination, even an empty directory.
+
 ## Quick start
 
 ```zig
@@ -1033,8 +1054,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   mixed-version service tests and host loader leases.
 - **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
   injection, seeded lifecycle tests, generated EDF checks and soak runs.
-- **v0.9.0 in progress:** typed pipelines, local sagas and JSON; scaffolding
-  and performance tuning next.
+- **v0.9.0 in progress:** typed pipelines, local sagas, JSON and project
+  scaffolding; performance tuning next.
 - **v1.0.0:** API and wire stabilization.
 
 See [ROADMAP.md](ROADMAP.md) for release criteria and [DESIGN.md](DESIGN.md)

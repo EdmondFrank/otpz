@@ -9104,3 +9104,76 @@ fn jsonAllocations(a: std.mem.Allocator) !void {
 test "json: clean up every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, jsonAllocations, .{});
 }
+
+const starter = @import("new.zig");
+
+test "new: reject traversal, keywords and reserved names before filesystem changes" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const long: [65]u8 = @splat('a');
+    for ([_][]const u8{ "", ".", "..", "../escape", "dir/file", "a\\b", "/tmp", "a b", "2app", "App", "test", "zig-out", "otpz", "con", "lpt1", "a\x00b", &long }) |bad| {
+        try std.testing.expectError(error.InvalidProjectName, starter.generate(tmp.dir, io, bad));
+    }
+    var iter = tmp.dir.iterate();
+    try std.testing.expect(try iter.next(io) == null);
+    try starter.generate(tmp.dir, io, long[0..64]);
+}
+
+test "new: publish a complete offline starter and preserve existing files and directories" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try starter.generate(tmp.dir, io, "demo-app");
+    const manifest = try tmp.dir.readFileAlloc(io, "demo-app/build.zig.zon", a, .limited(1024));
+    defer a.free(manifest);
+    try std.testing.expect(std.mem.find(u8, manifest, ".name = .demo_app,") != null);
+    try std.testing.expect(std.mem.find(u8, manifest, ".path = \"..\"") != null);
+    for ([_][]const u8{ "demo-app/build.zig", "demo-app/src/main.zig", "demo-app/src/pipeline.zig", "demo-app/README.md", "demo-app/.gitignore" }) |path| {
+        const data = try tmp.dir.readFileAlloc(io, path, a, .limited(8192));
+        defer a.free(data);
+        try std.testing.expect(data.len > 0);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "demo-app/src/main.zig", .data = "custom" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular", .data = "custom" });
+    try tmp.dir.createDir(io, "empty", .default_dir);
+    for ([_][]const u8{ "demo-app", "regular", "empty" }) |existing| {
+        try std.testing.expectError(error.PathAlreadyExists, starter.generate(tmp.dir, io, existing));
+    }
+    for ([_][]const u8{ "demo-app/src/main.zig", "regular" }) |path| {
+        const data = try tmp.dir.readFileAlloc(io, path, a, .limited(32));
+        defer a.free(data);
+        try std.testing.expectEqualStrings("custom", data);
+    }
+    var iter = tmp.dir.iterate();
+    var count: usize = 0;
+    while (try iter.next(io)) |_| count += 1;
+    try std.testing.expectEqual(3, count);
+}
+
+test "new: concurrent attempts publish exactly one starter" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const Attempt = struct {
+        dir: std.Io.Dir,
+        result: anyerror!void = undefined,
+        fn run(self: *@This()) void {
+            self.result = starter.generate(self.dir, std.testing.io, "shared");
+        }
+    };
+    var left = Attempt{ .dir = tmp.dir };
+    var right = Attempt{ .dir = tmp.dir };
+    const t = try std.Thread.spawn(.{}, Attempt.run, .{&left});
+    right.run();
+    t.join();
+    if (left.result) |_| {
+        try std.testing.expectError(error.PathAlreadyExists, right.result);
+    } else |err| {
+        try std.testing.expect(err == error.PathAlreadyExists);
+        try right.result;
+    }
+    var iter = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("shared", (try iter.next(std.testing.io)).?.name);
+    try std.testing.expect(try iter.next(std.testing.io) == null);
+}
