@@ -6884,3 +6884,137 @@ test "persistent_term: concurrent readers retain complete versions during replac
     try std.testing.expectEqual(0, c.stats().charged_bytes);
     try std.testing.expectEqual(0, c.stats().leases);
 }
+
+const RegistryWatcher = struct {
+    pub const Msg = otp.registry.Event;
+    pub const State = struct { history: u64 = 0, ref: otp.Ref = 0, last: Pid = .zero, bytes: usize = 0 };
+    pub const Reply = State;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return .{};
+    }
+    pub fn handle_info(st: *State, _: *gen_server.Context, _: Pid, event: Msg) !gen_server.CastAction {
+        if (!std.mem.eql(u8, event.name, "svc")) return error.WrongName;
+        st.history = st.history * 10 + @as(u64, switch (event.kind) {
+            .registered => 1,
+            .updated => 2,
+            .unregistered => 3,
+            .exited => 4,
+        });
+        st.last = event.pid;
+        st.ref = event.ref;
+        st.bytes += event.metadata.len;
+        return .ok;
+    }
+    pub fn handle_call(st: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(State) {
+        return .{ .reply = st.* };
+    }
+};
+const RegistrySrv = gen_server.Server(RegistryWatcher);
+
+test "registry: atomic initial snapshot, legacy paths, replacement and watcher cleanup" {
+    const r = otp.registry;
+    const a = std.testing.allocator;
+    const n = try Node.init(a, std.testing.io, "registry", .{ .registry = .{ .max_metadata_bytes = 4, .max_subscriptions = 1 }, .log_sink = .none });
+    defer n.deinit();
+    const watcher = try RegistrySrv.start(n, {}, .{});
+    var name = [_]u8{ 's', 'v', 'c' };
+    const sub = try r.subscribe(n, &name, watcher, a);
+    name[0] = 'x';
+    try std.testing.expect(sub.initial == null);
+    try std.testing.expectError(error.SubscriptionLimit, r.subscribe(n, "other", watcher, a));
+    const first = try CounterSrv.start(n, .{}, .{ .name = "svc" });
+    const other = try CounterSrv.start(n, .{}, .{});
+    try std.testing.expectError(error.NotSubscribed, r.unsubscribe(n, other, sub.ref));
+    try std.testing.expectError(error.NotOwner, r.update(n, "svc", other, "x"));
+    try std.testing.expectError(error.NotOwner, r.unregister(n, "svc", other));
+    try std.testing.expectError(error.NameTaken, r.register(n, "svc", other, "x"));
+    try std.testing.expectError(error.NoProcess, n.registerName(.{ .node = n.id +% 1, .id = other.id }, "foreign"));
+    try std.testing.expectError(error.NameTooLong, r.register(n, &@as([129]u8, @splat('a')), other, ""));
+    var data = [_]u8{ 't', 'e', 's', 't' };
+    try r.update(n, "svc", first, &data);
+    data[0] = 'x';
+    try r.update(n, "svc", first, "test");
+    try std.testing.expectError(error.MetadataTooLarge, r.update(n, "svc", first, "large"));
+    const snapshot = (try r.lookup(n, "svc", a)).?;
+    defer snapshot.deinit(a);
+    n.unregisterName("svc");
+    try std.testing.expect(try r.lookup(n, "svc", a) == null);
+    try r.register(n, "svc", other, "v2");
+    n.kill(other);
+    try std.testing.expect(runtime.waitDead(n, other, 1000));
+    try std.testing.expectEqualStrings("test", snapshot.metadata);
+    const observed = try RegistrySrv.call(n, watcher, {}, 1000);
+    try std.testing.expectEqual(12314, observed.history);
+    try std.testing.expectEqual(12, observed.bytes);
+    try std.testing.expectEqual(sub.ref, observed.ref);
+    try std.testing.expectEqual(other, observed.last);
+    try r.unsubscribe(n, watcher, sub.ref);
+    try n.registerName(first, "svc");
+    const second = try r.subscribe(n, "svc", watcher, a);
+    const initial = second.initial.?;
+    defer initial.deinit(a);
+    try std.testing.expectEqual(first, initial.pid);
+    try std.testing.expectEqual(0, initial.metadata.len);
+    try std.testing.expectEqual(observed, try RegistrySrv.call(n, watcher, {}, 1000));
+    n.kill(watcher);
+    try std.testing.expect(runtime.waitDead(n, watcher, 1000));
+    const replacement = try r.subscribe(n, "svc", first, a);
+    defer replacement.initial.?.deinit(a);
+    try r.unsubscribe(n, first, replacement.ref);
+    try r.unregister(n, "svc", first);
+    try std.testing.expectError(error.NotRegistered, r.update(n, "svc", first, ""));
+}
+
+const RegistryRace = struct {
+    node: *Node,
+    left: Pid,
+    right: Pid,
+    ready: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    invalid: std.atomic.Value(bool) = .init(false),
+    fn read(self: *RegistryRace) void {
+        var first = true;
+        while (!self.stop.load(.acquire)) {
+            const entry = otp.registry.lookup(self.node, "svc", std.testing.allocator) catch return self.invalid.store(true, .release);
+            const e = entry orelse continue;
+            defer e.deinit(std.testing.allocator);
+            const valid = (e.pid.eql(self.left) and std.mem.eql(u8, e.metadata, "left")) or (e.pid.eql(self.right) and std.mem.eql(u8, e.metadata, "right"));
+            if (!valid) return self.invalid.store(true, .release);
+            if (first) {
+                _ = self.ready.fetchAdd(1, .release);
+                first = false;
+            }
+        }
+    }
+};
+test "registry: concurrent snapshots never mix owners and metadata" {
+    const n = try makeTestNode(std.testing.allocator, "registry-race");
+    defer n.deinit();
+    const left = try CounterSrv.start(n, .{}, .{});
+    const right = try CounterSrv.start(n, .{}, .{});
+    var race = RegistryRace{ .node = n, .left = left, .right = right };
+    try otp.registry.register(n, "svc", left, "left");
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            race.stop.store(true, .release);
+            for (threads[0..started]) |t| t.join();
+        }
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, RegistryRace.read, .{&race});
+            started += 1;
+        }
+        for (0..500) |_| {
+            if (race.ready.load(.acquire) == 4) break;
+            sleepMs(2);
+        }
+        try std.testing.expectEqual(4, race.ready.load(.acquire));
+        for (0..200) |i| {
+            const even = i % 2 == 0;
+            try otp.registry.unregister(n, "svc", if (even) left else right);
+            try otp.registry.register(n, "svc", if (even) right else left, if (even) "right" else "left");
+        }
+    }
+    try std.testing.expect(!race.invalid.load(.acquire));
+}

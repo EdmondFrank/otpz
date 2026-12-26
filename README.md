@@ -151,6 +151,31 @@ charged bytes and leases. Configure `NodeOptions.persistent_term.max_entries`
 `error.CacheFull` can mean a reader must release its lease. Failed updates
 preserve the published value. Use `zig build bench -- --tables` for timings.
 
+## Local registry (v0.5.0 Phase 3)
+
+`otp.registry` extends the local name table. Named spawns and `Node.registerName`
+start with empty metadata. `register` publishes a name and copied bytes together.
+`update` and `unregister` check the expected PID, so stale calls cannot change a
+replacement process. This is a consistency check, not caller authentication.
+
+```zig
+const r = otp.registry;
+const sub = try r.subscribe(node, "worker", watcher, alloc);
+defer r.unsubscribe(node, watcher, sub.ref) catch {};
+defer if (sub.initial) |entry| entry.deinit(alloc);
+try r.register(node, "worker", worker, "ready");
+try r.update(node, "worker", worker, "busy");
+```
+
+The watcher receives `r.Event` through `handle_info` with `ref`, `name`, `pid`,
+`metadata` and `kind` (`registered`, `updated`, `unregistered`, `exited`).
+Removal events include the last metadata. Watches survive name reuse, but end
+when the watcher exits. Unsubscribe does not flush queued messages. Mailbox
+overflow can drop notifications; recover with `r.lookup(node, name, alloc)`.
+Free each non-null snapshot with `entry.deinit(alloc)`. Metadata is local only.
+`NodeOptions.registry` defaults to 4,096 `max_metadata_bytes` per name and
+4,096 `max_subscriptions` per node.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -517,7 +542,7 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
 - **v0.4.0 implemented:** discovery, distributed names, process groups and
   explicit distributed application placement.
-- **v0.5.0 in progress:** typed sets and persistent terms implemented; registry metadata is next.
+- **v0.5.0 in progress:** typed sets, persistent terms and registry metadata implemented; supervised event handlers are next.
 - **v0.6.0:** diagnostics and observability.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

@@ -1,5 +1,16 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.5.0 local registry (otpz only)
+
+`zig build bench -- --tables`, Zig 0.17.0 ReleaseFast, macOS arm64. Three-run
+medians for an external lookup with six metadata bytes, including allocation
+and free: **1.84 µs** with one reader, **458K lookups/s aggregate** with four
+readers (1,000 calls each, including thread creation and join). Scheduler
+serialization limits throughput under contention. A separate test races four
+readers against 200 owner replacements. Short 100,000-message ping medians
+before → after: 40.84M → 38.94M local and 362K → 427K network ops/s. Local
+runs varied from 10.9M to 39.4M after the change; these are smoke checks.
+
 ## v0.5.0 persistent terms (otpz only)
 
 `zig build bench -- --tables`, Zig 0.17.0 ReleaseFast, macOS arm64, three-run

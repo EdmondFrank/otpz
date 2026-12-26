@@ -343,8 +343,9 @@ unattended election and recovery after coordinator loss.
   cleanup. Tests cover concurrent readers during owner exit and writer contention.
 - **Phase 2 (complete):** [persistent_term](https://www.erlang.org/doc/apps/erts/persistent_term.html)-inspired
   byte cache with immutable leases, bounded storage and safe replacement.
-- **Phase 3 (next):** local registry metadata and subscriptions.
-- **Phase 4:** stateful supervised event handlers.
+- **Phase 3 (complete):** local registry metadata, atomic subscription snapshots,
+  name reuse, watcher cleanup and concurrent lookup tests.
+- **Phase 4 (next):** stateful supervised event handlers.
 - **Phase 5:** bounded worker pools, overload and backpressure tests.
 
 ### v0.6.0 — Observability & diagnostics

@@ -12,6 +12,7 @@ pub const application = @import("application.zig");
 pub const sys = @import("sys.zig");
 pub const persistent_term = @import("persistent_term.zig");
 pub const ets = @import("ets.zig");
+pub const registry = @import("registry.zig");
 pub const pg = @import("pg.zig");
 pub const global = @import("global.zig");
 pub const discovery = @import("discovery.zig");

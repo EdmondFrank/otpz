@@ -485,6 +485,7 @@ pub const Proc = struct {
 };
 
 pub const NodeOptions = struct {
+    registry: @import("registry.zig").Options = .{},
     persistent_term: terms.Options = .{},
     distribution: dist_mod.Options = .{},
     cookie: []const u8 = "",
@@ -780,6 +781,7 @@ pub const Node = struct {
     application_agent_installed: std.atomic.Value(bool) = .init(false),
     persistent_term: terms.Cache,
     tables: @import("ets.zig").Registry = .{},
+    registry: @import("registry.zig").Manager = .{},
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
     created_ns: i96 = 0,
@@ -896,6 +898,7 @@ pub const Node = struct {
         self.placement_revisions.deinit(self.alloc);
         self.persistent_term.deinit();
         self.tables.deinit(self.alloc);
+        self.registry.deinit(self.alloc);
         self.pg.deinit(self.alloc);
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);
@@ -1202,6 +1205,7 @@ pub const Node = struct {
         }
         p.state = .runnable;
         self.pushRun(p);
+        if (name_copy) |n| self.registry.changed(self, n, p.pid, .registered);
         _ = self.metrics.spawned.fetchAdd(1, .monotonic);
         self.log.debug("spawn {any} name={s}", .{ p.pid, p.name orelse "-" });
         return p.pid;
@@ -1281,6 +1285,7 @@ pub const Node = struct {
     }
 
     fn registerNameDirect(self: *Node, pid: Pid, name: []const u8) !void {
+        if (pid.node != self.id) return error.NoProcess;
         const p = self.procs.get(pid.id) orelse return error.NoProcess;
         if (self.names.contains(name) or p.name != null) return error.NameTaken;
         if (name.len > p.name_buf.len) return error.NameTooLong;
@@ -1288,6 +1293,7 @@ pub const Node = struct {
         const key = p.name_buf[0..name.len];
         try self.names.put(self.alloc, key, pid.id);
         p.name = key;
+        self.registry.changed(self, key, pid, .registered);
     }
 
     pub fn unregisterName(self: *Node, name: []const u8) void {
@@ -1302,6 +1308,7 @@ pub const Node = struct {
             if (self.procs.get(id)) |p| {
                 if (p.name) |n| {
                     if (std.mem.eql(u8, n, name)) {
+                        self.registry.changed(self, n, p.pid, .unregistered);
                         p.name = null;
                         p.exported = false;
                     }
@@ -2488,7 +2495,10 @@ pub const Node = struct {
         const reason = p.exit_reason;
         if (p.name) |n| {
             if (self.names.get(n)) |id| {
-                if (id == p.pid.id) _ = self.names.remove(n);
+                if (id == p.pid.id) {
+                    _ = self.names.remove(n);
+                    self.registry.changed(self, n, p.pid, .exited);
+                }
             }
         }
         _ = self.procs.remove(p.pid.id);
@@ -2597,6 +2607,7 @@ pub const Node = struct {
         self.detachTimerIfSet(&p.timeout_timer);
         sys_mod.freeTraceRing(self.alloc, p);
         self.tables.exited(self, p.pid);
+        self.registry.exited(self, p.pid);
         self.pg.exited(self, p.pid);
         self.dist.unsubscribe(p.pid);
         self.events.onProcExit(self, p);

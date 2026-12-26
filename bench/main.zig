@@ -578,6 +578,32 @@ fn readSet(t: *const BenchSet) anyerror!void {
 fn addSet(t: *const BenchSet) anyerror!void {
     _ = try t.add(0, 1);
 }
+const RegistryBench = struct {
+    node: *Node,
+    owner: Pid,
+    fn read(c: *const RegistryBench) anyerror!void {
+        const entry = (try otp.registry.lookup(c.node, "bench-owner", c.node.alloc)) orelse return error.Missing;
+        defer entry.deinit(c.node.alloc);
+        if (!entry.pid.eql(c.owner) or !std.mem.eql(u8, entry.metadata, "active")) return error.BadResolution;
+    }
+    fn reader(c: *const RegistryBench, failed: *std.atomic.Value(bool)) void {
+        for (0..1000) |_| c.read() catch return failed.store(true, .release);
+    }
+    fn concurrent(c: *const RegistryBench) anyerror!void {
+        var failed = std.atomic.Value(bool).init(false);
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |t| t.join();
+            for (&threads) |*t| {
+                t.* = try std.Thread.spawn(.{}, reader, .{ c, &failed });
+                started += 1;
+            }
+        }
+        if (failed.load(.acquire)) return error.BadResolution;
+    }
+};
+
 const TermBench = struct {
     cache: *otp.persistent_term.Cache,
     fn read(c: *const TermBench) anyerror!void {
@@ -601,6 +627,10 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     const table = BenchSet{ .node = n, .id = try S.call(n, owner, {}, 2000) };
     try bench.run("ets.get", &table, readSet, 1);
     try bench.run("ets.add", &table, addSet, 1);
+    try otp.registry.register(n, "bench-owner", owner, "active");
+    const registry = RegistryBench{ .node = n, .owner = owner };
+    try bench.run("registry.lookup", &registry, RegistryBench.read, 1);
+    try bench.run("registry.lookup.four_readers", &registry, RegistryBench.concurrent, 4000);
     const terms = TermBench{ .cache = &n.persistent_term };
     _ = try terms.cache.put("feature", "on");
     try bench.run("term.get_release", &terms, TermBench.read, 1);

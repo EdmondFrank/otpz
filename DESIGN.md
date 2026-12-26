@@ -77,6 +77,17 @@ After coordinator loss, fence all possible owners before configuring a new
 coordinator and restarting agents. No quorum, durable journal or automatic
 split-brain recovery is provided.
 
+## Local registry consistency
+
+`registry.zig` uses the existing scheduler-owned name table. Metadata is keyed
+by local process ID because each process has at most one name. Unregister and
+exit free the metadata before the next registration. A watch owns a copy of
+the name, not a PID binding. Initial lookup and subscription occur in one
+scheduler turn. Updates notify matching watches only when bytes change.
+Notification fan-out and watcher cleanup scan the bounded watch list. Lookup
+copies bytes into caller storage; metadata is not exported by `global` or the
+observer. Concurrent callers serialize through the scheduler.
+
 ## Persistent term lifetime
 
 A shared lock protects the interval between lookup and pinning a version.
