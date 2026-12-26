@@ -6344,3 +6344,146 @@ test "global: three-node mesh, deterministic conflict, partition, rejoin and pro
     try std.testing.expect(runtime.waitDead(owner, winner, 1000));
     try std.testing.expectEqual(backup, (try g.resolve(a, "svc", 1000)).winner.?);
 }
+
+const PgWatcher = struct {
+    pub const Msg = otp.pg.Event;
+    pub const State = struct { joins: u32 = 0, leaves: u32 = 0, ref: otp.Ref = 0, last: Pid = .zero };
+    pub const Reply = State;
+    pub fn init(_: std.mem.Allocator, _: void) !State {
+        return .{};
+    }
+    pub fn handle_info(s: *State, _: *gen_server.Context, _: Pid, event: Msg) !gen_server.CastAction {
+        if (event.kind == .join) s.joins += event.count else s.leaves += event.count;
+        s.last = event.pid;
+        s.ref = event.ref;
+        return .ok;
+    }
+    pub fn handle_call(s: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(Reply) {
+        return .{ .reply = s.* };
+    }
+};
+const PgWatcherSrv = gen_server.Server(PgWatcher);
+fn expectGroup(n: *Node, name: []const u8, pid: Pid, count: usize) !void {
+    const a = std.testing.allocator;
+    for (0..500) |_| {
+        const list = try otp.pg.members(n, name, a);
+        defer a.free(list);
+        if (list.len == count) {
+            for (list) |member| try std.testing.expectEqual(pid, member);
+            return;
+        }
+        sleepMs(2);
+    }
+    return error.MembershipTimeout;
+}
+
+test "pg: atomic subscription, multiplicity, ownership and exit cleanup" {
+    const pg = otp.pg;
+    const a = std.testing.allocator;
+    const n = try makeTestNode(a, "pg-local");
+    defer n.deinit();
+    const member = try CounterSrv.start(n, .{}, .{});
+    const watcher = try PgWatcherSrv.start(n, {}, .{});
+    try std.testing.expectError(error.InvalidGroup, pg.join(n, "", member));
+    try std.testing.expectError(error.InvalidGroup, pg.join(n, &@as([129]u8, @splat('x')), member));
+    try std.testing.expectError(error.NoProcess, pg.join(n, "jobs", Pid.zero));
+    try std.testing.expectError(error.NotMember, pg.leave(n, "jobs", member));
+    try pg.join(n, "jobs", member);
+    const sub = try pg.subscribe(n, "jobs", watcher, a);
+    defer a.free(sub.initial);
+    try std.testing.expectEqualSlices(Pid, &.{member}, sub.initial);
+    try std.testing.expectError(error.NotMember, pg.unsubscribe(n, "jobs", member, sub.ref));
+    try pg.join(n, "jobs", member);
+    try pg.leave(n, "jobs", member);
+    try pg.join(n, "jobs", member);
+    try pg.join(n, "other", member);
+    try expectGroup(n, "jobs", member, 2);
+    n.kill(member);
+    try std.testing.expect(runtime.waitDead(n, member, 1000));
+    try expectGroup(n, "jobs", member, 0);
+    try expectGroup(n, "other", member, 0);
+    const state = try PgWatcherSrv.call(n, watcher, {}, 1000);
+    try std.testing.expectEqual(2, state.joins);
+    try std.testing.expectEqual(3, state.leaves);
+    try std.testing.expectEqual(member, state.last);
+    try std.testing.expectEqual(sub.ref, state.ref);
+    try pg.unsubscribe(n, "jobs", watcher, sub.ref);
+    try pg.join(n, "jobs", watcher);
+    try std.testing.expectEqual(state, try PgWatcherSrv.call(n, watcher, {}, 1000));
+    const sub2 = try pg.subscribe(n, "other", watcher, a);
+    defer a.free(sub2.initial);
+    n.kill(watcher);
+    try std.testing.expect(runtime.waitDead(n, watcher, 1000));
+    try std.testing.expectEqual(0, n.pg.groups.count());
+}
+
+test "pg: direct peers only, replacement, partition and reconciliation" {
+    const pg = otp.pg;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49685";
+    const other = "127.0.0.1:49686";
+    const host = try Node.init(a, io, "pg-host", .{ .listen = addr, .cookie = "fixture", .log_sink = .none });
+    defer host.deinit();
+    const hub = try Node.init(a, io, "pg-hub", .{ .listen = other, .cookie = "fixture", .log_sink = .none });
+    defer hub.deinit();
+    const leaf = try Node.init(a, io, "pg-leaf", .{ .cookie = "fixture", .log_sink = .none });
+    defer leaf.deinit();
+    const p = try CounterSrv.start(host, .{}, .{});
+    try pg.join(host, "jobs", p);
+    try pg.join(host, "jobs", p);
+    try std.testing.expectError(error.NoProcess, pg.join(hub, "jobs", p));
+    const watcher = try PgWatcherSrv.start(hub, {}, .{});
+    const sub = try pg.subscribe(hub, "jobs", watcher, a);
+    defer a.free(sub.initial);
+    _ = try hub.dist.connect(addr);
+    try expectGroup(hub, "jobs", p, 2);
+    _ = try leaf.dist.connect(other);
+    const local = try pg.localMembers(hub, "jobs", a);
+    defer a.free(local);
+    try std.testing.expectEqual(0, local.len);
+    try pg.leave(host, "jobs", p);
+    try expectGroup(hub, "jobs", p, 1);
+    try expectGroup(leaf, "jobs", p, 0);
+    _ = try hub.dist.connect(addr);
+    try awaitPeer(host, hub.id, true);
+    const barrier = try CounterSrv.start(host, .{}, .{ .name = "barrier" });
+    _ = try hub.dist.callByName(host.id, "barrier", @as(Counter.Request, .get), i64, 1000, a);
+    try expectGroup(hub, "jobs", p, 1);
+    hub.dist.disconnect(host.id);
+    try expectGroup(hub, "jobs", p, 0);
+    try pg.leave(host, "jobs", p);
+    try pg.join(host, "jobs", barrier);
+    _ = try hub.dist.connect(addr);
+    try expectGroup(hub, "jobs", barrier, 1);
+    host.kill(barrier);
+    try expectGroup(hub, "jobs", barrier, 0);
+    const state = try PgWatcherSrv.call(hub, watcher, {}, 1000);
+    try std.testing.expectEqual(4, state.joins);
+    try std.testing.expectEqual(4, state.leaves);
+    try std.testing.expectEqual(sub.ref, state.ref);
+}
+
+test "pg: bound local and peer membership counts and evict incomplete views" {
+    const pg = otp.pg;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const addr = "127.0.0.1:49687";
+    const server = try Node.init(a, io, "pg-source", .{ .listen = addr, .cookie = "fixture", .log_sink = .none, .distribution = .{ .max_group_memberships = 2 } });
+    defer server.deinit();
+    const client = try Node.init(a, io, "pg-limited", .{ .cookie = "fixture", .log_sink = .none, .distribution = .{ .max_group_memberships = 1 } });
+    defer client.deinit();
+    const pid = try CounterSrv.start(server, .{}, .{});
+    _ = try client.dist.connect(addr);
+    try pg.join(server, "a", pid);
+    try expectGroup(client, "a", pid, 1);
+    try pg.join(server, "a", pid);
+    try std.testing.expectError(error.GroupLimit, pg.join(server, "b", pid));
+    try awaitPeer(client, server.id, false);
+    try expectGroup(client, "a", pid, 0);
+    try pg.leave(server, "a", pid);
+    try pg.join(server, "b", pid);
+    server.kill(pid);
+    try std.testing.expect(runtime.waitDead(server, pid, 1000));
+    try std.testing.expectEqual(0, server.pg.local_count);
+}

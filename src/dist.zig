@@ -40,6 +40,7 @@ pub const Tls = struct {
 };
 pub const Options = struct {
     max_frame: u32 = 16 * 1024 * 1024,
+    max_group_memberships: usize = 65536,
     max_peers: usize = 256,
     max_queued_bytes: usize = 32 * 1024 * 1024,
     connect_ms: u32 = 5000,
@@ -63,6 +64,7 @@ const pong = 10;
 const relation_frame = 11;
 const operation_frame = 12;
 const result_frame = 13;
+const group_frame = 14;
 const ControlRequest = struct { ref: Ref, op: remote.Operation };
 const Reply = struct { ref: Ref, result: remote.Result };
 
@@ -109,6 +111,8 @@ const Peer = struct {
     last_ping: i64 = 0,
     address: ?net.IpAddress = null,
     retrying: bool = false,
+    groups: bool = false,
+    memberships: usize = 0,
     expected_identity: ?[32]u8 = null,
 
     tls: ?*Session = null,
@@ -454,6 +458,21 @@ pub const Manager = struct {
         const t = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, peerReaderLoop, .{peer});
         t.detach();
         return id;
+    }
+
+    /// Scheduler-only: publication and withdrawal cannot race iteration.
+    /// A lost delta invalidates the view, so retire the session on failure.
+    pub fn announceGroup(self: *Manager, only: ?u32, name: []const u8, pid: u64, count: u32) void {
+        var buf: [140]u8 = undefined;
+        std.mem.writeInt(u64, buf[0..8], pid, .little);
+        std.mem.writeInt(u32, buf[8..12], count, .little);
+        @memcpy(buf[12..][0..name.len], name);
+        var it = self.peers.valueIterator();
+        while (it.next()) |entry| {
+            const peer = entry.*;
+            if (!peer.groups or (only != null and only.? != peer.node_id)) continue;
+            writeFrame(peer, group_frame, buf[0 .. 12 + name.len]) catch self.peerClosed(peer);
+        }
     }
 
     pub fn abortPeer(self: *Manager, id: u32) void {
@@ -983,6 +1002,7 @@ fn exchange(peer: *Peer, client: bool) !void {
     if (peer.expected_identity) |expected| {
         if (!std.mem.eql(u8, &expected, &identity(hello.name))) return error.WrongNode;
     }
+    peer.groups = hello.groups;
     peer.incarnation = hello.incarnation;
     peer.node_id = runtime.nodeId(hello.name);
     if (peer.node_id == node.id) return error.SelfConnection;
@@ -1012,6 +1032,10 @@ const Incoming = struct {
         if (!p.alive.load(.acquire)) return;
         const mgr = &node.dist;
         switch (frame.kind) {
+            group_frame => {
+                if (!p.groups) return mgr.peerClosed(p);
+                node.pg.receive(node, p.node_id, frame.body, &p.memberships) catch mgr.peerClosed(p);
+            },
             relation_frame, operation_frame, result_frame => mgr.control(p, frame.kind, frame.body) catch mgr.peerClosed(p),
             ftype_deliver => mgr.handleDeliver(p, frame.body),
             ftype_event_sub => mgr.handleEventSub(p, frame.body),
@@ -1033,7 +1057,7 @@ fn peerReaderLoop(peer: *Peer) void {
         switch (frame.ftype) {
             ping => if (frame.body.len != 0) break else writeFrame(peer, pong, "") catch break,
             pong => if (frame.body.len != 0) break,
-            relation_frame, operation_frame, result_frame, ftype_deliver, ftype_event_sub, ftype_event_unsub, ftype_event_send, ftype_event_sub_ack => {
+            group_frame, relation_frame, operation_frame, result_frame, ftype_deliver, ftype_event_sub, ftype_event_unsub, ftype_event_send, ftype_event_sub_ack => {
                 var incoming = Incoming{ .peer = peer, .body = frame.body, .kind = frame.ftype };
                 node.runOnScheduler(Incoming.deliver, &incoming);
             },

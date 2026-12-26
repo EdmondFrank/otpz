@@ -324,11 +324,11 @@ exported names across direct peers. Lowest node ID wins among visible claims;
 no consensus or automatic termination. Three-node tests cover partition,
 rejoin, withdrawal and owner exit. See [global](https://www.erlang.org/doc/apps/kernel/global.html).
 
-**Phase 3 — process groups (next).** Group membership and subscriptions
+**Phase 3 — process groups (complete).** Counted membership and subscriptions
 ([pg](https://www.erlang.org/doc/apps/kernel/pg.html)), including cleanup and
-reconciliation on reconnect. Document topology before adding multi-hop routes.
+reconciliation on reconnect. Direct peers only; see [wire semantics](DESIGN.md#distribution-wire-v1).
 
-**Phase 4 — distributed applications.** Exercise start/stop, takeover and
+**Phase 4 — distributed applications (next).** Exercise start/stop, takeover and
 failover under partition and rejoin. A lost connection alone is not proof
 that the old owner stopped.
 

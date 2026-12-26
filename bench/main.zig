@@ -571,6 +571,11 @@ const ClusterBench = struct {
         defer c.node.alloc.free(results);
         try results[0].result;
     }
+    fn membership(c: *const ClusterBench) anyerror!void {
+        const list = try otp.pg.members(c.node, "workers", c.node.alloc);
+        defer c.node.alloc.free(list);
+        if (list.len != 1 or !list[0].eql(c.owner)) return error.BadMembership;
+    }
     fn resolve(c: *const ClusterBench) anyerror!void {
         const result = try otp.global.resolve(c.node, "sink", 2000);
         if (result.unavailable != 0 or result.claims != 1 or !result.winner.?.eql(c.owner)) return error.BadResolution;
@@ -590,7 +595,11 @@ fn clusterBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     const owner = try SinkSrv.start(host, {}, .{});
     try otp.global.register(host, "sink", owner);
     const ctx = ClusterBench{ .node = client, .owner = owner, .sources = .{ .peers = &.{.{ .name = "bench-host", .address = address }} } };
+    try otp.pg.join(host, "workers", owner);
     try ctx.refresh();
+    // The directory reply follows the initial membership announcement on TCP.
+    try ctx.resolve();
+    try bench.run("pg.members.remote", &ctx, ClusterBench.membership, 1);
     try bench.run("discovery.refresh.connected", &ctx, ClusterBench.refresh, 1);
     try bench.run("global.resolve.two_nodes", &ctx, ClusterBench.resolve, 1);
 }

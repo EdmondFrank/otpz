@@ -171,6 +171,15 @@ No protocol or transport fallback is permitted.
    A control timeout closes the session to clean up uncertain relations; it
    does not imply rollback of a remote operation.
 
+5. Optional capability bit 3 enables group updates (14). The body is
+   `[u64 process_id][u32 absolute_count][1–128 group bytes]`. The source
+   node is the authenticated session, never a field chosen by the sender.
+   Peers without the capability exchange no group frames. A zero count
+   withdraws membership. Only local counts are advertised, including on
+   connection establishment. The receiving scheduler discards old session
+   state on withdrawal and ignores superseded readers. The view converges
+   per direct peer; it is neither transitive nor a cluster-wide atomic view.
+
 An authenticated peer has a stable name hash, a random startup incarnation
 and a connection reference local to each endpoint. PID and reference counters
 start in randomized ranges to avoid reuse across restarts without widening EDF.

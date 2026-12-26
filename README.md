@@ -176,6 +176,31 @@ to start a replacement. Export affects directory visibility, not RPC permissions
 
 Run `zig build bench -- --cluster` to measure refresh and lookup costs.
 
+### Process groups
+
+`otp.pg.join(node, "workers", pid)` and `leave` accept live local PIDs only.
+Names are 1–128 bytes. Each join adds one membership; each leave removes one.
+`members(node, name, alloc)` includes direct peers; `localMembers` excludes them.
+Free both snapshots with `alloc.free`. Order is unspecified and repeated PIDs
+represent repeated joins. Groups are not forwarded through intermediate nodes.
+
+```zig
+const sub = try otp.pg.subscribe(node, "workers", watcher, alloc);
+defer alloc.free(sub.initial);
+defer otp.pg.unsubscribe(node, "workers", watcher, sub.ref) catch {};
+try otp.pg.join(node, "workers", worker);
+```
+
+Subscription returns an initial snapshot and installs the watcher in one
+scheduler turn. Its `handle_info` receives `otp.pg.Event` with `ref`, `group`,
+`pid`, `kind` (`join` or `leave`) and the number of memberships changed
+(`count`). Mailbox overflow can drop notifications; resnapshot if needed.
+Exit removes all memberships and subscriptions. Disconnect removes a peer's
+members; reconnect restores its current view, not missed event history.
+`distribution.max_group_memberships` defaults to 65,536 locally and separately
+for each peer. A local excess returns `GroupLimit`; an oversized remote view
+closes the connection. Use compatible limits across peers.
+
 ### Typed RPC
 
 ```zig
@@ -406,8 +431,8 @@ phases/included apps and tree badges for dynamic, significant and
 authenticated distribution, optional mutual TLS, peer lifecycle, remote process
 operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
-- **v0.4.0 in progress:** discovery and distributed names implemented. Next:
-  process groups, membership subscriptions and application failover.
+- **v0.4.0 in progress:** discovery, distributed names and process groups
+  implemented. Next: distributed application lifecycle and failover.
 - **v0.5.0–v0.6.0:** shared storage, standard behaviours and diagnostics.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

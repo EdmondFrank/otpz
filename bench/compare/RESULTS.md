@@ -1,5 +1,16 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.4.0 process groups (otpz only)
+
+`zig build bench -- --cluster`, Zig 0.17.0 ReleaseFast, macOS arm64, median of
+three runs. `pg.members.remote` took **2.10 µs/op** (476,359 snapshots/s) for
+one remote member. This measures an external caller querying the scheduler's
+local view, including allocation and free, not replication or reconnect latency.
+Two-node name resolution took 38.72 µs versus 38.89 µs before this phase.
+Short 100,000-message ping medians were 39.8M local and 429K network ops/s
+(before: 40.9M and 439K). The first local run was noisy at 11.3M ops/s.
+The 3,000-subscriber smoke test delivered 8.85M ops/s (median).
+
 ## v0.4.0 discovery and names (otpz only)
 
 `zig build bench -- --cluster`, ReleaseFast, Zig 0.17.0, macOS arm64.

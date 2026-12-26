@@ -773,6 +773,7 @@ pub const Node = struct {
     metrics: metrics_mod.Metrics,
     dist: dist_mod.Manager,
     modules: hotload_mod.Registry,
+    pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
     created_ns: i96 = 0,
     shutting_down: std.atomic.Value(bool) = .init(false),
@@ -882,6 +883,7 @@ pub const Node = struct {
         } else {
             self.dist.deinit();
         }
+        self.pg.deinit(self.alloc);
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);
         var st_it = self.send_timers.valueIterator();
@@ -2273,6 +2275,7 @@ pub const Node = struct {
                 self.completeSlotError(slot, error.TargetDown);
             }
         }
+        self.pg.peerChange(self, change.node_id, change.kind == .nodeup);
         self.dist.notify(change);
     }
 
@@ -2580,6 +2583,7 @@ pub const Node = struct {
         p.mailbox_payload_bytes = 0;
         self.detachTimerIfSet(&p.timeout_timer);
         sys_mod.freeTraceRing(self.alloc, p);
+        self.pg.exited(self, p.pid);
         self.dist.unsubscribe(p.pid);
         self.events.onProcExit(self, p);
         self.procExited(p);
