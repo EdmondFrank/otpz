@@ -783,6 +783,7 @@ pub const Node = struct {
     persistent_term: terms.Cache,
     tables: @import("ets.zig").Registry = .{},
     registry: @import("registry.zig").Manager = .{},
+    scheduler_idle_ns: u64 = 0,
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
     created_ns: i96 = 0,
@@ -1888,6 +1889,8 @@ pub const Node = struct {
 
     fn callRaw(self: *Node, caller: Pid, target: SendTarget, req_bytes: ?[]u8, req_lease: ?BufferLease, timeout_ms: u32, priority: MessagePriority, kind: MsgKind) CallError!Response {
         _ = caller;
+        const started = nowNs(self);
+        defer self.metrics.sync_call_latency.observe(@intCast(nowNs(self) - started));
         if (self.onScheduler()) {
             const p = current_proc orelse {
                 self.releaseReq(req_bytes, req_lease);
@@ -2877,12 +2880,14 @@ fn schedulerMain(node: *Node) void {
         if (worked) continue;
         node.ingress_mu.lockUncancelable(io);
         if (node.ingress.items.len == 0 and !node.exiting) {
+            const idle_start = nowNs(node);
             if (node.timers.items.len > 0) {
                 const timeout: std.Io.Timeout = .{ .deadline = std.Io.Timestamp.fromNanoseconds(node.timers.items[0].deadline_ns).withClock(.awake) };
                 node.ingress_cond.waitTimeout(io, &node.ingress_mu, timeout) catch {};
             } else {
                 node.ingress_cond.waitUncancelable(io, &node.ingress_mu);
             }
+            node.scheduler_idle_ns +|= @intCast(nowNs(node) - idle_start);
         }
         node.ingress_mu.unlock(io);
     }

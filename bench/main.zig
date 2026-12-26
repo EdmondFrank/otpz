@@ -689,6 +689,26 @@ const WorkerBench = struct {
     }
 };
 
+const MetricsBench = struct {
+    node: *Node,
+    fn observe(c: *const MetricsBench) anyerror!void {
+        c.node.metrics.sync_call_latency.observe(12500);
+    }
+    fn scrape(c: *const MetricsBench) anyerror!void {
+        var w = std.Io.Writer.Allocating.init(c.node.alloc);
+        defer w.deinit();
+        try otp.inspect.prometheus(c.node, c.node.alloc, &w.writer);
+        if (w.written().len == 0) return error.EmptyScrape;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "bench-scrape", .{ .log_sink = .none });
+        defer n.deinit();
+        const c = MetricsBench{ .node = n };
+        try bench.run("metrics.observe", &c, observe, 1);
+        try bench.run("metrics.scrape.empty", &c, scrape, 1);
+    }
+};
+
 const LoggingBench = struct {
     logger: *otp.log.Logger,
     fn filtered(c: *const LoggingBench) anyerror!void {
@@ -820,6 +840,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);

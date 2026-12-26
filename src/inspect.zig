@@ -66,7 +66,15 @@ pub const StateCount = struct {
     count: u32,
 };
 
+pub const Pressure = struct {
+    scheduler_busy_ns: u64,
+    scheduler_idle_ns: u64,
+    mailbox_full: u64 = 0,
+    mailbox_peak_depth: u64 = 0,
+    arena_capacity_bytes: u64 = 0,
+};
 pub const NodeInfo = struct {
+    pressure: Pressure,
     schema_version: u32,
     name: []const u8,
     id: u32,
@@ -129,6 +137,8 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
     var suspended: u32 = 0;
     var total: u32 = 0;
     var alive: u32 = 0;
+    const elapsed: u64 = @intCast(std.Io.Timestamp.now(n.io, .awake).nanoseconds - n.created_ns);
+    var pressure = Pressure{ .scheduler_busy_ns = elapsed -| n.scheduler_idle_ns, .scheduler_idle_ns = n.scheduler_idle_ns };
     var mailbox_messages: u64 = 0;
     var mailbox_payload_bytes: u64 = 0;
     var memory_estimate_bytes: u64 = 0;
@@ -141,6 +151,10 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         const proc = pp.*;
         total += 1;
         if (proc.alive.load(.acquire)) alive += 1;
+        const limit = proc.mailbox_max orelse n.options.mailbox_max;
+        if (limit != 0 and proc.mb_count >= limit) pressure.mailbox_full += 1;
+        pressure.mailbox_peak_depth = @max(pressure.mailbox_peak_depth, proc.mb_count);
+        pressure.arena_capacity_bytes +|= proc.arena_state.queryCapacity();
         mailbox_messages += @as(u64, proc.mb_count);
         mailbox_payload_bytes += proc.mailbox_payload_bytes;
         if (proc.state != .finished) memory_estimate_bytes +|= runtime.procMemoryEstimate(proc);
@@ -213,6 +227,7 @@ fn collectNodeInfo(n: *Node, p: *anyopaque) void {
         .send_timers = @intCast(n.send_timers.count()),
         .named_timers = @intCast(n.named_timers.count()),
         .pending_calls = @intCast(n.pending.count()),
+        .pressure = pressure,
         .mailbox_messages = mailbox_messages,
         .mailbox_payload_bytes = mailbox_payload_bytes,
         .payload_pool = n.payloadPoolStats(),
@@ -921,13 +936,20 @@ pub fn modules(node: *Node, alloc: Allocator) ![]hotload.ModuleInfo {
 }
 
 pub const MetricsInfo = struct {
+    sync_call_latency: metrics_mod.Distribution,
+    pressure: Pressure,
     snapshot: metrics_mod.Snapshot,
     counters: []metrics_mod.Named,
     gauges: []metrics_mod.Named,
 };
 
 pub fn metricsInfo(node: *Node, alloc: Allocator) !MetricsInfo {
+    var temp = std.heap.ArenaAllocator.init(alloc);
+    defer temp.deinit();
+    const info = try nodeInfo(node, temp.allocator());
     return .{
+        .pressure = info.pressure,
+        .sync_call_latency = node.metrics.sync_call_latency.snapshot(),
         .snapshot = node.metrics.snapshot(),
         .counters = try node.metrics.listCounters(alloc),
         .gauges = try node.metrics.listGauges(alloc),
@@ -1033,4 +1055,34 @@ pub fn exitProcess(node: *Node, pid: Pid, kind: ExitReason.Kind, msg: []const u8
     var reason = ExitReason{ .kind = kind, .msg = msg };
     if (kind == .crash and msg.len == 0) reason.msg = "exit";
     node.exitSignal(Pid.zero, pid, reason);
+}
+
+fn sample(w: *std.Io.Writer, comptime name: []const u8, comptime kind: []const u8, value: anytype) !void {
+    try w.print("# TYPE otpz_" ++ name ++ " " ++ kind ++ "\notpz_" ++ name ++ " {d}\n", .{value});
+}
+
+/// Fixed series only: no user names, process IDs or dynamically registered keys.
+pub fn prometheus(node: *Node, alloc: Allocator, w: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const info = try nodeInfo(node, arena.allocator());
+    inline for (@typeInfo(metrics_mod.Snapshot).@"struct".field_names) |name| {
+        try sample(w, name ++ "_total", "counter", @field(info.metrics, name));
+    }
+    try sample(w, "processes_alive", "gauge", info.procs_alive);
+    try sample(w, "pending_calls", "gauge", info.pending_calls);
+    try sample(w, "mailbox_messages", "gauge", info.mailbox_messages);
+    try sample(w, "mailbox_payload_bytes", "gauge", info.mailbox_payload_bytes);
+    try sample(w, "mailboxes_full", "gauge", info.pressure.mailbox_full);
+    try sample(w, "mailbox_max_depth", "gauge", info.pressure.mailbox_peak_depth);
+    try sample(w, "arena_capacity_bytes", "gauge", info.pressure.arena_capacity_bytes);
+    try sample(w, "scheduler_busy_seconds_total", "counter", @as(f64, @floatFromInt(info.pressure.scheduler_busy_ns)) / 1e9);
+    try sample(w, "scheduler_idle_seconds_total", "counter", @as(f64, @floatFromInt(info.pressure.scheduler_idle_ns)) / 1e9);
+    const hist = node.metrics.sync_call_latency.snapshot();
+    const name = "otpz_sync_call_duration_seconds";
+    try w.writeAll("# TYPE " ++ name ++ " histogram\n");
+    for (hist.upper_us, hist.cumulative) |bound, count| {
+        try w.print(name ++ "_bucket{{le=\"{d}\"}} {d}\n", .{ @as(f64, @floatFromInt(bound)) / 1e6, count });
+    }
+    try w.print(name ++ "_bucket{{le=\"+Inf\"}} {d}\n" ++ name ++ "_count {d}\n" ++ name ++ "_sum {d}\n", .{ hist.count, hist.count, @as(f64, @floatFromInt(hist.sum_ns)) / 1e9 });
 }

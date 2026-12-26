@@ -3278,6 +3278,14 @@ test "observer: read endpoints, params, manage plane and app stop" {
     try std.testing.expect(std.mem.startsWith(u8, modr, "HTTP/1.1 200"));
     const metr = try httpRequest(ta, addr, "GET /api/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer ta.free(metr);
+    try std.testing.expect(std.mem.find(u8, metr, "\"sync_call_latency\"") != null);
+    try std.testing.expect(std.mem.find(u8, metr, "\"arena_capacity_bytes\"") != null);
+    const scrape = try httpRequest(ta, addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer ta.free(scrape);
+    try std.testing.expect(std.mem.startsWith(u8, scrape, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, scrape, "text/plain; version=0.0.4") != null);
+    try std.testing.expect(std.mem.find(u8, scrape, "# TYPE otpz_scheduler_busy_seconds_total counter") != null);
+    try std.testing.expect(std.mem.find(u8, scrape, "otpz_sync_call_duration_seconds_bucket{le=\"+Inf\"}") != null);
     try std.testing.expect(std.mem.find(u8, metr, "\"counters\"") != null);
     const logsr = try httpRequest(ta, addr, "GET /api/logs?level=warn&limit=5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     defer ta.free(logsr);
@@ -7505,4 +7513,69 @@ test "log: supervisor and application crash reports omit exit details" {
         sleepMs(2);
     }
     return error.MissingReport;
+}
+
+test "metrics: inclusive latency bucket edges, overflow and concurrent writers" {
+    var h = otp.metrics.Histogram{};
+    try std.testing.expectEqual(0, h.snapshot().count);
+    for (otp.metrics.bounds_us) |bound| {
+        h.observe(bound * 1000);
+        h.observe(bound * 1000 + 1);
+    }
+    const snapshot = h.snapshot();
+    for (snapshot.cumulative, 0..) |count, i| try std.testing.expectEqual(i * 2 + 1, count);
+    try std.testing.expectEqual(2 * otp.metrics.bounds_us.len, snapshot.count);
+    h.observe(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), h.snapshot().sum_ns);
+    const Writer = struct {
+        fn run(hist: *otp.metrics.Histogram) void {
+            for (0..1000) |_| hist.observe(1);
+        }
+    };
+    var concurrent = otp.metrics.Histogram{};
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Writer.run, .{&concurrent});
+            started += 1;
+        }
+    }
+    const final = concurrent.snapshot();
+    try std.testing.expectEqual(4000, final.count);
+    try std.testing.expectEqual(4000, final.sum_ns);
+    try std.testing.expectEqual(4000, final.cumulative[0]);
+}
+
+test "metrics: stable series, mailbox pressure and idle accounting" {
+    const a = std.testing.allocator;
+    const n = try makeTestNode(a, "private-name");
+    defer n.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    n.metrics.incr("never_export_this_label", 1);
+    var w = std.Io.Writer.Allocating.init(a);
+    defer w.deinit();
+    try otp.inspect.prometheus(n, a, &w.writer);
+    const text = w.written();
+    try std.testing.expect(std.mem.find(u8, text, "never_export_this_label") == null);
+    try std.testing.expect(std.mem.find(u8, text, "private-name") == null);
+    try std.testing.expect(std.mem.find(u8, text, "otpz_sync_call_duration_seconds_count 0\n") != null);
+    try std.testing.expectEqual(otp.metrics.bounds_us.len + 1, std.mem.count(u8, text, "_bucket{"));
+    const pid = try CounterSrv.start(n, .{}, .{ .mailbox_max = 2 });
+    try otp.sys.@"suspend"(n, pid, 1000);
+    try std.testing.expect(CounterSrv.cast(n, pid, .reset));
+    try std.testing.expect(CounterSrv.cast(n, pid, .reset));
+    sleepMs(10);
+    const full = try otp.inspect.nodeInfo(n, arena.allocator());
+    try std.testing.expectEqual(1, full.pressure.mailbox_full);
+    try std.testing.expectEqual(2, full.pressure.mailbox_peak_depth);
+    try std.testing.expect(full.pressure.scheduler_idle_ns > 0);
+    n.kill(pid);
+    try std.testing.expect(runtime.waitDead(n, pid, 1000));
+    const after = try otp.inspect.metricsInfo(n, arena.allocator());
+    try std.testing.expectEqual(0, after.pressure.mailbox_full);
+    try std.testing.expect(after.pressure.scheduler_busy_ns >= full.pressure.scheduler_busy_ns);
+    try std.testing.expect(after.sync_call_latency.count >= 1);
 }

@@ -135,6 +135,17 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Metrics collection
+
+The scheduler accumulates idle time around condition waits, not every context
+switch. The existing process scan computes current mailbox and arena pressure.
+Scrapes are O(live processes); formatting happens outside the scheduler.
+Synchronous calls use monotonic timestamps. A short lock protects disjoint
+histogram bins and the saturating nanosecond sum. Snapshot conversion makes
+counts cumulative; the total includes values beyond the last finite bound.
+Prometheus export omits dynamic keys to bound cardinality. Individual counters
+and the histogram are not a single point-in-time transaction.
+
 ## Logging and crash reports
 
 An atomic level check precedes formatting. The logger mutex serializes use of

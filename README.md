@@ -609,6 +609,25 @@ JSON records contain a `fields` array of key/value pairs. Limits: 32 fields,
 2 KiB formatted message, 4 KiB encoded line and 1 MiB default capture buffer
 (`capture_limit`). Invalid UTF-8 and oversized records are dropped.
 
+## Runtime metrics
+
+The observer serves Prometheus text at `GET /metrics` on its existing listener.
+The endpoint exposes fixed runtime series only, without node names, PIDs or
+user-defined keys. `GET /api/metrics` retains the named counters and gauges
+and adds `pressure` and `sync_call_latency`. `GET /api/node` includes pressure.
+
+- `otpz_scheduler_busy_seconds_total` and `otpz_scheduler_idle_seconds_total`
+  measure elapsed time outside and inside the scheduler wait. Use rates over a
+  window, not the lifetime totals, to estimate recent load. This is not CPU usage.
+- `otpz_mailboxes_full` counts bounded mailboxes at capacity. `otpz_mailbox_max_depth`
+  is the current maximum, not a historical peak. `otpz_arena_capacity_bytes`
+  sums live process message arenas, not RSS.
+- `otpz_sync_call_duration_seconds` measures completed synchronous runtime call
+  attempts, including errors and timeouts, excluding split-phase requests.
+  JSON reports inclusive `upper_us`, `cumulative`, `count` and `sum_ns`.
+
+Run `zig build bench -- --metrics` for observation and scrape timings.
+
 ## Observer
 
 `otp.observer` embeds a small std-only HTTP server that exposes the live node as

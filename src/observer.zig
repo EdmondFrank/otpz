@@ -321,7 +321,7 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
     if (method == .GET and std.mem.eql(u8, path, "/")) {
         return respond(req, .ok, "text/html; charset=utf-8", ui_html);
     }
-    if (!std.mem.startsWith(u8, path, "/api/")) {
+    if (!std.mem.startsWith(u8, path, "/api/") and !std.mem.eql(u8, path, "/metrics")) {
         return respondError(req, arena, .not_found, "not found");
     }
 
@@ -440,6 +440,12 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
         if (std.mem.eql(u8, path, "/api/modules")) {
             const mods = try inspect.modules(self.node, arena);
             return respondJson(req, arena, mods, .ok);
+        }
+        if (std.mem.eql(u8, path, "/metrics")) {
+            var aw = std.Io.Writer.Allocating.init(arena);
+            defer aw.deinit();
+            try inspect.prometheus(self.node, arena, &aw.writer);
+            return respond(req, .ok, "text/plain; version=0.0.4; charset=utf-8", aw.written());
         }
         if (std.mem.eql(u8, path, "/api/metrics")) {
             const info = try inspect.metricsInfo(self.node, arena);

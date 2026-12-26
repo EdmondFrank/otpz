@@ -1,5 +1,15 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.6.0 runtime metrics (otpz only)
+
+`zig build bench -- --metrics`, ReleaseFast, Zig 0.17.0, macOS arm64. Three-run
+medians: **1.6 ns** per uncontended fixed-value histogram observation (no clock
+read), **4.50 µs** to snapshot and format an empty node without HTTP. Four-handler
+synchronous dispatch was 3.77 → 3.79 µs. Short local ping runs fell from 41.38M
+to 35.42M/s; five extra runs gave 36.59M/s. Alternating five one-million-message
+runs of baseline `931b9bd` and this revision gave 38.06M vs 38.71M/s. The short-run
+slowdown did not reproduce in the paired comparison.
+
 ## v0.6.0 logging (otpz only)
 
 `zig build bench -- --logging`, Zig 0.17.0 ReleaseFast, macOS arm64, three-run

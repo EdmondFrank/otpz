@@ -11,6 +11,38 @@ fn spinUnlock(m: *std.atomic.Value(bool)) void {
     m.store(false, .release);
 }
 
+/// Upper bounds are inclusive. Store disjoint counts; accumulate at scrape time.
+pub const bounds_us = [_]u64{ 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000, 1000000 };
+pub const Distribution = struct {
+    upper_us: [bounds_us.len]u64 = bounds_us,
+    cumulative: [bounds_us.len]u64 = @splat(0),
+    count: u64 = 0,
+    sum_ns: u64 = 0,
+};
+pub const Histogram = struct {
+    lock: std.atomic.Value(bool) = .init(false),
+    bins: [bounds_us.len + 1]u64 = @splat(0),
+    sum_ns: u64 = 0,
+    pub fn observe(self: *Histogram, ns: u64) void {
+        var i: usize = 0;
+        while (i < bounds_us.len and ns > bounds_us[i] * 1000) i += 1;
+        spinLock(&self.lock);
+        defer spinUnlock(&self.lock);
+        self.bins[i] +|= 1;
+        self.sum_ns +|= ns;
+    }
+    pub fn snapshot(self: *Histogram) Distribution {
+        spinLock(&self.lock);
+        defer spinUnlock(&self.lock);
+        var out = Distribution{ .sum_ns = self.sum_ns };
+        for (self.bins, 0..) |bin, i| {
+            out.count +|= bin;
+            if (i < bounds_us.len) out.cumulative[i] = out.count;
+        }
+        return out;
+    }
+};
+
 pub const Snapshot = struct {
     spawned: u64,
     exited: u64,
@@ -27,6 +59,7 @@ pub const Snapshot = struct {
 pub const Named = struct { name: []const u8, value: i64 };
 
 pub const Metrics = struct {
+    sync_call_latency: Histogram = .{},
     alloc: Allocator,
     lock: std.atomic.Value(bool) = .init(false),
     counters: std.StringHashMapUnmanaged(u64) = .empty,

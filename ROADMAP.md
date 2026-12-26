@@ -354,9 +354,9 @@ unattended election and recovery after coordinator loss.
 
 - **Phase 1 (complete):** filtered text/JSON handlers, size rotation, field
   redaction and supervisor/application failure reports. See `zig build bench -- --logging`.
-- **Phase 2 (next):** extend existing inspect and observer snapshots with
+- **Phase 2 (complete):** extended inspect and observer snapshots with
   scheduler load, mailbox pressure, arena retention, histograms and Prometheus export.
-- **Phase 3:** bounded message tracing and diagnostics CLI.
+- **Phase 3 (next):** bounded message tracing and diagnostics CLI.
 - **Phase 4:** bounded, redacted crash dumps and integration checks.
 
 ### v0.7.0 — Hot upgrades & release management
