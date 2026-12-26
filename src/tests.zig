@@ -8847,3 +8847,144 @@ test "pipeline: partial init unwinds owned stages in reverse and single-stage ti
     }
     try std.testing.expectEqual(0, Owned.live);
 }
+
+const SagaProbe = struct {
+    const Flow = otp.saga.Saga(@This());
+    fail_at: ?u8 = null,
+    fail_undo: bool = false,
+    trace: [otp.saga.max_steps * 2]u8 = undefined,
+    len: usize = 0,
+    fn record(self: *SagaProbe, id: u8) void {
+        self.trace[self.len] = id;
+        self.len += 1;
+    }
+    fn step(comptime id: u8) Flow.Step {
+        const Op = struct {
+            fn apply(p: *SagaProbe) !void {
+                p.record(id);
+                if (p.fail_at == id) return error.ForwardFailed;
+            }
+            fn compensate(p: *SagaProbe) !void {
+                p.record(id + 100);
+                if (p.fail_undo) return if (id == 0) error.ReleaseFailed else error.RefundFailed;
+            }
+        };
+        return .{ .name = std.fmt.comptimePrint("step-{d}", .{id}), .apply = Op.apply, .compensate = Op.compensate };
+    }
+    const plan = blk: {
+        @setEvalBranchQuota(50000);
+        var all: [otp.saga.max_steps]Flow.Step = undefined;
+        for (&all, 0..) |*slot, i| slot.* = step(@intCast(i));
+        break :blk all;
+    };
+};
+
+test "saga: invalid plans have no effects, including a duplicate at the end" {
+    const S = SagaProbe;
+    var p = S{};
+    try std.testing.expectError(error.InvalidStepCount, S.Flow.run(&p, &.{}));
+    const large: [otp.saga.max_steps + 1]S.Flow.Step = @splat(S.plan[0]);
+    try std.testing.expectError(error.InvalidStepCount, S.Flow.run(&p, &large));
+    var steps = S.plan;
+    steps[steps.len - 1].name = "";
+    try std.testing.expectError(error.InvalidName, S.Flow.run(&p, &steps));
+    steps[steps.len - 1].name = steps[0].name;
+    try std.testing.expectError(error.DuplicateStep, S.Flow.run(&p, &steps));
+    try std.testing.expectEqual(0, p.len);
+}
+
+test "saga: full commit and reverse compensation at every failure position" {
+    const S = SagaProbe;
+    var ok = S{};
+    const committed = try S.Flow.run(&ok, &S.plan);
+    try std.testing.expect(committed.status() == .committed);
+    try std.testing.expectEqual(S.plan.len, committed.completed);
+    try std.testing.expectEqual(0, committed.compensated);
+    try std.testing.expectEqual(S.plan.len, ok.len);
+    for (0..S.plan.len) |i| {
+        try std.testing.expectEqual(i, ok.trace[i]);
+        var p = S{ .fail_at = @intCast(i) };
+        const report = try S.Flow.run(&p, &S.plan);
+        try std.testing.expect(report.status() == .compensated);
+        try std.testing.expectEqual(i, report.failure.?.index);
+        try std.testing.expect(report.failure.?.cause == error.ForwardFailed);
+        try std.testing.expectEqual(i, report.completed);
+        try std.testing.expectEqual(i, report.compensated);
+        try std.testing.expectEqual(0, report.compensationFailures().len);
+        try std.testing.expectEqual(2 * i + 1, p.len);
+        for (0..i + 1) |j| try std.testing.expectEqual(j, p.trace[j]);
+        for (0..i) |j| try std.testing.expectEqual(100 + i - 1 - j, p.trace[i + 1 + j]);
+    }
+}
+
+test "saga: preserve primary error and every failed compensation in attempt order" {
+    const S = SagaProbe;
+    var p = S{ .fail_at = S.plan.len - 1, .fail_undo = true };
+    const report = try S.Flow.run(&p, &S.plan);
+    try std.testing.expect(report.status() == .incomplete);
+    try std.testing.expect(report.failure.?.cause == error.ForwardFailed);
+    try std.testing.expectEqual(0, report.compensated);
+    try std.testing.expectEqual(S.plan.len - 1, report.compensationFailures().len);
+    for (report.compensationFailures(), 0..) |failure, i| {
+        try std.testing.expectEqual(S.plan.len - 2 - i, failure.index);
+        if (failure.index == 0) try std.testing.expect(failure.cause == error.ReleaseFailed) else try std.testing.expect(failure.cause == error.RefundFailed);
+    }
+}
+
+test "saga: concurrent callers share immutable steps, not receipts or failure state" {
+    const Runner = struct {
+        fn run(p: *SagaProbe) void {
+            const report = SagaProbe.Flow.run(p, &SagaProbe.plan) catch unreachable;
+            if (p.fail_at == null) std.debug.assert(report.status() == .committed) else std.debug.assert(report.status() == .compensated);
+        }
+    };
+    var first = SagaProbe{ .fail_at = 2 };
+    var second = SagaProbe{};
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&first});
+    Runner.run(&second);
+    thread.join();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 101, 100 }, first.trace[0..first.len]);
+    try std.testing.expectEqual(SagaProbe.plan.len, second.len);
+}
+
+test "saga: failed refund does not prevent releasing a reservation through an actor" {
+    const Order = struct {
+        node: *Node,
+        inventory: Pid,
+        receipt: ?i64 = null,
+        fn reserve(o: *@This()) !void {
+            o.receipt = try CounterSrv.call(o.node, o.inventory, .{ .add = -1 }, 1000);
+        }
+        fn release(o: *@This()) !void {
+            if (o.receipt == null) return error.NoReceipt;
+            _ = try CounterSrv.call(o.node, o.inventory, .{ .add = 1 }, 1000);
+            o.receipt = null;
+        }
+        fn charge(_: *@This()) !void {}
+        fn refund(_: *@This()) !void {
+            return error.RefundPending;
+        }
+        fn ship(_: *@This()) !void {
+            return error.Rejected;
+        }
+        fn cancel(_: *@This()) !void {
+            return error.UnexpectedCancellation;
+        }
+    };
+    const n = try makeTestNode(std.testing.allocator, "saga-order");
+    defer n.deinit();
+    var order = Order{ .node = n, .inventory = try CounterSrv.start(n, .{ .start = 10 }, .{}) };
+    const report = try otp.saga.Saga(Order).run(&order, &.{
+        .{ .name = "reserve", .apply = Order.reserve, .compensate = Order.release },
+        .{ .name = "charge", .apply = Order.charge, .compensate = Order.refund },
+        .{ .name = "ship", .apply = Order.ship, .compensate = Order.cancel },
+    });
+    try std.testing.expect(report.status() == .incomplete);
+    try std.testing.expect(report.failure.?.cause == error.Rejected);
+    try std.testing.expectEqual(1, report.compensated);
+    try std.testing.expectEqual(1, report.compensationFailures().len);
+    try std.testing.expectEqual(1, report.compensationFailures()[0].index);
+    try std.testing.expect(report.compensationFailures()[0].cause == error.RefundPending);
+    try std.testing.expect(order.receipt == null);
+    try std.testing.expectEqual(10, try CounterSrv.call(n, order.inventory, .get, 1000));
+}

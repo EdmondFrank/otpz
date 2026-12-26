@@ -206,6 +206,42 @@ owner exit removes the handler. Ordinary handlers are removed on error. All
 callbacks share the manager fiber: do not block or synchronously call it from
 a callback. Run `zig build bench -- --events` for dispatch benchmarks.
 
+## Local sagas (v0.9.0 Phase 2)
+
+`otp.saga.Saga(Context)` runs 1–32 named steps on the calling thread.
+Each callback receives `*Context` and returns `!void`. Store receipts needed
+for compensation in that context. See [the checkout example](examples/tour/12_saga.zig).
+
+```zig
+const Checkout = otp.saga.Saga(Order);
+const steps = [_]Checkout.Step{
+    .{ .name = "stock", .apply = Order.reserve, .compensate = Order.release },
+    .{ .name = "payment", .apply = Order.charge, .compensate = Order.refund },
+};
+const report = try Checkout.run(&order, &steps);
+if (report.failure) |f| {
+    std.debug.print("{s} failed: {s}\n", .{ steps[f.index].name, @errorName(f.cause) });
+}
+for (report.compensationFailures()) |f| {
+    std.debug.print("undo {s} failed: {s}\n", .{ steps[f.index].name, @errorName(f.cause) });
+}
+```
+
+`try` checks the plan, not the business outcome. Check `report.status()`:
+
+- `.committed`: every step succeeded.
+- `.compensated`: a step failed and all earlier successes were compensated,
+  including the case where the first step failed and nothing needed undoing.
+- `.incomplete`: at least one compensation failed. Inspect every failure in
+  attempted order and reconcile outstanding effects.
+
+Step names must be nonempty and unique. Callbacks run in declaration order;
+compensations run in reverse and continue after errors. The failed step is
+not compensated. Handle partial effects and ambiguous RPC timeouts inside
+that step. There is no persistent log, automatic retry or crash recovery.
+Use nonblocking callbacks on actor fibers. Run `zig build run-tour-12` or
+`zig build bench -- --saga`.
+
 ## Typed pipelines (v0.9.0 Phase 1)
 
 `otp.pipeline.Pipeline` runs 1–32 stages in sequence on a bounded worker
@@ -782,6 +818,7 @@ zig build run-tour-08   # sys debug protocol: state, trace and suspend/resume
 zig build run-tour-09   # authorized remote spawn, monitor and shutdown
 zig build run-tour-10   # async RPC and partial results across three nodes
 zig build run-tour-11   # filter readings and accumulate a running total
+zig build run-tour-12   # compensate a failed checkout
 ```
 
 - `01_first_actor` — `TaskWorker` registered as `"worker"`; five tasks sent
@@ -969,7 +1006,7 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
   mixed-version service tests and host loader leases.
 - **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
   injection, seeded lifecycle tests, generated EDF checks and soak runs.
-- **v0.9.0 in progress:** typed pipelines; saga helpers, JSON, scaffolding
+- **v0.9.0 in progress:** typed pipelines and local sagas; JSON, scaffolding
   and performance tuning next.
 - **v1.0.0:** API and wire stabilization.
 

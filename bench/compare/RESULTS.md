@@ -555,3 +555,22 @@ Median of five per-run latency percentiles (4,096 individual four-stage
 round trips per run): p50 1,708 ns, p95 4,041 ns, p99 4,542 ns. Results are
 checked. These trivial stages may be inlined or folded; this measures queue
 and ticket overhead, not application work or sustained multi-worker capacity.
+
+## v0.9.0 Phase 2 — local sagas
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five calibrated `--saga` runs, median
+run averages. Three named steps use scalar callbacks, including validation
+and report construction. The failure cases reject the last step.
+
+| Operation | ns/op |
+| --- | ---: |
+| Commit all three steps | 15.7 |
+| Compensate two successful steps | 17.6 |
+| Record two failed compensations | 17.7 |
+
+The benchmark checks the final balance and report and keeps the report
+observable to the optimizer. No actor dispatch, network I/O or storage is
+included. An initial five-run comparison showed a 4.2% increase for filtered
+pipeline items. Nine further paired runs alternating execution order against
+`525c1de` gave 1,956.5 → 1,967.0 ns filtered, 2,010.4 → 2,019.0 ns for four
+stages and 81.7 → 81.7 ns per batched item. The larger difference did not persist.

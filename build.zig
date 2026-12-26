@@ -92,6 +92,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "run-tour-09", .file = "examples/tour/09_remote.zig", .exe = "otpz-tour-09", .desc = "Tour 09: authorized remote spawn, monitor and stop" },
         .{ .step = "run-tour-10", .file = "examples/tour/10_rpc.zig", .exe = "otpz-tour-10", .desc = "Tour 10: split-phase RPC and partial multicall results" },
         .{ .step = "run-tour-11", .file = "examples/tour/11_pipeline.zig", .exe = "otpz-tour-11", .desc = "Tour 11: bounded typed pipeline stages" },
+        .{ .step = "run-tour-12", .file = "examples/tour/12_saga.zig", .exe = "otpz-tour-12", .desc = "Tour 12: compensating a failed order" },
         .{ .step = "run-observer", .file = "examples/observer.zig", .exe = "otpz-observer", .desc = "Run the observer demo (embedded HTTP UI/API)" },
     };
     for (examples) |ex| {

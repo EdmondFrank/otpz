@@ -638,6 +638,49 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
+const SagaBench = struct {
+    const Flow = otp.saga.Saga(SagaBench);
+    balance: usize = 0,
+    reject: bool = false,
+    fail_undo: bool = false,
+    plan: []const Flow.Step = &steps,
+    fn add(c: *SagaBench) !void {
+        c.balance += 1;
+    }
+    fn undo(c: *SagaBench) !void {
+        if (c.fail_undo) return error.CannotUndo;
+        c.balance -= 1;
+    }
+    fn finish(c: *SagaBench) !void {
+        if (c.reject) return error.Refused;
+        c.balance += 1;
+    }
+    const steps = [_]Flow.Step{
+        .{ .name = "reserve", .apply = add, .compensate = undo },
+        .{ .name = "charge", .apply = add, .compensate = undo },
+        .{ .name = "dispatch", .apply = finish, .compensate = undo },
+    };
+    noinline fn attempt(c: *SagaBench) anyerror!void {
+        c.balance = 0;
+        const report = try Flow.run(c, c.plan);
+        std.mem.doNotOptimizeAway(&report);
+        if (!c.reject) {
+            if (report.status() != .committed or c.balance != 3) return error.BadCommit;
+        } else {
+            const expected: usize = if (c.fail_undo) 2 else 0;
+            if (report.failure.?.cause != error.Refused or report.compensated != 2 - expected or c.balance != expected or report.compensationFailures().len != expected) return error.BadRollback;
+        }
+    }
+    fn run(bench: *const Bench) !void {
+        var c = SagaBench{};
+        try bench.run("saga.commit", &c, attempt, 1);
+        c.reject = true;
+        try bench.run("saga.compensate", &c, attempt, 1);
+        c.fail_undo = true;
+        try bench.run("saga.incomplete", &c, attempt, 1);
+    }
+};
+
 const PipelineBench = struct {
     const Add = struct {
         pub const State = void;
@@ -1217,6 +1260,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--pipeline")) return PipelineBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--saga")) return SagaBench.run(&bench);
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);

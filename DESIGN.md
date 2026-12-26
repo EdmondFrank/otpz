@@ -135,6 +135,26 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Local saga execution
+
+`Saga(Context).run` borrows an immutable step list and an exclusive mutable
+context. It checks the step count and all names before invoking callbacks.
+The successful prefix is the compensation stack, so the runner needs no
+allocator or separate registration step. Only a successful return extends
+that prefix. Forward execution stops at the first returned error.
+
+The report owns a bounded array of compensation failures, indexed into the
+original plan. `completed` counts forward successes and `compensated` counts
+successful reversals. On failure their difference equals the number of failed
+reversals. `compensationFailures()` borrows the report; only this prefix of
+the array is initialized. Context cleanup and external reconciliation remain
+with the caller. Separate runs can share a plan but must not race on context.
+
+This is synchronous orchestration, not an atomic transaction. Callbacks can
+use actor APIs, but must set their own deadlines and handle uncertainty. No
+undo runs on native panic or process loss. A failed compensation never masks
+the original error or prevents the remaining attempts.
+
 ## Bounded pipeline stages
 
 A pipeline composes a compile-time list of worker types into a single pool

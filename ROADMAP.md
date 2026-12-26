@@ -391,7 +391,8 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
 1. [x] Typed pipeline stages with bounded admission, filtering, per-worker
    state, end-to-end deadlines and a runnable example.
-2. [ ] Saga helpers with ordered compensation and explicit failure reporting.
+2. [x] Local typed saga helpers with reverse-order compensation, primary and
+   compensation failure reporting, and a runnable checkout example.
 3. [ ] JSON alongside EDF, with ownership and interoperability tests.
 4. [ ] Project generator with runnable examples.
 5. [ ] Profile scheduler and allocator changes against local and distributed
