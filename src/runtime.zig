@@ -491,6 +491,7 @@ pub const NodeOptions = struct {
     cookie: []const u8 = "",
     log_level: log_mod.Level = .info,
     log_sink: log_mod.Sink = .stderr,
+    crash_capacity: usize = 0,
     logging: log_mod.Options = .{},
     listen: ?[]const u8 = null,
     max_procs: u32 = 262_144,
@@ -783,6 +784,7 @@ pub const Node = struct {
     persistent_term: terms.Cache,
     tables: @import("ets.zig").Registry = .{},
     registry: @import("registry.zig").Manager = .{},
+    crashes: @import("crash_dump.zig").History,
     scheduler_idle_ns: u64 = 0,
     pg: @import("pg.zig").Manager = .{},
     events: events_mod.Manager = .{},
@@ -820,6 +822,8 @@ pub const Node = struct {
         var seed: [8]u8 = undefined;
         try io.randomSecure(&seed);
         const incarnation = std.mem.readInt(u64, &seed, .little) | 1;
+        const crashes = try @import("crash_dump.zig").History.init(alloc, opts.crash_capacity);
+        errdefer alloc.free(crashes.slots);
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
         const cookie_copy = try alloc.dupe(u8, opts.cookie);
@@ -839,6 +843,7 @@ pub const Node = struct {
             .cookie = cookie_copy,
             .options = opts,
             .persistent_term = terms.Cache.init(alloc, io, opts.persistent_term),
+            .crashes = crashes,
             .log = log_mod.Logger.initOptions(alloc, io, opts.log_level, opts.log_sink, opts.logging),
             .metrics = metrics_mod.Metrics.init(alloc),
             .dist = undefined,
@@ -901,6 +906,7 @@ pub const Node = struct {
         self.persistent_term.deinit();
         self.tables.deinit(self.alloc);
         self.registry.deinit(self.alloc);
+        self.crashes.deinit(self.alloc);
         self.pg.deinit(self.alloc);
         self.events.deinit(self);
         self.ingress.deinit(self.alloc);
@@ -2596,6 +2602,7 @@ pub const Node = struct {
     }
 
     fn finishProc(self: *Node, p: *Proc) void {
+        self.crashes.capture(p);
         p.alive.store(false, .release);
         var lane: usize = 0;
         while (lane < MessagePriority.count) : (lane += 1) {

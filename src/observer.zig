@@ -391,6 +391,12 @@ fn handleRequest(self: *Server, req: *http.Server.Request) !void {
             const list = try inspect.processList(self.node, arena, filter);
             return respondJson(req, arena, list, .ok);
         }
+        if (std.mem.eql(u8, path, "/api/crashes")) {
+            const dumps = @import("crash_dump.zig");
+            const limit = std.fmt.parseInt(usize, getParam(params, "limit") orelse "16", 10) catch return respondError(req, arena, .bad_request, "invalid limit");
+            if (limit > dumps.max_records) return respondError(req, arena, .bad_request, "invalid limit");
+            return respondJson(req, arena, try dumps.snapshot(self.node, limit, arena), .ok);
+        }
         if (std.mem.eql(u8, path, "/api/trace")) {
             const trace_api = @import("sys.zig");
             const pid = parsePid(self.node, getParam(params, "pid") orelse "") orelse return respondError(req, arena, .bad_request, "invalid pid");

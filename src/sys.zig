@@ -481,3 +481,17 @@ pub fn traceSnapshot(node: *Node, pid: Pid, limit: usize, alloc: Allocator) !Tra
     node.runOnScheduler(Read.run, &read);
     return read.result;
 }
+
+/// The termination marker is not itself a received message.
+pub fn lastMessageKind(p: *Proc) ?TraceKind {
+    const ring = p.trace_ring orelse return null;
+    const cap = ring.filter.limit;
+    for (0..ring.len) |i| {
+        const kind = ring.entries[(ring.head + cap - 1 - i) % cap].kind;
+        switch (kind) {
+            .terminate, .state, .@"suspend", .@"resume" => continue,
+            else => return kind,
+        }
+    }
+    return null;
+}

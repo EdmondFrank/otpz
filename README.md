@@ -609,6 +609,26 @@ JSON records contain a `fields` array of key/value pairs. Limits: 32 fields,
 2 KiB formatted message, 4 KiB encoded line and 1 MiB default capture buffer
 (`capture_limit`). Invalid UTF-8 and oversized records are dropped.
 
+## Redacted process crash history
+
+Set `NodeOptions.crash_capacity` to 1–64 to retain abnormal process exits.
+The default is zero (disabled). Only `crash` and `killed` count. The oldest
+record is overwritten when full. Read `GET /api/crashes?limit=16` (0–64) or
+`zig-out/bin/otpz-diag 9911 crashes` on the loopback observer.
+
+```zig
+const view = try otp.crash_dump.snapshot(node, 16, alloc);
+defer alloc.free(view.records);
+// From an external thread, with a trusted directory and fresh filename:
+try otp.crash_dump.writeFile(node, dir, "crashes.json", 64);
+```
+
+The JSON file is capped at 64 KiB and created exclusively with mode 0600.
+No automatic file writes occur. Entries include process IDs, exit categories,
+mailbox and relation counts and the last retained message kind if traced.
+Names, raw reasons, payloads, state and trace details are omitted. This is not
+a native crash handler: a VM or host failure can lose unexported records.
+
 ## Message tracing and diagnostics
 
 Enable tracing locally. Both optional filters must match when set. For example:

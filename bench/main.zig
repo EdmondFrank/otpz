@@ -689,6 +689,35 @@ const WorkerBench = struct {
     }
 };
 
+const DumpBench = struct {
+    node: *Node,
+    fn snapshot(c: *const DumpBench) anyerror!void {
+        const view = try otp.crash_dump.snapshot(c.node, 64, c.node.alloc);
+        defer c.node.alloc.free(view.records);
+        if (view.records.len != 64) return error.MissingRecord;
+    }
+    fn json(c: *const DumpBench) anyerror!void {
+        const view = try otp.crash_dump.snapshot(c.node, 64, c.node.alloc);
+        defer c.node.alloc.free(view.records);
+        var buf: [otp.crash_dump.max_bytes]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try std.json.Stringify.value(view, .{}, &w);
+        if (w.buffered().len == 0) return error.EmptyDump;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "dump-bench", .{ .crash_capacity = 64, .log_sink = .none });
+        defer n.deinit();
+        for (0..64) |_| {
+            const pid = try SinkSrv.start(n, {}, .{});
+            n.kill(pid);
+            if (!otp.runtime.waitDead(n, pid, 1000)) return error.Timeout;
+        }
+        const c = DumpBench{ .node = n };
+        try bench.run("dump.snapshot64", &c, snapshot, 1);
+        try bench.run("dump.json64", &c, json, 1);
+    }
+};
+
 const TraceBench = struct {
     node: *Node,
     pid: Pid,
@@ -864,6 +893,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);

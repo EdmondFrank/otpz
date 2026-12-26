@@ -7636,3 +7636,73 @@ test "diagnostics: fixed routes, invalid limits and path injection" {
     try std.testing.expectError(error.InvalidArguments, diag.path(&buf, &.{ "kill", "42" }));
     try std.testing.expectError(error.InvalidCharacter, diag.path(&buf, &.{ "process", "42&x" }));
 }
+
+test "crash dumps: disabled, bounded history, trace teardown and exclusive redacted files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dumps = otp.crash_dump;
+    try std.testing.expectError(error.InvalidCrashCapacity, Node.init(a, io, "invalid", .{ .crash_capacity = 65 }));
+    const disabled = try makeTestNode(a, "disabled");
+    defer disabled.deinit();
+    const p = try CounterSrv.start(disabled, .{}, .{});
+    disabled.kill(p);
+    try std.testing.expect(runtime.waitDead(disabled, p, 1000));
+    const empty = try dumps.snapshot(disabled, 64, a);
+    defer a.free(empty.records);
+    try std.testing.expectEqual(0, empty.total);
+    const n = try Node.init(a, io, "sentinel-node", .{ .log_sink = .none, .crash_capacity = 2 });
+    defer n.deinit();
+    try std.testing.expectError(error.InvalidLimit, dumps.snapshot(n, 65, a));
+    for (0..4) |i| {
+        const pid = try CounterSrv.start(n, .{}, .{ .name = "sentinel-worker" });
+        try otp.sys.configureTrace(n, pid, .{});
+        if (i == 0) n.stop(pid, .shutdown) else if (i == 2) n.kill(pid) else n.stop(pid, ExitReason.crash("sentinel-reason"));
+        try std.testing.expect(runtime.waitDead(n, pid, 1000));
+    }
+    const view = try dumps.snapshot(n, 64, a);
+    defer a.free(view.records);
+    try std.testing.expectEqual(3, view.total);
+    try std.testing.expectEqual(2, view.records.len);
+    try std.testing.expectEqual(2, view.records[0].sequence);
+    try std.testing.expectEqual(.killed, view.records[0].reason);
+    try std.testing.expectEqual(.crash, view.records[1].reason);
+    try std.testing.expectEqual(.exit, view.records[1].last_kind.?);
+    const zero = try dumps.snapshot(n, 0, a);
+    defer a.free(zero.records);
+    try std.testing.expectEqual(0, zero.records.len);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.InvalidPath, dumps.writeFile(n, tmp.dir, "../bad", 1));
+    try dumps.writeFile(n, tmp.dir, "dump.json", 1);
+    try std.testing.expectError(error.PathAlreadyExists, dumps.writeFile(n, tmp.dir, "dump.json", 2));
+    const text = try tmp.dir.readFileAlloc(io, "dump.json", a, .limited(dumps.max_bytes + 1));
+    defer a.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "sentinel") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("records").?.array.items;
+    try std.testing.expectEqual(1, items.len);
+    try std.testing.expectEqual(3, items[0].object.get("sequence").?.integer);
+}
+
+test "crash dumps: read-only observer bounds and CLI route" {
+    const a = std.testing.allocator;
+    const n = try Node.init(a, std.testing.io, "sentinel", .{ .log_sink = .none, .crash_capacity = 1 });
+    defer n.deinit();
+    const addr = "127.0.0.1:49697";
+    const srv = try otp.observer.Server.start(n, .{ .listen = addr, .read_only = true });
+    defer srv.deinit();
+    const pid = try CounterSrv.start(n, .{}, .{});
+    n.stop(pid, ExitReason.crash("sentinel-detail"));
+    try std.testing.expect(runtime.waitDead(n, pid, 1000));
+    const response = try httpRequest(a, addr, "GET /api/crashes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer a.free(response);
+    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.find(u8, response, "\"reason\":\"crash\"") != null);
+    try std.testing.expect(std.mem.find(u8, response, "sentinel") == null);
+    const bad = try httpRequest(a, addr, "GET /api/crashes?limit=65 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer a.free(bad);
+    try std.testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 400"));
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("/api/crashes", try @import("diag.zig").path(&buf, &.{"crashes"}));
+}

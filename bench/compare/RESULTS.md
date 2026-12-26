@@ -1,5 +1,13 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.6.0 crash diagnostics (otpz only)
+
+`zig build bench -- --dumps`, Zig 0.17.0 ReleaseFast, macOS arm64, three-run
+medians. Copying a full 64-record history took **1.99 µs**; snapshot plus
+JSON encoding took **16.68 µs**, excluding disk and HTTP. With history off,
+local ping medians were 39.59M → 40.05M/s (first post-change run 12.01M/s)
+and four-handler dispatch was 3.773 → 3.794 µs. These are smoke checks only.
+
 ## v0.6.0 tracing (otpz only)
 
 `zig build bench -- --trace`, Zig 0.17.0 ReleaseFast, macOS arm64. Three-run

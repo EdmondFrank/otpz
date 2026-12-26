@@ -1,5 +1,6 @@
 pub const types = @import("types.zig");
 pub const edf = @import("edf.zig");
+pub const crash_dump = @import("crash_dump.zig");
 pub const log = @import("log.zig");
 pub const metrics = @import("metrics.zig");
 pub const runtime = @import("runtime.zig");

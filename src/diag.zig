@@ -1,12 +1,13 @@
 //! Read-only diagnostics client. Only allow fixed paths on IPv4 loopback.
 const std = @import("std");
-const usage = "usage: otpz-diag PORT node|metrics|processes|process PID|trace PID [LIMIT]\n";
+const usage = "usage: otpz-diag PORT node|metrics|crashes|processes|process PID|trace PID [LIMIT]\n";
 
 pub fn path(buf: []u8, args: []const []const u8) ![]const u8 {
     if (args.len == 0) return error.InvalidArguments;
     const command = args[0];
     if (args.len == 1) {
         if (std.mem.eql(u8, command, "node")) return "/api/node";
+        if (std.mem.eql(u8, command, "crashes")) return "/api/crashes";
         if (std.mem.eql(u8, command, "metrics")) return "/metrics";
         if (std.mem.eql(u8, command, "processes")) return "/api/processes?limit=100";
         return error.InvalidArguments;

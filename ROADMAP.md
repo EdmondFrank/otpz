@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.6.0 — observability & diagnostics.** The four v0.3.0 phases
+**Next: v0.7.0 — hot upgrades & release management.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -350,7 +350,7 @@ unattended election and recovery after coordinator loss.
 - **Phase 5 (complete):** bounded FIFO admission, worker state recovery,
   deadline and overload tests. See `zig build bench -- --pool`.
 
-### v0.6.0 — Observability & diagnostics
+### v0.6.0 — Observability & diagnostics (complete)
 
 - **Phase 1 (complete):** filtered text/JSON handlers, size rotation, field
   redaction and supervisor/application failure reports. See `zig build bench -- --logging`.
@@ -358,7 +358,8 @@ unattended election and recovery after coordinator loss.
   scheduler load, mailbox pressure, arena retention, histograms and Prometheus export.
 - **Phase 3 (complete):** bounded kind/sender tracing, metadata-only observer
   snapshots and read-only `otpz-diag` CLI.
-- **Phase 4 (next):** bounded, redacted crash dumps and integration checks.
+- **Phase 4 (complete):** opt-in, bounded abnormal-exit snapshots, exclusive
+  JSON export, read-only observer and CLI integration. See `zig build bench -- --dumps`.
 
 ### v0.7.0 — Hot upgrades & release management
 

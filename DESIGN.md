@@ -135,6 +135,16 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Crash snapshot boundary
+
+A node preallocates a bounded ring when enabled. `finishProc` copies only
+numeric metadata and closed enums before mailbox, trace and relation teardown.
+Reads copy at most 64 records in scheduler order, oldest first within the
+requested suffix. `total` counts all captured exits including overwritten ones.
+Serialization and file I/O occur outside the scheduler in the observer or
+external exporter. No API accepts a remote filesystem path. Protect the
+observer: IDs, timing and workload counts are still operational information.
+
 ## Trace retention and inspection
 
 The local `sys` API and observer share one lazily allocated ring per traced
