@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**Next: v0.6.0 — observability & diagnostics.** The four v0.3.0 phases
+**In progress: v0.6.0 — observability & diagnostics.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -352,11 +352,12 @@ unattended election and recovery after coordinator loss.
 
 ### v0.6.0 — Observability & diagnostics
 
-Extend `inspect.zig` and the embedded observer rather than duplicating their
-snapshots. Expose scheduler load, mailbox pressure and arena retention alongside
-histograms and Prometheus metrics. Add filtered JSON logging, rotating sinks,
-supervisor and application crash reports, bounded message tracing, a CLI and
-crash dumps. Keep diagnostic data bounded and redact sensitive values.
+- **Phase 1 (complete):** filtered text/JSON handlers, size rotation, field
+  redaction and supervisor/application failure reports. See `zig build bench -- --logging`.
+- **Phase 2 (next):** extend existing inspect and observer snapshots with
+  scheduler load, mailbox pressure, arena retention, histograms and Prometheus export.
+- **Phase 3:** bounded message tracing and diagnostics CLI.
+- **Phase 4:** bounded, redacted crash dumps and integration checks.
 
 ### v0.7.0 — Hot upgrades & release management
 

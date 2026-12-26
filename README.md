@@ -577,6 +577,38 @@ here to register the process name and to open the results collector's file).
 - Hot code loading is in-process (two-version module registry, Erlang-style);
   loading new native code from a shared library is left as an extension point.
 
+## Structured logging
+
+`NodeOptions.logging` configures the primary format and additional handlers.
+The existing `log_level` is the global minimum. Each `otp.log.Handler` can
+further restrict `min_level` and exact `module`, and select text or JSON.
+`log_sink = .none` disables primary output, not handlers or the observer ring.
+
+```zig
+var file = otp.log.RotatingFile{ .dir = dir, .name = "node.jsonl",
+    .backup = "previous.jsonl", .max_bytes = 4 * 1024 * 1024 };
+defer file.close(io);
+const handlers = [_]otp.log.Handler{file.handler()};
+const node = try otp.Node.init(alloc, io, "worker", .{
+    .logging = .{ .format = .json, .handlers = &handlers },
+});
+defer node.deinit();
+node.log.scoped("jobs", .info, &.{.{ .key = "status", .value = "ok" }}, "finished", .{});
+```
+
+Use a trusted directory, a fresh active filename and a dedicated backup name.
+The sink creates files exclusively with mode 0600 and replaces the backup on
+rotation. Existing active files are refused, not truncated. Handlers, strings
+and contexts are borrowed through logger shutdown. Callbacks are synchronous:
+never reenter this logger, yield or retain the borrowed line. File writes can
+block the calling thread. Check `node.log.stats()` for drops and handler errors.
+
+Mark sensitive fields with `.sensitive = true`. Common credential field names
+are also masked. Never put secrets in messages, module names or field keys.
+JSON records contain a `fields` array of key/value pairs. Limits: 32 fields,
+2 KiB formatted message, 4 KiB encoded line and 1 MiB default capture buffer
+(`capture_limit`). Invalid UTF-8 and oversized records are dropped.
+
 ## Observer
 
 `otp.observer` embeds a small std-only HTTP server that exposes the live node as

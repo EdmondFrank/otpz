@@ -345,6 +345,7 @@ pub const Controller = struct {
     fn onDown(self: *Controller, from: Pid, ref: Ref, reason: ExitReason) void {
         _ = ref;
         var notify_shutdown = false;
+        var crashed: ?[]const u8 = null;
         self.mu.lockUncancelable(self.node.io);
         for (self.records.items) |*r| {
             if (r.top) |top| {
@@ -358,6 +359,7 @@ pub const Controller = struct {
                         // controller terminate hook can run prep_stop/stop in
                         // reverse start order.
                     } else {
+                        if (reason.isAbnormal()) crashed = r.def.name;
                         r.state = .loaded;
                         r.state_ptr = null;
                         r.phases_completed = 0;
@@ -379,6 +381,7 @@ pub const Controller = struct {
         }
         self.mu.unlock(self.node.io);
 
+        if (crashed) |name| self.node.log.scoped("application", .err, &.{ .{ .key = "application", .value = name }, .{ .key = "reason", .value = reason.kind.name() } }, "top supervisor {any} exited", .{from});
         if (notify_shutdown) {
             self.node.log.warn("application terminated abnormally; requesting node shutdown", .{});
             self.node.shutting_down.store(true, .release);

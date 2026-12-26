@@ -1,5 +1,14 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.6.0 logging (otpz only)
+
+`zig build bench -- --logging`, Zig 0.17.0 ReleaseFast, macOS arm64, three-run
+medians. Filtered debug calls took **1.2 ns**. Formatting an info message with
+one field as JSON and retaining it in a 64-entry ring took **190.1 ns**.
+These timings exclude disk I/O and contention. Local ping medians were
+41.53M → 40.85M/s (first post-change run: 10.87M/s); four-handler synchronous
+dispatch was 3.745 → 3.783 µs. Treat these as smoke checks.
+
 ## v0.5.0 bounded worker pool (otpz only)
 
 `zig build bench -- --pool`, ReleaseFast, Zig 0.17.0, macOS arm64. Three-run

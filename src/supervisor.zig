@@ -388,6 +388,7 @@ pub const Sup = struct {
             return;
         }
         if (!self.noteRestart()) {
+            self.node.log.scoped("supervisor", .err, &.{.{ .key = "reason", .value = "restart_intensity" }}, "restart limit reached for {any}", .{p.pid});
             self.escalate(p, "reached_max_restart_intensity");
             return;
         }
@@ -452,6 +453,7 @@ pub const Sup = struct {
             }
         }
         const i = idx orelse return;
+        if (reason.isAbnormal()) self.node.log.scoped("supervisor", .err, &.{.{ .key = "reason", .value = reason.kind.name() }}, "child {any} exited under {any}", .{ from, p.pid });
         self.slots.items[i].pid = null;
         self.slots.items[i].mon_ref = 0;
         self.handleFailure(p, i, reason);

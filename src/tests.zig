@@ -7396,3 +7396,113 @@ test "worker_pool: process fibers never block on pending tickets" {
     gate.open();
     try std.testing.expectEqual(0, try t.collect());
 }
+
+const LogProbe = struct {
+    calls: usize = 0,
+    fn fail(_: *anyopaque, _: std.Io, _: []const u8) !void {
+        return error.Unavailable;
+    }
+    fn accept(raw: *anyopaque, _: std.Io, line: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (std.mem.indexOf(u8, line, "[REDACTED]") == null or std.mem.indexOf(u8, line, "sentinel") != null) return error.BadRedaction;
+        self.calls += 1;
+    }
+};
+test "log: JSON escaping, redaction, handler isolation and module thresholds" {
+    const a = std.testing.allocator;
+    var probe = LogProbe{};
+    const handlers = [_]otp.log.Handler{ .{ .context = &probe, .write = LogProbe.fail }, .{ .context = &probe, .write = LogProbe.accept, .format = .text, .module = "app", .min_level = .warn } };
+    var l = otp.log.Logger.initOptions(a, std.testing.io, .info, .capture, .{ .format = .json, .handlers = &handlers });
+    defer l.deinit();
+    l.enableRing(1);
+    l.debug("hidden", .{});
+    l.scoped("app", .info, &.{}, "low", .{});
+    l.scoped("other", .warn, &.{}, "different", .{});
+    l.scoped("app", .err, &.{ .{ .key = "Access_Token", .value = "sentinel" }, .{ .key = "custom", .value = "sentinel", .sensitive = true }, .{ .key = "note", .value = "a\nb" } }, "quoted \"x\"\n", .{});
+    try std.testing.expectEqual(1, probe.calls);
+    try std.testing.expectEqual(3, l.stats().handler_errors);
+    try std.testing.expectEqual(3, std.mem.countScalar(u8, l.capture.items, '\n'));
+    try std.testing.expect(std.mem.indexOf(u8, l.capture.items, "sentinel") == null);
+    const line = l.ring.items[0].line;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("quoted \"x\"\n", parsed.value.object.get("message").?.string);
+    try std.testing.expectEqualStrings("[REDACTED]", parsed.value.object.get("fields").?.array.items[0].object.get("value").?.string);
+}
+test "log: bounded records, ring growth after wrap and limited snapshot cleanup" {
+    const a = std.testing.allocator;
+    var l = otp.log.Logger.initOptions(a, std.testing.io, .debug, .capture, .{ .capture_limit = 9 });
+    defer l.deinit();
+    l.enableRing(2);
+    l.info("1", .{});
+    l.info("2", .{});
+    l.info("3", .{});
+    l.enableRing(4);
+    l.warn("4", .{});
+    l.err("{s}", .{&@as([2049]u8, @splat('x'))});
+    l.err("{s}", .{&[_]u8{255}});
+    try std.testing.expectEqual(5, l.stats().dropped);
+    try std.testing.expectEqualStrings("[info] 1\n", l.capture.items);
+    const entries = try l.snapshot(a, .debug, 2);
+    defer a.free(entries);
+    defer for (entries) |e| a.free(e.line);
+    try std.testing.expectEqualStrings("[info] 3", entries[0].line);
+    try std.testing.expectEqualStrings("[warn] 4", entries[1].line);
+}
+test "log: rotation at exact capacity, oversized record and existing path refusal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var file = otp.log.RotatingFile{ .dir = tmp.dir, .name = "active", .backup = "old", .max_bytes = 18 };
+    defer file.close(io);
+    var h = file.handler();
+    h.format = .text;
+    var l = otp.log.Logger.initOptions(a, io, .info, .none, .{ .handlers = &.{h} });
+    defer l.deinit();
+    for (1..6) |i| l.info("{d}", .{i});
+    l.info("too long to fit", .{});
+    file.close(io);
+    l.info("6", .{});
+    try std.testing.expectEqual(2, l.stats().handler_errors);
+    const active = try tmp.dir.readFileAlloc(io, "active", a, .limited(18));
+    defer a.free(active);
+    const old = try tmp.dir.readFileAlloc(io, "old", a, .limited(19));
+    defer a.free(old);
+    try std.testing.expectEqualStrings("[info] 5\n", active);
+    try std.testing.expectEqualStrings("[info] 3\n[info] 4\n", old);
+}
+test "log: supervisor and application crash reports omit exit details" {
+    const a = std.testing.allocator;
+    const n = try Node.init(a, std.testing.io, "reports", .{ .log_sink = .capture, .logging = .{ .format = .json }, .log_level = .err });
+    defer n.deinit();
+    n.log.enableRing(16);
+    const args = Counter.Args{};
+    var child = supervisor.ChildSpec.worker(Counter, &args);
+    child.id = "report-worker";
+    const def = application.App{ .name = "reports", .spec = .{ .children = &.{child} } };
+    try application.start(n, def);
+    const top = application.info(n, def.name).?.top.?;
+    const pid = childPidNow(top, child.id) orelse return error.MissingWorker;
+    n.stop(pid, ExitReason.crash("sentinel"));
+    for (0..500) |_| {
+        if (n.snapshot().restarts > 0) break;
+        sleepMs(2);
+    }
+    n.kill(top);
+    for (0..500) |_| {
+        const lines = try n.log.snapshot(a, .err, 16);
+        defer a.free(lines);
+        defer for (lines) |line| a.free(line.line);
+        var sup = false;
+        var app = false;
+        for (lines) |line| {
+            try std.testing.expect(std.mem.indexOf(u8, line.line, "sentinel") == null);
+            if (std.mem.indexOf(u8, line.line, "\"module\":\"supervisor\"") != null) sup = true;
+            if (std.mem.indexOf(u8, line.line, "\"module\":\"application\"") != null) app = true;
+        }
+        if (sup and app) return;
+        sleepMs(2);
+    }
+    return error.MissingReport;
+}

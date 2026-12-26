@@ -689,6 +689,25 @@ const WorkerBench = struct {
     }
 };
 
+const LoggingBench = struct {
+    logger: *otp.log.Logger,
+    fn filtered(c: *const LoggingBench) anyerror!void {
+        c.logger.debug("filtered", .{});
+    }
+    fn record(c: *const LoggingBench) anyerror!void {
+        c.logger.scoped("bench", .info, &.{.{ .key = "status", .value = "ok" }}, "processed {d}", .{42});
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        var logger = otp.log.Logger.initOptions(a, io, .info, .none, .{ .format = .json });
+        defer logger.deinit();
+        logger.enableRing(64);
+        const ctx = LoggingBench{ .logger = &logger };
+        try bench.run("log.filtered", &ctx, filtered, 1);
+        try bench.run("log.json_ring", &ctx, record, 1);
+        if (logger.ring.items.len != 64 or logger.stats().dropped != 0) return error.MissingRecord;
+    }
+};
+
 const EventBench = struct {
     const Manager = otp.gen_event.Manager(u32);
     const Handler = struct {
@@ -801,6 +820,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);

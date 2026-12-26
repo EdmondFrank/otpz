@@ -135,6 +135,16 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Logging and crash reports
+
+An atomic level check precedes formatting. The logger mutex serializes use of
+lazy scratch space, observer retention, capture and handler calls. Redaction
+precedes both encoders. Handler failures increment a counter without stopping
+later handlers. Supervisor reports identify the child and supervisor and note
+restart-limit escalation. Application reports identify a failed top supervisor
+and application. Reports use reason categories, not raw exit messages, process
+state or mailbox contents. These are diagnostic events, not durable crash dumps.
+
 ## Runtime model
 
 - **Cooperative fiber scheduler**: each `Node` owns one scheduler OS thread and
