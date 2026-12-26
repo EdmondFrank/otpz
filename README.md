@@ -622,6 +622,26 @@ already delayed messages intact. Calls and control traffic are not intercepted.
 
 Run `zig build bench -- --faults` for injection and link recovery measurements.
 
+### Seeded lifecycle and EDF checks
+
+`zig build test` includes short scenarios. The extended targets rerun even
+when cached, using the Zig test allocator for leak detection:
+
+```sh
+zig build soak -Dscenario-seed=700 -Dsoak-rounds=20 -Dsoak-steps=512
+zig build fuzz-edf -Dscenario-seed=700 -Dedf-cases=16384
+```
+
+Defaults: seed 42, eight independent two-node rounds of 256 actions each,
+and 4,096 generated EDF cases. Each round increments the seed modulo 2⁶⁴.
+On a returned lifecycle error, use the printed single-round command to
+replay the action stream; the last 32 actions include the failing step.
+The seed controls operations, not TCP timing, thread ordering or node IDs.
+
+The EDF target generates valid frames and compares owned, borrowed and tree
+results. It also checks independently encoded integer frames. This is
+property-based testing, not coverage-guided fuzzing of arbitrary bytes.
+
 ## Benchmarks
 
 ```
@@ -917,8 +937,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 - **v0.6.0 implemented:** diagnostics and observability.
 - **v0.7.0 implemented:** typed migration, safe purge, local release plans,
   mixed-version service tests and host loader leases.
-- **v0.8.0 in progress:** multi-node fixtures, manual scheduler time and fault
-  injection; seeded lifecycle, fuzz and soak testing next.
+- **v0.8.0 implemented:** multi-node fixtures, manual scheduler time, fault
+  injection, seeded lifecycle tests, generated EDF checks and soak runs.
 - **v0.9.0–v1.0.0:**
   ecosystem tools, performance tuning and API/wire stabilization.
 

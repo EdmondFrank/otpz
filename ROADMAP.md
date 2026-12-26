@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.8.0 — testing & fault injection.** All four v0.7.0 phases
+**Next: v0.9.0 — ecosystem & performance.** All four v0.8.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -375,7 +375,7 @@ unattended election and recovery after coordinator loss.
 
 See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
 
-### v0.8.0 — Testing & fault injection
+### v0.8.0 — Testing & fault injection (complete)
 
 1. [x] Reusable `otp.testing.Cluster` fixtures with ephemeral listeners,
    isolated identities, bounded peer waits and partial-start cleanup.
@@ -383,8 +383,9 @@ See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).
    mailbox and timer assertions, and deadline-preserving selective receive.
 3. [x] Inject bounded send/cast delays and drops, bidirectional peer partitions,
    actor crashes and supervisor-driven restarts.
-4. [ ] Seeded lifecycle tests, decoder fuzzing and leak-checked soak runs.
-   Record seeds and event sequences for reproduction.
+4. [x] Seeded lifecycle tests, generated valid EDF decoder inputs and
+   leak-checked soak runs. Report replay commands and recent lifecycle events.
+   Coverage is generative, not arbitrary-byte or coverage-guided fuzzing.
 
 ### v0.9.0 — Ecosystem & performance
 

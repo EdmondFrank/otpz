@@ -8655,3 +8655,23 @@ test "faults: restart observes supervisor policy and never transfers delayed wor
     try std.testing.expect(!n.isAlive(temp));
     try std.testing.expect(childPidNow(sup, "once") == null);
 }
+
+test "seeded lifecycle: actor model, fault recovery and resource balance" {
+    for ([_]u64{ 0, 42, std.math.maxInt(u64) }) |seed| try @import("scenarios.zig").lifecycle(seed, 48);
+}
+
+test "seeded EDF: generated typed, borrowed and tree round trips" {
+    try @import("scenarios.zig").codec(42, 128);
+}
+
+test "dist: cancel idle accept on immediate and repeated listener teardown" {
+    const labels = [_][]const u8{ "first", "second" };
+    for (0..16) |i| {
+        var cluster = try otp.testing.Cluster.init(std.testing.allocator, std.testing.io, &labels);
+        defer cluster.deinit();
+        if (i % 2 == 0) {
+            try cluster.connect(0, 1);
+            try cluster.disconnect(0, 1);
+        }
+    }
+}

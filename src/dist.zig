@@ -155,7 +155,7 @@ pub const Manager = struct {
     node: *Node,
     enabled: bool = false,
     server: ?net.Server = null,
-    accept_thread: ?std.Thread = null,
+    accept_task: ?std.Io.Future(void) = null,
     accept_running: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init, // guards peer publication, admission and shutdown
     peers: std.AutoHashMapUnmanaged(u32, *Peer) = .empty,
@@ -204,7 +204,7 @@ pub const Manager = struct {
         errdefer self.server.?.deinit(node.io);
         self.enabled = true;
         self.accept_running.store(true, .release);
-        self.accept_thread = try std.Thread.spawn(.{ .allocator = node.alloc, .stack_size = thread_stack_bytes }, acceptLoop, .{self});
+        self.accept_task = try node.io.concurrent(acceptLoop, .{self});
     }
 
     // Wake blocked writers and indefinite remote calls before waiting for
@@ -225,18 +225,12 @@ pub const Manager = struct {
         self.beginShutdown();
         if (self.maintenance) |t| t.join();
         self.accept_running.store(false, .release);
-        // On Linux, closing a listening socket does not unblock a thread stuck
-        // in accept(), so wake the accept loop with a throwaway connection.
-        var wake: ?net.Stream = null;
-        if (self.server) |*srv| {
-            const addr = wakeAddress(srv.socket.address);
-            wake = addr.connect(io, .{ .mode = .stream }) catch null;
+        // Cancellation interrupts accept even when no local port is available
+        // for a wake-up connection. Join before releasing the listener.
+        if (self.accept_task) |*task| {
+            task.cancel(io);
+            self.accept_task = null;
         }
-        if (self.accept_thread) |t| {
-            t.join();
-            self.accept_thread = null;
-        }
-        if (wake) |s| s.close(io);
         if (self.server) |*srv| {
             srv.deinit(io);
             self.server = null;
@@ -830,21 +824,6 @@ pub const Manager = struct {
         }
     }
 };
-
-/// Replace a wildcard bind address (0.0.0.0 / ::) with loopback so the
-/// manager can connect to its own listener to wake the accept loop.
-fn wakeAddress(addr: net.IpAddress) net.IpAddress {
-    return switch (addr) {
-        .ip4 => |a| if (std.mem.allEqual(u8, &a.bytes, 0))
-            .{ .ip4 = net.Ip4Address.loopback(a.port) }
-        else
-            addr,
-        .ip6 => |a| if (std.mem.allEqual(u8, &a.bytes, 0))
-            .{ .ip6 = net.Ip6Address.loopback(a.port) }
-        else
-            addr,
-    };
-}
 
 fn schedule(node: *Node, retry: *Retry) void {
     var noise: [4]u8 = undefined;

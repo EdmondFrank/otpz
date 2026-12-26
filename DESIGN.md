@@ -135,6 +135,23 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Seeded test model and teardown
+
+`src/scenarios.zig` drives a two-node fixture with a seeded action stream
+and compares the actor with a scalar counter after every operation. Local
+casts, delayed and dropped delivery, cancellation, crash and replacement,
+link isolation, timed-out requests and remote updates share the same oracle.
+A synchronous read orders prior work. At each boundary the driver checks
+pending calls, timers, fault budgets, delayed work and mailbox depth; final
+spawn and exit counts must balance. The ring of recent action names and
+amounts contains no node credentials. Returned errors print replay details;
+panics and forced termination do not run Zig `errdefer` handlers.
+
+The listener uses a cancellable `std.Io` task. Shutdown stops admission,
+cancels and joins the accept task, then closes the listener. This avoids
+needing a spare local TCP port to wake a blocking accept during teardown.
+The I/O backend must support concurrent operations and accept cancellation.
+
 ## Test fault boundaries
 
 Only the local test driver can arm faults; no management frame or remote

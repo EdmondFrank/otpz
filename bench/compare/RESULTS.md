@@ -510,3 +510,29 @@ alongside liveness removed that observed gap. Seven final alternating runs
 against a fresh `b7693f4` build gave 36.13M → 36.47M messages/s for 3M-message
 local ping and 4,015.2 → 4,037.7 ns for clock arm/expire (+0.6%). These small
 differences are within the observed run-to-run variation.
+
+## v0.8.0 Phase 4 — seeded checks and listener teardown
+
+macOS arm64, Zig 0.17.0. Debug test allocator, seed 700: 20 × 512 lifecycle
+actions (8 s) and 16,384 generated EDF cases (8 s), no reported allocator
+leaks. Replay check in a disposable copy: an intentional failure at step 39
+with seed 704 produced identical replay commands and 32-action histories twice.
+Generated cases exercise valid inputs, not arbitrary-byte fuzzing.
+
+An initial uncapped comparison stalled in baseline listener teardown. A
+process sample showed `Manager.deinit` joining a blocked `accept`; repeated
+runs also produced `AddressUnavailable`. Cancellation now replaces the
+throwaway wake connection. TCP churn benchmarks cap warmup and measurement
+at 256 iterations each. Five alternating ReleaseFast runs against `6de29bf`
+using the same capped benchmark source on both sides, medians:
+
+| Operation | Baseline | Phase 4 |
+| --- | ---: | ---: |
+| Pair lifecycle | 348.02 µs | 239.50 µs |
+| Link probe | 25.5 ns | 25.8 ns |
+| Drop cast | 1,876.2 ns | 1,918.5 ns |
+| Delay cast and tick | 3,969.4 ns | 4,006.1 ns |
+| Partition and heal | 138.55 µs | 131.70 µs |
+
+All capped comparisons completed. These short loopback samples do not
+establish tail latency or guarantee port availability under sustained churn.

@@ -1034,7 +1034,10 @@ const FaultBench = struct {
         const view = try otp.testing.snapshot(n, c.pid);
         if (view.delayed != 0 or view.now_ms.? != budget - view.fault_remaining or try SinkSrv.call(n, c.pid, .count, 2000) != view.now_ms.?) return error.MissingDelivery;
         try cluster.connect(0, 1);
-        try bench.run("faults.partition_heal", &cluster, partition, 1);
+        // Bound TCP churn so repeated comparisons leave ephemeral ports available.
+        var network = bench.*;
+        network.max_iters = @min(network.max_iters, 256);
+        try network.run("faults.partition_heal", &cluster, partition, 1);
     }
 };
 
@@ -1086,7 +1089,10 @@ const HarnessBench = struct {
     }
     fn run(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
         const ctx = HarnessBench{ .alloc = alloc, .io = io };
-        try bench.run("harness.pair.lifecycle", &ctx, cycle, 1);
+        // Bound TCP churn so repeated comparisons leave ephemeral ports available.
+        var network = bench.*;
+        network.max_iters = @min(network.max_iters, 256);
+        try network.run("harness.pair.lifecycle", &ctx, cycle, 1);
         var fixture = try otp.testing.Cluster.init(alloc, io, &.{ "a", "b" });
         defer fixture.deinit();
         try fixture.connect(0, 1);

@@ -159,6 +159,7 @@ pub const Snapshot = struct {
     next_ms: ?u64 = null,
     timers: usize = 0,
     sends: usize = 0,
+    pending_calls: usize = 0,
     delayed: usize = 0,
     fault_remaining: u32 = 0,
     mailbox: ?u32 = null,
@@ -182,6 +183,7 @@ pub fn snapshot(n: *Node, pid: ?Pid) !Snapshot {
         fn run(node: *Node, raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var view = Snapshot{ .timers = node.timers.items.len, .sends = node.send_timers.count() };
+            view.pending_calls = node.pending.count();
             view.delayed = node.delayed_count;
             if (node.message_fault) |rule| view.fault_remaining = rule.remaining;
             if (self.target) |id| {

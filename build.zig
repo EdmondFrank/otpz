@@ -24,6 +24,30 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_tests.step);
 
+    // Longer seeded runs use the Zig test runner's allocation leak checks.
+    const stress_options = b.addOptions();
+    stress_options.addOption(u64, "seed", b.option(u64, "scenario-seed", "Lifecycle and EDF generation seed") orelse 42);
+    stress_options.addOption(u32, "steps", b.option(u32, "soak-steps", "Actor operations per fixture") orelse 256);
+    stress_options.addOption(u32, "rounds", b.option(u32, "soak-rounds", "Independent fixture lifecycles") orelse 8);
+    stress_options.addOption(u32, "cases", b.option(u32, "edf-cases", "Generated EDF values") orelse 4096);
+    for ([_][]const u8{ "soak", "fuzz-edf" }) |name| {
+        const soak = std.mem.eql(u8, name, "soak");
+        const stress = b.createModule(.{
+            .root_source_file = b.path("src/stress.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        stress.addImport("otpz", otpz_mod);
+        stress.addOptions("scenario", stress_options);
+        const runner = b.addRunArtifact(b.addTest(.{
+            .root_module = stress,
+            .filters = if (soak) &.{"lifecycle"} else &.{"EDF"},
+        }));
+        runner.has_side_effects = true;
+        b.step(name, if (soak) "Run seeded multi-node lifecycle soak" else "Run seeded EDF round-trip fuzz checks").dependOn(&runner.step);
+    }
+
     // Demo executable.
     const demo_mod = b.createModule(.{
         .root_source_file = b.path("examples/demo.zig"),
