@@ -638,6 +638,57 @@ fn tableBench(bench: *const Bench, alloc: Allocator, io: std.Io) !void {
     try bench.run("term.replace_pair", &terms, TermBench.replace, 1);
 }
 
+const WorkerBench = struct {
+    const Gate = struct { io: std.Io, started: std.Io.Event = .unset, go: std.Io.Event = .unset };
+    const Impl = struct {
+        pub const State = u64;
+        pub const Task = ?*Gate;
+        pub const Result = u64;
+        pub fn init(_: Allocator) !State {
+            return 0;
+        }
+        pub fn run(s: *State, task: Task) !Result {
+            if (task) |g| {
+                g.started.set(g.io);
+                g.go.waitUncancelable(g.io);
+            }
+            s.* += 1;
+            return s.*;
+        }
+    };
+    const Pool = otp.worker_pool.Pool(Impl);
+    pool: *Pool,
+    fn roundtrip(c: *const WorkerBench) anyerror!void {
+        var ticket = try c.pool.submit(null, 0);
+        _ = try ticket.collect();
+    }
+    fn reject(c: *const WorkerBench) anyerror!void {
+        if (c.pool.submit(null, 0)) |ticket| {
+            var t = ticket;
+            t.deinit();
+            return error.UnexpectedAdmission;
+        } else |err| if (err != error.Overloaded) return err;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        var gate = Gate{ .io = io };
+        const p = try Pool.init(a, io, .{ .workers = 1, .queue_capacity = 256 });
+        defer p.deinit();
+        const c = WorkerBench{ .pool = p };
+        try bench.run("worker_pool.roundtrip", &c, roundtrip, 1);
+        var blocker = try p.submit(&gate, 0);
+        defer blocker.deinit();
+        defer gate.go.set(io);
+        gate.started.waitUncancelable(io);
+        for (0..256) |_| {
+            var queued = try p.submit(null, 0);
+            queued.deinit();
+        }
+        try bench.run("worker_pool.reject_full", &c, reject, 1);
+        p.close();
+        if (p.stats().cancelled != 256) return error.UnexpectedAdmission;
+    }
+};
+
 const EventBench = struct {
     const Manager = otp.gen_event.Manager(u32);
     const Handler = struct {
@@ -749,6 +800,7 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.next();
     if (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--pool")) return WorkerBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--events")) return EventBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--tables")) return tableBench(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--cluster")) return clusterBench(&bench, alloc, io);

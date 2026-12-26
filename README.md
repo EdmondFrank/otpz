@@ -206,6 +206,39 @@ owner exit removes the handler. Ordinary handlers are removed on error. All
 callbacks share the manager fiber: do not block or synchronously call it from
 a callback. Run `zig build bench -- --events` for dispatch benchmarks.
 
+## Bounded worker pools (v0.5.0 Phase 5)
+
+`otp.worker_pool.Pool(Impl)` runs blocking jobs on fixed OS threads, separate
+from the cooperative scheduler. Define `Task`, `Result`, `State`, `init(alloc)
+!State`, `run(*State, Task) !Result` and optionally `deinit(*State, alloc)`.
+Use a thread-safe allocator and I/O backend. Example from an external thread:
+
+```zig
+const Pool = otp.worker_pool.Pool(Worker);
+const workers = try Pool.init(alloc, io, .{ .workers = 4, .queue_capacity = 32 });
+defer workers.deinit();
+var ticket = try workers.submit(task, 1000);
+defer ticket.deinit();
+const result = try ticket.collect();
+```
+
+Admission never waits for capacity. `error.Overloaded` means all worker and
+queue slots are reserved. Zero queue capacity allows only worker slots.
+Deadlines start at submission (milliseconds, zero disables). Expired queued
+jobs are skipped; running callbacks cannot be interrupted. A timeout is not
+cancellation. `collect` consumes a ticket except for `error.WouldBlock` from
+a process fiber; use `ready()` before collecting there. Never copy tickets.
+`ticket.deinit()` abandons the result, not the job. Tasks and results are
+shallow copies: use self-contained values or externally managed memory that
+outlives execution, even after timeout. Never return pointers into worker state.
+
+A returned error fails that job without replay. The worker resets its state
+within a shared lifetime budget (`max_restarts`, default 3). Failed resets or
+exhaustion retire the worker. The last retirement fails pending work with
+`error.NoWorkers`. `stats()` reports occupancy, outcomes and restart attempts.
+`close()` rejects new submissions and cancels queued jobs. Quiesce users and
+release tickets before `deinit()` joins workers from an external thread.
+
 ## Distributed nodes
 
 Node names embed the listen address (`name@host:port`, id = 32-bit hash of the
@@ -572,8 +605,8 @@ operations and typed RPC. See the [phase benchmarks](bench/compare/RESULTS.md).
 
 - **v0.4.0 implemented:** discovery, distributed names, process groups and
   explicit distributed application placement.
-- **v0.5.0 in progress:** typed sets, persistent terms, registry metadata and
-  supervised event handlers implemented. Next: bounded worker pools.
+- **v0.5.0 implemented:** typed sets, persistent terms, registry metadata,
+  supervised event handlers and bounded worker pools.
 - **v0.6.0:** diagnostics and observability.
 - **v0.7.0–v1.0.0:** release upgrades and rollback, reusable fault testing,
   ecosystem tools, performance tuning and API/wire stabilization.

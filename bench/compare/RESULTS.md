@@ -1,5 +1,14 @@
 # Cross-runtime benchmark: otpz vs Go Ergo vs Elixir/OTP 28
 
+## v0.5.0 bounded worker pool (otpz only)
+
+`zig build bench -- --pool`, ReleaseFast, Zig 0.17.0, macOS arm64. Three-run
+medians: **2.04 µs** to submit and collect a trivial job on one worker;
+**2.9 ns** to reject a submission while the worker is gated and 256 untimed
+jobs fill the queue. The latter measures the uncontended rejection path,
+not concurrent producer throughput. Four-handler dispatch remained at 3.79 µs.
+Local ping medians were 41.78M → 39.01M/s, with a noisy 11.13M/s first run.
+
 ## v0.5.0 stateful event handlers (otpz only)
 
 `zig build bench -- --events`, Zig 0.17.0 ReleaseFast, macOS arm64, median of

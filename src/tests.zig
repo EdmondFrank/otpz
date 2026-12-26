@@ -7169,3 +7169,230 @@ test "gen_event: catalog validation, local-only changes, zero-size state and man
     try std.testing.expect(runtime.waitDead(n, pid, 1000));
     try std.testing.expectEqual(2, try NoticeSrv.call(n, owner, {}, 1000));
 }
+
+const PoolFixture = struct {
+    pub const Task = union(enum) { add: u32, fail, block: *Gate, block_fail: *Gate };
+    pub const State = u32;
+    pub const Result = u32;
+    const Gate = struct {
+        started: std.Io.Event = .unset,
+        go: std.Io.Event = .unset,
+        fn wait(g: *Gate) !void {
+            try g.started.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } });
+        }
+        fn open(g: *Gate) void {
+            g.go.set(std.testing.io);
+        }
+    };
+    pub fn init(_: std.mem.Allocator) !State {
+        return 0;
+    }
+    pub fn run(s: *State, task: Task) !Result {
+        switch (task) {
+            .add => |value| s.* += value,
+            .fail => return error.WorkerFailed,
+            .block, .block_fail => |gate| {
+                gate.started.set(std.testing.io);
+                gate.go.waitUncancelable(std.testing.io);
+                if (task == .block_fail) return error.WorkerFailed;
+            },
+        }
+        return s.*;
+    }
+};
+const TestWorkers = otp.worker_pool.Pool(PoolFixture);
+
+test "worker_pool: bounded FIFO, overload and zero capacity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.InvalidOptions, TestWorkers.init(a, io, .{ .workers = 0, .queue_capacity = 1 }));
+    try std.testing.expectError(error.InvalidOptions, TestWorkers.init(a, io, .{ .workers = 1, .queue_capacity = std.math.maxInt(usize) }));
+    for ([_]usize{ 0, 2 }) |capacity| {
+        var gate = PoolFixture.Gate{};
+        const p = try TestWorkers.init(a, io, .{ .workers = 1, .queue_capacity = capacity });
+        defer p.deinit();
+        defer gate.open();
+        var running = try p.submit(.{ .block = &gate }, 0);
+        defer running.deinit();
+        try gate.wait();
+        try std.testing.expect(!running.ready());
+        var jobs: [2]TestWorkers.Ticket = undefined;
+        var submitted: usize = 0;
+        defer for (jobs[0..submitted]) |*job| job.deinit();
+        for (0..capacity) |i| {
+            jobs[i] = try p.submit(.{ .add = @intCast(i + 1) }, 0);
+            submitted += 1;
+        }
+        try std.testing.expectError(error.Overloaded, p.submit(.fail, 0));
+        try std.testing.expectEqual(capacity, p.stats().queued);
+        try std.testing.expectEqual(1, p.stats().rejected);
+        gate.open();
+        try std.testing.expectEqual(0, try running.collect());
+        try std.testing.expectError(error.AlreadyCollected, running.collect());
+        if (capacity == 2) {
+            try std.testing.expectEqual(3, try jobs[1].collect());
+            try std.testing.expectEqual(1, try jobs[0].collect());
+        }
+    }
+}
+
+test "worker_pool: expired jobs do not run, running timeout keeps capacity until return" {
+    var gate = PoolFixture.Gate{};
+    const p = try TestWorkers.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 1 });
+    defer p.deinit();
+    defer gate.open();
+    var running = try p.submit(.{ .block = &gate }, 100);
+    defer running.deinit();
+    try gate.wait();
+    var expired = try p.submit(.{ .add = 100 }, 15);
+    defer expired.deinit();
+    try std.testing.expectError(error.Timeout, expired.collect());
+    var next = try p.submit(.{ .add = 1 }, 0);
+    defer next.deinit();
+    try std.testing.expectError(error.Timeout, running.collect());
+    try std.testing.expectEqual(1, p.stats().running);
+    try std.testing.expectError(error.Overloaded, p.submit(.fail, 0));
+    gate.open();
+    try std.testing.expectEqual(1, try next.collect());
+    try std.testing.expectEqual(2, p.stats().expired);
+}
+
+test "worker_pool: error resets state, budget exhaustion cancels backlog without replay" {
+    var gate = PoolFixture.Gate{};
+    const p = try TestWorkers.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 1, .max_restarts = 1 });
+    defer p.deinit();
+    defer gate.open();
+    var initial = try p.submit(.{ .add = 8 }, 0);
+    try std.testing.expectEqual(8, try initial.collect());
+    var failed = try p.submit(.fail, 0);
+    try std.testing.expectError(error.WorkerFailed, failed.collect());
+    var fresh = try p.submit(.{ .add = 1 }, 0);
+    try std.testing.expectEqual(1, try fresh.collect());
+    var fatal = try p.submit(.{ .block_fail = &gate }, 0);
+    defer fatal.deinit();
+    try gate.wait();
+    var pending = try p.submit(.{ .add = 10 }, 0);
+    defer pending.deinit();
+    gate.open();
+    try std.testing.expectError(error.WorkerFailed, fatal.collect());
+    try std.testing.expectError(error.NoWorkers, pending.collect());
+    try std.testing.expectError(error.NoWorkers, p.submit(.fail, 0));
+    try std.testing.expectEqual(1, p.stats().restarts);
+    try std.testing.expectEqual(2, p.stats().failed);
+    try std.testing.expectEqual(1, p.stats().cancelled);
+}
+
+test "worker_pool: two blocked workers, abandoned tickets and concurrent close" {
+    var left = PoolFixture.Gate{};
+    var right = PoolFixture.Gate{};
+    const p = try TestWorkers.init(std.testing.allocator, std.testing.io, .{ .workers = 2, .queue_capacity = 2 });
+    defer p.deinit();
+    defer left.open();
+    defer right.open();
+    var one = try p.submit(.{ .block = &left }, 0);
+    defer one.deinit();
+    var two = try p.submit(.{ .block = &right }, 0);
+    defer two.deinit();
+    try left.wait();
+    try right.wait();
+    try std.testing.expectEqual(2, p.stats().running);
+    var discard = try p.submit(.fail, 0);
+    discard.deinit();
+    discard.deinit();
+    var pending = try p.submit(.fail, 0);
+    defer pending.deinit();
+    p.close();
+    p.close();
+    try std.testing.expectError(error.Closed, pending.collect());
+    try std.testing.expectError(error.Closed, p.submit(.fail, 0));
+    try std.testing.expectEqual(2, p.stats().cancelled);
+    left.open();
+    right.open();
+    try std.testing.expectEqual(0, try one.collect());
+    try std.testing.expectEqual(0, try two.collect());
+}
+
+test "worker_pool: admission reclaims expired backlog without collection" {
+    var gate = PoolFixture.Gate{};
+    const p = try TestWorkers.init(std.testing.allocator, std.testing.io, .{ .workers = 1, .queue_capacity = 2 });
+    defer p.deinit();
+    defer gate.open();
+    var blocked = try p.submit(.{ .block = &gate }, 0);
+    defer blocked.deinit();
+    try gate.wait();
+    var first = try p.submit(.{ .add = 1 }, 0);
+    defer first.deinit();
+    var stale = try p.submit(.{ .add = 100 }, 10);
+    defer stale.deinit();
+    sleepMs(30);
+    var last = try p.submit(.{ .add = 2 }, 0);
+    defer last.deinit();
+    try std.testing.expectError(error.Timeout, stale.collect());
+    gate.open();
+    try std.testing.expectEqual(3, try last.collect());
+    try std.testing.expectEqual(1, try first.collect());
+}
+
+test "worker_pool: partial initialization and failed restart release state" {
+    const F = struct {
+        pub const State = []u8;
+        pub const Task = void;
+        pub const Result = u32;
+        var attempts = std.atomic.Value(u32).init(0);
+        pub fn init(a: std.mem.Allocator) !State {
+            if (attempts.fetchAdd(1, .monotonic) > 0) return error.InitFailed;
+            return a.alloc(u8, 8);
+        }
+        pub fn deinit(s: *State, a: std.mem.Allocator) void {
+            a.free(s.*);
+        }
+        pub fn run(_: *State, _: void) !Result {
+            return error.Failed;
+        }
+    };
+    const P = otp.worker_pool.Pool(F);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    F.attempts.store(0, .release);
+    try std.testing.expectError(error.InitFailed, P.init(a, io, .{ .workers = 2, .queue_capacity = 1 }));
+    F.attempts.store(0, .release);
+    const p = try P.init(a, io, .{ .workers = 1, .queue_capacity = 1 });
+    defer p.deinit();
+    var job = try p.submit({}, 0);
+    try std.testing.expectError(error.Failed, job.collect());
+    for (0..500) |_| {
+        if (p.stats().live == 0) break;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(0, p.stats().live);
+    try std.testing.expectError(error.NoWorkers, p.submit({}, 0));
+}
+
+test "worker_pool: process fibers never block on pending tickets" {
+    const Probe = struct {
+        pub const Args = *TestWorkers.Ticket;
+        pub const State = Args;
+        pub const Reply = bool;
+        pub fn init(_: std.mem.Allocator, args: Args) !State {
+            return args;
+        }
+        pub fn handle_call(state: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: void) !gen_server.CallAction(bool) {
+            if (state.*.collect()) |_| return error.UnexpectedCompletion else |err| return .{ .reply = err == error.WouldBlock };
+        }
+    };
+    const a = std.testing.allocator;
+    var gate = PoolFixture.Gate{};
+    const p = try TestWorkers.init(a, std.testing.io, .{ .workers = 1, .queue_capacity = 0 });
+    defer p.deinit();
+    var t = try p.submit(.{ .block = &gate }, 0);
+    defer t.deinit();
+    defer gate.open();
+    try gate.wait();
+    const n = try makeTestNode(a, "pool-fiber");
+    defer n.deinit();
+    const S = gen_server.Server(Probe);
+    const pid = try S.start(n, &t, .{});
+    try std.testing.expect(try S.call(n, pid, {}, 1000));
+    gate.open();
+    try std.testing.expectEqual(0, try t.collect());
+}

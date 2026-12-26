@@ -1,6 +1,6 @@
 # otpz Roadmap
 
-**In progress: v0.5.0 — shared storage & standard behaviours.** The four v0.3.0 phases
+**Next: v0.6.0 — observability & diagnostics.** The four v0.3.0 phases
 are implemented. See the [phase benchmarks](bench/compare/RESULTS.md) for
 verification scope. Milestone completion does not imply a published release.
 
@@ -336,7 +336,7 @@ unattended election and recovery after coordinator loss.
 
 ## Follow-on milestones
 
-### v0.5.0 — Shared storage & standard behaviours
+### v0.5.0 — Shared storage & standard behaviours (complete)
 
 - **Phase 1 (complete):** [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)-inspired
   typed sets, access permissions, atomic updates, ownership transfer and exit
@@ -347,7 +347,8 @@ unattended election and recovery after coordinator loss.
   name reuse, watcher cleanup and concurrent lookup tests.
 - **Phase 4 (complete):** [gen_event](https://www.erlang.org/doc/apps/stdlib/gen_event.html)-inspired
   ordered dispatch, supervised recovery, owner monitoring and pub/sub integration.
-- **Phase 5 (next):** bounded worker pools, overload and backpressure tests.
+- **Phase 5 (complete):** bounded FIFO admission, worker state recovery,
+  deadline and overload tests. See `zig build bench -- --pool`.
 
 ### v0.6.0 — Observability & diagnostics
 

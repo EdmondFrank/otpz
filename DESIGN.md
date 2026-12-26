@@ -77,6 +77,19 @@ After coordinator loss, fence all possible owners before configuring a new
 coordinator and restarting agents. No quorum, durable journal or automatic
 split-brain recovery is provided.
 
+## Blocking worker pool
+
+`worker_pool.zig` is independent of the runtime object allocator in `pool.zig`.
+A mutex protects admission, FIFO order, terminal results and counters. Running
+plus queued jobs cannot exceed the live worker count plus queue capacity at
+admission. Worker retirement may temporarily reduce capacity below that load.
+A ticket and the pool each own one job reference. Completing or abandoning a
+ticket cannot free storage still used by a worker. Completed tickets retained
+by the caller are outside the queue bound. Saturation checks compact expired
+jobs only when the earliest known deadline has passed. No callback runs under
+the queue mutex. Supervision resets state on returned errors, not panics or
+hung callbacks. Shutdown waits for running callbacks to return.
+
 ## Stateful event dispatch
 
 `gen_event.Manager(E)` runs as a typed `gen_server`. Its borrowed catalog holds
