@@ -768,6 +768,48 @@ const ModuleBench = struct {
     }
 };
 
+const ReleaseBench = struct {
+    node: *Node,
+    steps: []const otp.release.Step,
+
+    fn preview(c: *const ReleaseBench) anyerror!void {
+        const indices = try otp.release.plan(c.node.alloc, c.steps, .upgrade);
+        defer c.node.alloc.free(indices);
+        if (!std.mem.eql(usize, indices, &.{ 1, 0 })) return error.BadOrder;
+    }
+    fn cycle(c: *const ReleaseBench) anyerror!void {
+        try otp.release.apply(c.node, c.steps, .upgrade);
+        try otp.release.apply(c.node, c.steps, .downgrade);
+    }
+    fn rollback(c: *const ReleaseBench) anyerror!void {
+        otp.release.apply(c.node, c.steps, .upgrade) catch |err| {
+            if (err == error.Refused) return;
+            return err;
+        };
+        return error.UnexpectedCommit;
+    }
+    fn run(bench: *const Bench, a: Allocator, io: std.Io) !void {
+        const n = try Node.init(a, io, "release-bench", .{ .log_sink = .none });
+        defer n.deinit();
+        const S = UpgradeBench.Server;
+        const M = UpgradeBench.Machine;
+        const db = try S.start(n, {}, .{});
+        const api = try M.start(n, {}, .{});
+        _ = try S.call(n, db, .count, 2000);
+        _ = try M.call(n, api, .count, 2000);
+        var steps = [_]otp.release.Step{
+            .{ .app = .{ .name = "api", .deps = &.{"db"} }, .targets = &.{api}, .from = 1, .to = 7 },
+            .{ .app = .{ .name = "db" }, .targets = &.{db}, .from = 1, .to = 3 },
+        };
+        const c = ReleaseBench{ .node = n, .steps = &steps };
+        try bench.run("release.plan", &c, preview, 1);
+        try bench.run("release.roundtrip", &c, cycle, 1);
+        steps[0].upgrade_extra = "reject";
+        try bench.run("release.rollback", &c, rollback, 1);
+        if (try S.call(n, db, .count, 2000) != 0 or try M.call(n, api, .count, 2000) != 1) return error.BadState;
+    }
+};
+
 const UpgradeBench = struct {
     node: *Node,
     ids: []const Pid,
@@ -1009,6 +1051,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--dumps")) return DumpBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--trace")) return TraceBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--upgrade")) return UpgradeBench.run(&bench, alloc, io);
+        if (std.mem.eql(u8, arg, "--release")) return ReleaseBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--modules")) return ModuleBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--metrics")) return MetricsBench.run(&bench, alloc, io);
         if (std.mem.eql(u8, arg, "--logging")) return LoggingBench.run(&bench, alloc, io);

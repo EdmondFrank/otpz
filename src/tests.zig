@@ -8047,3 +8047,142 @@ test "hotload: concurrent upgrade exclusion, new starts and stale queued changes
     try std.testing.expectEqual(1, try hotload.upgrade(n, "gate"));
     try std.testing.expect(try hotload.softPurge(n, "gate"));
 }
+
+const ReleaseStep = otp.release.Step;
+fn releaseFixture(name: []const u8, ids: []const Pid) ReleaseStep {
+    return .{ .app = .{ .name = name }, .targets = ids, .from = 1, .to = 2 };
+}
+
+fn releasePlanAlloc(a: std.mem.Allocator) !void {
+    var ids: [5]Pid = undefined;
+    for (&ids, 0..) |*pid, i| pid.* = .{ .node = 1, .id = i + 1 };
+    var steps = [_]ReleaseStep{
+        releaseFixture("api", ids[0..1]),  releaseFixture("right", ids[1..2]),
+        releaseFixture("left", ids[2..3]), releaseFixture("db", ids[3..4]),
+        releaseFixture("log", ids[4..]),
+    };
+    steps[0].app.deps = &.{"log"};
+    steps[0].app.included = &.{ "left", "right" };
+    steps[1].app.deps = &.{"db"};
+    steps[2].app.deps = &.{"db"};
+    const up = try otp.release.plan(a, &steps, .upgrade);
+    defer a.free(up);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 3, 2, 1, 0 }, up);
+    const down = try otp.release.plan(a, &steps, .downgrade);
+    defer a.free(down);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4 }, down);
+}
+
+test "release: shared dependencies, included order, exact reverse and allocation unwind" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, releasePlanAlloc, .{});
+}
+
+test "release: reject malformed graphs, ambiguous ownership and oversized plans" {
+    const a = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const plan = otp.release.plan;
+    var ids: [hotload.max_change_targets]Pid = undefined;
+    for (&ids, 0..) |*pid, i| pid.* = .{ .node = 1, .id = i + 1 };
+    var steps = [_]ReleaseStep{ releaseFixture("api", ids[0..1]), releaseFixture("db", ids[1..2]) };
+    try fails(error.InvalidBatch, plan(a, &.{}, .upgrade));
+    steps[0].app.deps = &.{"db"};
+    try fails(error.MissingDependency, plan(a, steps[0..1], .upgrade));
+    steps[1].app.included = &.{"api"};
+    try fails(error.CircularDependency, plan(a, &steps, .downgrade));
+    steps[1].app.included = &.{"missing"};
+    try fails(error.MissingDependency, plan(a, &steps, .upgrade));
+    steps[1].app.included = &.{};
+    steps[0].app.included = &.{ "db", "db" };
+    try fails(error.AlreadyIncluded, plan(a, &steps, .upgrade));
+    steps[0].app.included = &.{};
+    steps[1].app.name = "api";
+    try fails(error.DuplicateApplication, plan(a, &steps, .upgrade));
+    steps[1].app.name = "";
+    try fails(error.InvalidName, plan(a, &steps, .upgrade));
+    steps[1].app.name = "db";
+    steps[1].to = 1;
+    try fails(error.InvalidVersion, plan(a, &steps, .downgrade));
+    steps[1].to = 2;
+    steps[1].targets = &.{};
+    try fails(error.InvalidBatch, plan(a, &steps, .upgrade));
+    steps[1].targets = ids[0..1];
+    try fails(error.DuplicateTarget, plan(a, &steps, .upgrade));
+    steps[1].targets = &ids;
+    try fails(error.InvalidBatch, plan(a, &steps, .upgrade));
+    steps[1].targets = ids[1..];
+    const order = try plan(a, &steps, .upgrade);
+    defer a.free(order);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, order);
+}
+
+const ReleaseProbe = struct {
+    const Log = struct { bytes: [16]u8 = undefined, len: usize = 0 };
+    pub const Args = struct { log: *Log, id: u8 };
+    pub const State = struct { args: Args, version: u64 = 1 };
+    pub const Request = enum { read };
+    pub const Reply = u64;
+    pub fn init(_: std.mem.Allocator, args: Args) !State {
+        return .{ .args = args };
+    }
+    pub fn handle_call(s: *State, _: *gen_server.Context, _: Pid, _: otp.Ref, _: Request) !gen_server.CallAction(Reply) {
+        return .{ .reply = s.version };
+    }
+    pub fn code_change(_: std.mem.Allocator, m: runtime.Migration, old: *const State) !State {
+        if (old.version != m.from) return error.BadSource;
+        // Test-only instrumentation records preparation even on rollback.
+        const log = old.args.log;
+        log.bytes[log.len] = old.args.id;
+        log.len += 1;
+        if (std.mem.eql(u8, m.extra, "reject")) return error.Refused;
+        const expected: []const u8 = if (m.to == 1) "down" else "up";
+        if (!std.mem.eql(u8, m.extra, expected)) return error.BadExtra;
+        return .{ .args = old.args, .version = m.to };
+    }
+};
+
+test "release: prepare in graph order, preflight every app and roll back either direction" {
+    var log = ReleaseProbe.Log{};
+    const n = try makeTestNode(std.testing.allocator, "release-atomic");
+    defer n.deinit();
+    const S = gen_server.Server(ReleaseProbe);
+    const api = try S.start(n, .{ .log = &log, .id = 'a' }, .{ .name = "release-api" });
+    const db = try S.start(n, .{ .log = &log, .id = 'd' }, .{});
+    const replica = try S.start(n, .{ .log = &log, .id = 'r' }, .{});
+    try checkMigrationStatus(n, db, 1, false);
+    try checkMigrationStatus(n, replica, 1, false);
+    try sys.@"suspend"(n, api, 1000);
+    var steps = [_]ReleaseStep{
+        .{ .app = .{ .name = "api", .deps = &.{"db"} }, .targets = &.{api}, .from = 5, .to = 7, .upgrade_extra = "reject", .downgrade_extra = "down" },
+        .{ .app = .{ .name = "db" }, .targets = &.{ db, replica }, .from = 1, .to = 3, .upgrade_extra = "up", .downgrade_extra = "reject" },
+    };
+    const apply = otp.release.apply;
+    try std.testing.expectError(error.VersionMismatch, apply(n, &steps, .upgrade));
+    try std.testing.expectEqual(0, log.len);
+    steps[0].from = 1;
+    try std.testing.expectError(error.Refused, apply(n, &steps, .upgrade));
+    try std.testing.expectEqualStrings("dra", log.bytes[0..log.len]);
+    try checkMigrationStatus(n, api, 1, true);
+    try std.testing.expectEqual(1, try S.call(n, db, .read, 1000));
+    try std.testing.expectEqual(1, try S.call(n, replica, .read, 1000));
+    var pending = try otp.rpc.request(n, n.id, "release-api", ReleaseProbe.Request.read, u64, 3000);
+    defer pending.deinit();
+    steps[0].upgrade_extra = "up";
+    try apply(n, &steps, .upgrade);
+    try std.testing.expectEqualStrings("dradra", log.bytes[0..log.len]);
+    try checkMigrationStatus(n, api, 7, true);
+    try std.testing.expect(!pending.ready());
+    try sys.@"resume"(n, api, 1000);
+    try std.testing.expectEqual(7, try pending.collect(n.alloc));
+    try std.testing.expectError(error.Refused, apply(n, &steps, .downgrade));
+    try std.testing.expectEqualStrings("dradraad", log.bytes[0..log.len]);
+    try std.testing.expectEqual(7, try S.call(n, api, .read, 1000));
+    try std.testing.expectEqual(3, try S.call(n, db, .read, 1000));
+    try checkMigrationStatus(n, replica, 3, false);
+    steps[1].downgrade_extra = "down";
+    try apply(n, &steps, .downgrade);
+    try std.testing.expectEqualStrings("dradraadadr", log.bytes[0..log.len]);
+    for ([_]Pid{ api, db, replica }) |pid| {
+        try checkMigrationStatus(n, pid, 1, false);
+        try std.testing.expectEqual(1, try S.call(n, pid, .read, 1000));
+    }
+}

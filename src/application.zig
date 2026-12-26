@@ -545,49 +545,41 @@ fn validateGraph(node: *Node, ctrl: *Controller, supplied: []const App) !void {
 }
 
 const OrderBuilder = struct {
-    node: *Node,
-    apps: []const App,
-    supplied: *const std.StringHashMapUnmanaged(usize),
+    alloc: Allocator,
     prereq: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
     states: std.StringHashMapUnmanaged(u8) = .empty,
     order: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *OrderBuilder) void {
         var it = self.prereq.iterator();
-        while (it.next()) |e| e.value_ptr.*.deinit(self.node.alloc);
-        self.prereq.deinit(self.node.alloc);
-        self.states.deinit(self.node.alloc);
-        self.order.deinit(self.node.alloc);
+        while (it.next()) |e| e.value_ptr.*.deinit(self.alloc);
+        self.prereq.deinit(self.alloc);
+        self.states.deinit(self.alloc);
+        self.order.deinit(self.alloc);
     }
 
     fn addEdge(self: *OrderBuilder, from: []const u8, to: []const u8) !void {
-        const gop = try self.prereq.getOrPut(self.node.alloc, to);
+        const gop = try self.prereq.getOrPut(self.alloc, to);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.*.append(self.node.alloc, from);
+        try gop.value_ptr.*.append(self.alloc, from);
     }
 
     fn visit(self: *OrderBuilder, name: []const u8) anyerror!void {
         const c = self.states.get(name) orelse 0;
         if (c == 1) return error.CircularDependency;
         if (c == 2) return;
-        try self.states.put(self.node.alloc, name, 1);
+        try self.states.put(self.alloc, name, 1);
         if (self.prereq.get(name)) |list| {
             for (list.items) |p| try self.visit(p);
         }
-        try self.states.put(self.node.alloc, name, 2);
-        try self.order.append(self.node.alloc, name);
+        try self.states.put(self.alloc, name, 2);
+        try self.order.append(self.alloc, name);
     }
 };
 
-fn buildOrder(node: *Node, apps: []const App, supplied: *const std.StringHashMapUnmanaged(usize)) !std.ArrayList([]const u8) {
-    var b = OrderBuilder{ .node = node, .apps = apps, .supplied = supplied };
-    defer {
-        // keep only order; free the rest
-        var it = b.prereq.iterator();
-        while (it.next()) |e| e.value_ptr.*.deinit(node.alloc);
-        b.prereq.deinit(node.alloc);
-        b.states.deinit(node.alloc);
-    }
+fn buildOrder(alloc: Allocator, apps: []const App, supplied: *const std.StringHashMapUnmanaged(usize)) !std.ArrayList([]const u8) {
+    var b = OrderBuilder{ .alloc = alloc };
+    defer b.deinit();
     for (apps) |a| {
         for (a.deps) |d| {
             if (supplied.contains(d)) try b.addEdge(d, a.name);
@@ -604,7 +596,37 @@ fn buildOrder(node: *Node, apps: []const App, supplied: *const std.StringHashMap
         }
     }
     for (apps) |a| try b.visit(a.name);
-    return b.order;
+    const result = b.order;
+    b.order = .empty;
+    return result;
+}
+/// Return caller-owned indices in startup order for a closed release graph.
+/// Unlike ensureAllStarted, do not silently ignore external prerequisites.
+pub fn releaseOrder(alloc: Allocator, apps: []const App) ![]usize {
+    var supplied: std.StringHashMapUnmanaged(usize) = .empty;
+    defer supplied.deinit(alloc);
+    for (apps, 0..) |app, i| {
+        if (app.name.len == 0) return error.InvalidName;
+        const slot = try supplied.getOrPut(alloc, app.name);
+        if (slot.found_existing) return error.DuplicateApplication;
+        slot.value_ptr.* = i;
+    }
+    const included = try alloc.alloc(bool, apps.len);
+    defer alloc.free(included);
+    @memset(included, false);
+    for (apps) |app| {
+        for (app.deps) |dep| if (!supplied.contains(dep)) return error.MissingDependency;
+        for (app.included) |inc| {
+            const idx = supplied.get(inc) orelse return error.MissingDependency;
+            if (included[idx]) return error.AlreadyIncluded;
+            included[idx] = true;
+        }
+    }
+    var names = try buildOrder(alloc, apps, &supplied);
+    defer names.deinit(alloc);
+    const indices = try alloc.alloc(usize, names.items.len);
+    for (names.items, indices) |name, *idx| idx.* = supplied.get(name).?;
+    return indices;
 }
 
 // ---------------------------------------------------------------------------
@@ -961,7 +983,7 @@ pub fn ensureAllStarted(node: *Node, apps: []const App) !void {
         if (!supplied.contains(a.name)) try supplied.put(node.alloc, a.name, i);
     }
 
-    var order = try buildOrder(node, apps, &supplied);
+    var order = try buildOrder(node.alloc, apps, &supplied);
     defer order.deinit(node.alloc);
 
     var started: std.ArrayList([]const u8) = .empty;

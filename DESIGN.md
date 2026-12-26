@@ -135,6 +135,26 @@ exit. No operation yields a fiber, calls user code or returns a storage pointer
 while holding a lock. Table permissions are runtime conventions for trusted
 in-process code, not a sandbox. Shutdown requires external users to quiesce.
 
+## Local release plans
+
+`release.plan` reuses the application startup dependency walk. Unlike startup,
+a release cannot implicitly depend on an already-running application outside
+the manifest. Duplicate names, missing prerequisites, multiple inclusion,
+cycles and overlapping PID sets fail before scheduler dispatch. The walk
+preserves declared included-sibling order and visits shared prerequisites
+once. Downgrade reverses the resulting application order and swaps version
+pairs, retaining PID order within each step. IDs need not be consecutive.
+
+`release.apply` borrows the graph, PID slices and direction-specific payloads
+through return. It converts ordered steps to `hotload.changeGroups`, not a
+sequence of independently committed `changeCode` calls. A later failure
+therefore discards earlier candidates without requiring inverse callbacks.
+Dependency order governs preparation and commit, not visibility of intermediate
+state: hooks cannot query earlier candidates. No controller lock is held and
+no actor ownership is inferred. A supervisor restart can invalidate a manifest;
+refresh PID membership and versions before retrying. The 256-target limit is
+shared by the entire plan, not multiplied by the number of applications.
+
 ## Typed migration boundary
 
 `hotload.changeCode` rejects scheduler callers, including inspection callbacks

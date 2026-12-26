@@ -416,3 +416,22 @@ sleep. These are throughput averages, not latency bounds.
 After noisy initial results, five alternating `--upgrade` runs against a
 fresh build of `9addfb1` showed mixed typed round trips at 4,186.0 → 4,213.9
 ns/op (+0.7%) and rollback at 1,996.6 → 1,997.0 ns/op (effectively flat).
+
+## v0.7.0 Phase 3 — local release plans
+
+macOS arm64, Zig 0.17.0, ReleaseFast. Five calibrated `--release` runs after
+warmup, medians for two applications declared in reverse dependency order.
+One server (1 ↔ 3) and one state machine (1 ↔ 7) check source state on each
+migration. Execution includes replanning, scheduler dispatch and cleanup.
+
+| Operation | ns/op |
+| --- | ---: |
+| Validate graph and return ordered indices | 202.8 |
+| Apply upgrade then downgrade | 6,454.5 |
+| Reject second step and discard first candidate | 3,028.0 |
+
+Five alternating `--upgrade` comparisons with a fresh `9b47a9a` build:
+mixed typed round trip 4,162.6 → 4,245.2 ns (+2.0%); rollback 2,033.6 →
+2,062.4 ns (+1.4%). Both ranges overlapped; these small differences are
+reported rather than treated as a demonstrated regression. Measurements
+exclude peer communication, application restarts and native code loading.

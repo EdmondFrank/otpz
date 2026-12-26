@@ -367,7 +367,8 @@ unattended election and recovery after coordinator loss.
    `code_change` batches, ownership, suspension preservation and rollback.
 2. [x] Enforce two resident versions, track starts and migrations, and refuse
    purge while old code is referenced. Report failed or timed-out upgrades.
-3. [ ] Order declarative upgrade/downgrade plans by application dependencies.
+3. [x] Plan dependency-ordered local upgrades and reverse downgrades with
+   `otp.release`; commit typed state across application groups atomically.
 4. [ ] Exercise mixed-version rolling upgrades and pluggable native loading.
 
 See [Release Handling](https://www.erlang.org/doc/system/release_handling.html).

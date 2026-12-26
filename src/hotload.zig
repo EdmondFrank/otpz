@@ -600,11 +600,20 @@ pub fn module(comptime Impl: type) type {
 }
 
 pub const max_change_targets = 256;
-const ChangeTarget = struct { proc: *runtime.Proc, suspended: bool, prepared: ?runtime.Prepared = null };
-const ChangeBatch = struct {
+pub const ChangeGroup = struct {
     ids: []const Pid,
-    targets: []ChangeTarget,
     change: runtime.Migration,
+};
+
+const ChangeTarget = struct {
+    id: Pid,
+    change: runtime.Migration,
+    proc: *runtime.Proc = undefined,
+    suspended: bool = false,
+    prepared: ?runtime.Prepared = null,
+};
+const ChangeBatch = struct {
+    targets: []ChangeTarget,
     result: anyerror!void = {},
 
     fn run(node: *Node, raw: *anyopaque) void {
@@ -613,14 +622,15 @@ const ChangeBatch = struct {
     }
     fn apply(batch: *ChangeBatch, node: *Node) !void {
         if (node.shutting_down.load(.acquire)) return error.ShuttingDown;
-        for (batch.ids, batch.targets, 0..) |id, *target, i| {
-            const proc = node.lookupProc(id) orelse return error.NoProcess;
-            for (batch.targets[0..i]) |other| if (other.proc == proc) return error.DuplicateTarget;
+        for (batch.targets, 0..) |*target, i| {
+            const proc = node.lookupProc(target.id) orelse return error.NoProcess;
+            for (batch.targets[0..i]) |*other| if (other.proc == proc) return error.DuplicateTarget;
             if (proc.behavior.vtable.prepare_change == null) return error.Unsupported;
-            if (proc.behavior_version != batch.change.from) return error.VersionMismatch;
+            if (proc.behavior_version != target.change.from) return error.VersionMismatch;
             // A yielded callback may still hold pointers into live state.
             if (proc.state != .waiting_mailbox) return error.ProcessBusy;
-            target.* = .{ .proc = proc, .suspended = proc.suspended };
+            target.proc = proc;
+            target.suspended = proc.suspended;
         }
         for (batch.targets) |target| target.proc.suspended = true;
         defer for (batch.targets) |target| {
@@ -635,12 +645,12 @@ const ChangeBatch = struct {
         }
         for (batch.targets) |*target| {
             const b = target.proc.behavior;
-            target.prepared = try b.vtable.prepare_change.?(b.ctx, batch.change);
+            target.prepared = try b.vtable.prepare_change.?(b.ctx, target.change);
         }
         for (batch.targets) |target| {
             const candidate = target.prepared.?;
             candidate.finish(candidate.data, true);
-            target.proc.behavior_version = batch.change.to;
+            target.proc.behavior_version = target.change.to;
         }
     }
 };
@@ -649,13 +659,32 @@ const ChangeBatch = struct {
 /// native code or change the independently versioned EDF module registry.
 /// Call from outside the scheduler. Hooks must not yield or mutate old state.
 pub fn changeCode(node: *Node, ids: []const Pid, change: runtime.Migration) !void {
+    return changeGroups(node, &.{.{ .ids = ids, .change = change }});
+}
+
+/// Validate every group before preparing any candidate. All targets share a
+/// single commit boundary, even when groups use different version pairs.
+pub fn changeGroups(node: *Node, groups: []const ChangeGroup) !void {
     if (runtime.inScheduler()) return error.WouldBlock;
     if (node.shutting_down.load(.acquire)) return error.ShuttingDown;
-    if (ids.len == 0 or ids.len > max_change_targets) return error.InvalidBatch;
-    if (change.from == 0 or change.to == 0 or change.from == change.to) return error.InvalidVersion;
-    const targets = try node.alloc.alloc(ChangeTarget, ids.len);
+    var count: usize = 0;
+    for (groups) |group| {
+        if (group.ids.len == 0 or group.ids.len > max_change_targets - count) return error.InvalidBatch;
+        const change = group.change;
+        if (change.from == 0 or change.to == 0 or change.from == change.to) return error.InvalidVersion;
+        count += group.ids.len;
+    }
+    if (count == 0) return error.InvalidBatch;
+    const targets = try node.alloc.alloc(ChangeTarget, count);
     defer node.alloc.free(targets);
-    var batch = ChangeBatch{ .ids = ids, .targets = targets, .change = change };
+    var i: usize = 0;
+    for (groups) |group| {
+        for (group.ids) |id| {
+            targets[i] = .{ .id = id, .change = group.change };
+            i += 1;
+        }
+    }
+    var batch = ChangeBatch{ .targets = targets };
     node.runOnScheduler(ChangeBatch.run, &batch);
     return batch.result;
 }

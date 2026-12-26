@@ -434,6 +434,37 @@ On failure no version or state changes; `deinit` releases prepared candidates
 on rollback or replaced states on success. This does not load native code.
 Benchmark with `zig build bench -- --upgrade`.
 
+## Application release plans
+
+Use `otp.release` from a management thread to coordinate typed state changes
+across local applications. Supply a closed graph and explicit actor membership:
+
+```zig
+const steps = [_]otp.release.Step{
+    .{ .app = .{ .name = "api", .deps = &.{"db"} },
+       .targets = &.{api_pid}, .from = 1, .to = 7 },
+    .{ .app = .{ .name = "db" }, .targets = &.{db_pid},
+       .from = 1, .to = 3, .upgrade_extra = "expand", .downgrade_extra = "shrink" },
+};
+const order = try otp.release.plan(alloc, &steps, .upgrade);
+defer alloc.free(order); // indices { 1, 0 }: db before api
+try otp.release.apply(node, &steps, .upgrade);
+// Later, with inverse code_change hooks: api before db.
+try otp.release.apply(node, &steps, .downgrade);
+```
+
+Each application needs at least one target. Include every dependency and
+included application exactly once, with at most 256 distinct PIDs in total.
+`plan` checks the manifest offline. `apply` plans again and checks all live
+versions and safe points before preparing any state. A failure leaves all
+participants unchanged. A successful downgrade runs the inverse callbacks
+against current data; it does not restore a snapshot.
+
+Only `App.name`, `deps` and `included` determine ordering. The caller is
+responsible for matching the manifest to running actors. Versions refer to
+behaviour state, not `App.version`. Plans do not restart applications, replace
+EDF modules, load binaries or coordinate peers. Run `zig build bench -- --release`.
+
 ## Hot code loading
 
 `hotload.module(Impl)` erases a typed module (State/Args/Request/Msg/Reply) into
